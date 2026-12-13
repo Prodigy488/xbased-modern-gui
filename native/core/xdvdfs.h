@@ -76,6 +76,9 @@ bool nc_disc_read_file(const NcDisc *d, const NcDiscFile *f, uint64_t off, void 
  * patches: bytes over a file's content at off (the overlay's file if it
  * replaced it). */
 bool nc_disc_overlay_file(NcDisc *d, const char *path, const char *host);
+/* The disc's file from (not a folder) under another name in its folder, to
+ * (not on the disc): from is gone. False when it can't be. */
+bool nc_disc_overlay_rename(NcDisc *d, const char *from, const char *to);
 void nc_disc_overlay_seal(NcDisc *d);
 bool nc_disc_overlay_patch(NcDisc *d, const char *path, uint64_t off, const uint8_t *bytes, uint32_t len);
 /* The disc's own file and bytes, past the overlay and its patches (what
@@ -83,9 +86,9 @@ bool nc_disc_overlay_patch(NcDisc *d, const char *path, uint64_t off, const uint
 bool nc_disc_find_orig(const NcDisc *d, const char *path, NcDiscFile *out);
 bool nc_disc_read_orig(const NcDisc *d, const NcDiscFile *f, uint64_t off, void *buf, size_t len);
 /* The overlay's files and folders in the disc folder dir: replaced ones
- * with their new size, added ones (directory listings). */
+ * with their new size, added ones, gone ones (gone: directory listings). */
 void nc_disc_overlay_list(const NcDisc *d, const char *dir,
-                          void (*fn)(void *ctx, const char *name, uint32_t size, bool is_dir), void *ctx);
+                          void (*fn)(void *ctx, const char *name, uint32_t size, bool is_dir, bool gone), void *ctx);
 
 #ifdef __cplusplus
 }

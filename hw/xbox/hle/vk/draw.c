@@ -6672,6 +6672,7 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
     memcpy(&pc.fog[1], &s->rs[RS_FOGEND], 4);
     memcpy(&pc.fog[2], &s->rs[RS_FOGDENSITY], 4);
     uint32_t rect = 0;                  /* lin_rect's (register combiners: a stage's that samples by it) */
+    uint32_t srect = 0;                 /* a shadow stage's, the slot's if no colour stage takes it */
     /* POINTSPRITEENABLE: the cascade is texture stage 3 alone (ff.h) */
     unsigned first = s->rs[RS_POINTSPRITEENABLE] ? HLE_FF_SPRITE_STAGE : 0;
     for (unsigned st = first; st < HLE_FF_STAGES; st++) {
@@ -6838,26 +6839,37 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
          * and 48-pixel targets (the pitch's 64-byte multiple): kept to the
          * first one's size alone, the others' filters read the columns never
          * drawn, and the glow put a band of their stale colours down the
-         * right of the screen. */
+         * right of the screen. A shadow buffer's stage (psh.c shadow_sample)
+         * the same: Group S Challenge's race draws its cars' depth into the
+         * top 128 rows of a 2048-pixel-wide buffer the menus had drawn 256
+         * rows of, and compares against it as a 2048 x 128 texture with a
+         * far-depth border. Read as the 256-row surface, the menus' old depth
+         * below row 128 put the ground around the cars in shadow where the
+         * border lights it: dark blocks beside and ahead of the cars (#720). */
         for (unsigned st = 0; st < 4; st++) {
             const unsigned m = (k.pk.tex_modes >> (5 * st)) & 0x1F;
             const bool v = (k.pk.vol >> st) & 1;
+            const bool sh = (k.pk.shadow >> st) & 1;
             const bool samp2d = m == HLE_PST_DOT_ST || m == HLE_PST_BRDF || m == HLE_PST_DOT_ZW ||
                                 m > HLE_PST_DOT_RFLCT_SPEC_CONST ||
                                 ((m == HLE_PST_PROJECT2D || m == HLE_PST_BUMPENVMAP ||
                                   m == HLE_PST_BUMPENVMAP_LUM) && !v) ||
                                 ((m == HLE_PST_DPNDNT_AR || m == HLE_PST_DPNDNT_GB) && !st);
-            if (samp2d && !((k.pk.shadow >> st) & 1) && !((k.pk.fbfetch >> st) & 1) &&
+            const bool shadow2d = sh && !v && (m == HLE_PST_PROJECT2D || m == HLE_PST_PROJECT3D);
+            if (((samp2d && !sh) || shadow2d) && !((k.pk.fbfetch >> st) & 1) &&
                 (pc.tex[st] & 0xFFFFu)) {
                 const uint32_t r = lin_rect(c, s, st);
                 if (r && prog) {
                     memcpy(&pc.scr[st], &r, 4);
                     k.pk.vol |= HLE_PSH_RECT4;
+                } else if (r && sh) {
+                    srect = srect ? srect : r;
                 } else if (r && !rect) {
                     rect = r;
                 }
             }
         }
+        rect = rect ? rect : srect;             /* a colour stage's first: the slot is one */
         if (rect) {
             k.pk.vol |= HLE_PSH_RECT;           /* the stage fog.w names, kept to its size */
         }

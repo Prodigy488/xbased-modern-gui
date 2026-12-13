@@ -165,11 +165,13 @@ static uint8_t share_granted(uint32_t access)
     return g;
 }
 
-/* Open files at once: the handle table's size. Fatal Frame opens most of its
- * disc's 1821 files as it boots and keeps them open; at 1024 the rest failed
- * (insufficient resources), and the load waited for one forever. Untouched
- * slots cost nothing: a slot is cleared as it is taken (file_new). */
-#define MAX_FILES NC_MAX_HANDLES
+/* Open files at once: as many as the handle table's fixed part (a file's
+ * slot isn't its handle: the object keeps it, FO_INDEX). Fatal Frame opens
+ * most of its disc's 1821 files as it boots and keeps them open; at 1024 the
+ * rest failed (insufficient resources), and the load waited for one
+ * forever. Untouched slots cost nothing: a slot is cleared as it is taken
+ * (file_new). */
+#define MAX_FILES NC_HANDLES_FIXED
 #define MAX_LINKS 64
 /* FILE_OBJECT as the Xbox lays it out: Type +0, FsContext +8, Lock (a
  * KEVENT) +0x28, Event (a KEVENT, NC_FO_EVENT) +0x38; past its 0x48 bytes,
@@ -3469,8 +3471,9 @@ static bool disc_list_entry(void *ctx, const uint8_t *e)
 }
 
 /* A mod's file or folder in a disc folder's listing (nc_disc_overlay_list):
- * a replaced file with its new size, an added one at the end. */
-static void ov_entry(void *ctx, const char *name, uint32_t size, bool is_dir)
+ * a replaced file with its new size, an added one at the end, a disc file
+ * gone (one shown under another name) out of it. */
+static void ov_entry(void *ctx, const char *name, uint32_t size, bool is_dir, bool gone)
 {
     DirList *l = ctx;
     if (!wildcard(l->mask, name)) {
@@ -3478,10 +3481,18 @@ static void ov_entry(void *ctx, const char *name, uint32_t size, bool is_dir)
     }
     for (unsigned i = 0; i < l->n; i++) {
         if (!strcasecmp(l->e[i].name, name)) {
+            if (gone) {
+                memmove(&l->e[i], &l->e[i + 1], (l->n - i - 1) * sizeof(*l->e));
+                l->n--;
+                return;
+            }
             l->e[i].size = size;
             l->e[i].dir = is_dir;
             return;
         }
+    }
+    if (gone) {
+        return;
     }
     DirEntry *e = strlen(name) < sizeof(l->e->name) ? dir_add(l) : NULL;
     if (e) {

@@ -632,7 +632,7 @@ static const char k_fs_head[] =
     "  if (fn == 0u || fn == 7u) return vec4(fn != 0u ? 1.0 : 0.0);\n"
     "  uint ti = pc.tex[s] & 0xFFFFu, si = (pc.tex[s] >> 16) & 0x7FFFu;\n"
     "  vec3 pq = nvproj(tc);\n"
-    "  vec2 uv = pq.xy;\n"
+    "  vec2 uv = rect(s, pq.xy);\n"
     "  vec2 sz = vec2(textureSize(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[0]), 0));\n"
     "  if ((pc.flags & (1u << s)) != 0u)\n"
     "    uv /= sz / ((pc.flags & (256u << s)) != 0u ? float(pc.flags >> 24) : 1.0);\n"

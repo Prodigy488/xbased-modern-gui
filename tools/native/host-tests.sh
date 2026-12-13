@@ -115,11 +115,13 @@ fi
 if [ -f "$APP/sdl3/libSDL3.a" ]; then
   if [ "$PLAT" = win ]; then
     build xemu_resign_test -g -I. "-I$DEPS/SDL3/include" "-I$APP/sdl3/include-revision" -Inative/third_party/stb tests/native/app/xemu_resign_test.c native/kernel/xc_crypto.c "-L$APP/sdl3" -lSDL3 -lsetupapi -lwinmm -limm32 -lversion -lole32 -loleaut32 -luuid -lgdi32 -lcfgmgr32
+    build cover_own_test -g -I. "-I$DEPS/SDL3/include" "-I$APP/sdl3/include-revision" -Inative/third_party/stb tests/native/app/cover_own_test.c "-L$APP/sdl3" -lSDL3 -lsetupapi -lwinmm -limm32 -lversion -lole32 -loleaut32 -luuid -lgdi32 -lcfgmgr32
   else
     build xemu_resign_test -g -I. "-I$DEPS/SDL3/include" "-I$APP/sdl3/include-revision" -Inative/third_party/stb tests/native/app/xemu_resign_test.c native/kernel/xc_crypto.c "-L$APP/sdl3" -lSDL3 -lm -ldl -lpthread
+    build cover_own_test -g -I. "-I$DEPS/SDL3/include" "-I$APP/sdl3/include-revision" -Inative/third_party/stb tests/native/app/cover_own_test.c "-L$APP/sdl3" -lSDL3 -lm -ldl -lpthread
   fi
 else
-  echo "skip  native/xemu_resign_test (no SDL in the app's build folder: $APP)"
+  echo "skip  native/xemu_resign_test, native/cover_own_test (no SDL in the app's build folder: $APP)"
 fi
 
 # the translator against the processor

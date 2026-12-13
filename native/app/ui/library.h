@@ -16,6 +16,7 @@ typedef struct LibGame {
     XdGame g;               /* g.title: the name shown (the user's, if renamed) */
     UiTex *icon_tex, *cover_tex;
     bool cover_tried;       /* its file looked for */
+    uint8_t own_cover;      /* library.c's: 0 not looked at, 1 the key's cover, 2 a cover of its own (#671) */
 #ifdef XBASED_UWP
     bool icon_tried;        /* the same, its icon */
     unsigned pic_asked[2];  /* library.c's: the last read asked for (icon, cover) */

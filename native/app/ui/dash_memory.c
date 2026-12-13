@@ -345,8 +345,9 @@ void dash_import_poll(void)
         if (k > 0 && k < (int)sizeof(msg)) {
             if (r.no_keys) {
                 snprintf(msg + k, sizeof(msg) - (size_t)k, " %s", T(S_MU_NO_KEYS));
-            } else if (r.no_cert) {
-                snprintf(msg + k, sizeof(msg) - (size_t)k, " %s", T(S_IMPORT_XEMU_NOBIOS));
+            } else if (r.no_cert && k < (int)sizeof(msg) - 1) {
+                msg[k++] = ' ';
+                snprintf(msg + k, sizeof(msg) - (size_t)k, T(S_IMPORT_XEMU_NOBIOS), r.key_why);
             } else if (r.no_key) {
                 msg[k++] = ' ';
                 snprintf(msg + k, sizeof(msg) - (size_t)k, T(r.mu_out ? S_MU_EXPORT_NOKEY : S_IMPORT_XEMU_NOKEY),
@@ -356,8 +357,9 @@ void dash_import_poll(void)
     } else {
         int k = snprintf(msg, sizeof(msg), T(r.folder ? S_IMPORT_FOLDER_DONE : S_IMPORT_XEMU_DONE), r.titles, r.files,
                          r.resigned);
-        if (r.no_cert && k > 0 && k < (int)sizeof(msg)) {
-            k += snprintf(msg + k, sizeof(msg) - (size_t)k, " %s", T(S_IMPORT_XEMU_NOBIOS));
+        if (r.no_cert && k > 0 && k < (int)sizeof(msg) - 1) {
+            msg[k++] = ' ';
+            k += snprintf(msg + k, sizeof(msg) - (size_t)k, T(S_IMPORT_XEMU_NOBIOS), r.key_why);
         } else if (r.no_key && k > 0 && k < (int)sizeof(msg)) {
             msg[k++] = ' ';
             k += snprintf(msg + k, sizeof(msg) - (size_t)k, T(S_IMPORT_XEMU_NOKEY), r.no_key);
@@ -634,11 +636,12 @@ static void remove_named(const char *dir, const char *id, bool art)
             continue;   /* (one level: the pattern's) */
         }
         if (art) {
-            /* "<ID>.<version>" first: the library's key */
+            /* "<ID>.<version>" first: the library's key (an entry's own
+             * cover, #671, "<ID>.<version>#<name>#<disc>.png") */
             char key[32];
             const char *dot = strchr(names[i], '.');
-            const char *end = dot ? strchr(dot + 1, '.') : NULL;
-            if (!end || end - names[i] >= (ptrdiff_t)sizeof(key)) {
+            const char *end = dot ? dot + 1 + strcspn(dot + 1, ".#") : NULL;
+            if (!end || !*end || end - names[i] >= (ptrdiff_t)sizeof(key)) {
                 continue;
             }
             snprintf(key, sizeof(key), "%.*s", (int)(end - names[i]), names[i]);

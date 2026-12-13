@@ -1518,6 +1518,51 @@ static void writeback_reads(uint32_t id, bool reads)
     g_pd.writebacks++;
 }
 
+/* Depth buffers over the same memory, with its pitch and format, one over
+ * the top-left corner of the other (a smaller colour target drawn with a
+ * bigger one's depth buffer: the NV2A addresses that buffer at the smaller
+ * size) are one memory: the one bound takes, over that corner, what the
+ * others wrote since its own last write, oldest first. Taking it isn't a
+ * write of its own (no copy back unless it is written). TOCA Race Driver
+ * draws its cars' shadow silhouettes into a 256 x 256 target, depth-tested
+ * against the corner of the main depth buffer as the frame's first draws
+ * leave it; the corner kept what a pass drawn once as the race loaded had
+ * written there, and each car lost its shadow's middle where that pass had
+ * been nearer (#719). */
+static void ds_shared_corner(void)
+{
+    PbObj *x = g_pd.ds_obj;
+    if (!x || x->id != g_pd.ds || !x->d.pitch || x->owner || x->d.parent) {
+        return;
+    }
+    const PbObj *newer[8];
+    unsigned n = 0;
+    for (unsigned i = 0; i < g_pd.nobjs; i++) {
+        const PbObj *o = &g_pd.objs[i];
+        if (o == x || o->d.pa != x->d.pa || o->written <= x->written) {
+            continue;
+        }
+        if (o->owner || o->d.parent || o->d.pitch != x->d.pitch || o->d.xfmt != x->d.xfmt || n == 8) {
+            return;                         /* written since some other way: as before */
+        }
+        unsigned k = n++;
+        for (; k && newer[k - 1]->written > o->written; k--) {
+            newer[k] = newer[k - 1];
+        }
+        newer[k] = o;
+    }
+    for (unsigned i = 0; i < n; i++) {
+        HleCmdCopy *c = begin(HLE_OP_COPY, sizeof(*c));
+        memset(c, 0, sizeof(*c));
+        c->src = newer[i]->id;
+        c->dst = x->id;
+        c->nrects = 1;
+        c->rect[0] = (HleRect){ 0, 0, (int32_t)MIN(newer[i]->d.w, x->d.w), (int32_t)MIN(newer[i]->d.h, x->d.h) };
+        hle_fe_commit();
+        x->written = newer[i]->written;
+    }
+}
+
 /* A D24S8 depth target bound over the memory of a 32-bit colour target of
  * its size: the colour pass's words are the depth buffer's to the NV2A.
  * Mercenaries copies its scene depth out as colour into a target and then
@@ -1939,6 +1984,7 @@ static void sync_rt(void)
         s->rt = rt;
         s->ds = ds;
         hle_fe_commit();
+        ds_shared_corner();
         rt_cpu_sync(rt);
         g_pd.rt_fresh = true;
         g_pd.vp_key[0] = g_pd.vp_key[1] = ~0u;

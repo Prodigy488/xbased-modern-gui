@@ -1,5 +1,29 @@
 # xbased changelog
 
+## 1.3.6 (2026-12)
+
+### Fixes
+- Serious Sam's camera stood still for a frame and then jumped twice as
+  far as it turned, and the game stalled for a moment after a state was
+  loaded (#38).
+- Battlestar Galactica went back to the dashboard after many hours of
+  play (#717).
+- Group S Challenge had dark blocks beside and ahead of the cars (#720).
+- TOCA Race Driver and Pro Race Driver's car shadows had a straight piece
+  cut out (#719).
+- Dead or Alive 1 Ultimate started from Dead or Alive 2 Ultimate's disc
+  went on to DOA2 after the arcade, and DOA2 started from DOA1's disc the
+  other way round (#661).
+- A cover picked for one of several entries of the same game, as both
+  discs of Dead or Alive Ultimate, a modified copy beside the original or
+  homebrews without an ID, changed the others too (#671).
+- Importing saves from an Xbox said the BIOS or boot ROM wasn't found when
+  both were there (#721). It now says which file failed and why, in the
+  message and in save_import.log. A UDATA with more than 512 games had the
+  rest copied but not re-signed, and now up to 4096 are.
+- Mip levels and cube faces that a game draws itself were read before the
+  GPU had set them up.
+
 ## 1.3.5 (2026-12)
 
 ### New

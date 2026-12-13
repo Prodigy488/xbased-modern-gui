@@ -490,13 +490,17 @@ static bool disc_find(const NcDisc *d, const char *path, NcDiscFile *out)
  * Entries keyed by their path, normalized: no leading slash, backslashes,
  * lower case. Added in the mods' order, then sorted (the later of two at a
  * path stays); a file's descriptor opens at its first read. */
+enum { OV_DIR, OV_HOST, OV_DISC, OV_GONE };
+
 typedef struct OvEntry {
     char path[256];             /* normalized: the key */
     char shown[256];            /* as the mod has it (listings) */
-    char *host;                 /* NULL: a folder */
+    char *host;                 /* OV_HOST's file */
     uint32_t size;
     unsigned seq;               /* the order added: the later wins */
     int fd;                     /* atomic: -1 until the first read */
+    uint8_t kind;               /* a folder, a host file, a disc file under another name, a disc file gone */
+    NcDiscFile disc;            /* OV_DISC: the disc's file */
 } OvEntry;
 
 typedef struct OvPatch {
@@ -581,6 +585,7 @@ bool nc_disc_overlay_file(NcDisc *d, const char *path, const char *host)
     if (!e || !(e->host = strdup(host))) {
         return false;
     }
+    e->kind = OV_HOST;
     e->size = (uint32_t)st.st_size;
     /* the folders on its way the disc doesn't have */
     for (char *s = strchr(p, '\\'); s; s = strchr(s + 1, '\\')) {
@@ -596,6 +601,41 @@ bool nc_disc_overlay_file(NcDisc *d, const char *path, const char *host)
         *s = '\\';
         shown[at] = '\\';
     }
+    return true;
+}
+
+bool nc_disc_overlay_rename(NcDisc *d, const char *from, const char *to)
+{
+    char f[256], t[256], shown[256];
+    norm_path(from, f, sizeof(f));
+    norm_path(to, t, sizeof(t));
+    NcDiscFile file, there;
+    if ((d->ov && d->ov->sealed) || !*f || !*t || !strcmp(f, t) || !disc_find(d, f, &file) || (file.attr & 0x10) ||
+        disc_find(d, t, &there)) {
+        return false;
+    }
+    /* both in one folder: the name changes, not where it is */
+    const char *fs = strrchr(f, '\\'), *ts = strrchr(t, '\\');
+    const size_t fdir = fs ? (size_t)(fs - f) : 0, tdir = ts ? (size_t)(ts - t) : 0;
+    NcDiscOverlay *o = fdir == tdir && !strncmp(f, t, fdir) ? ov_of(d) : NULL;
+    if (!o) {
+        return false;
+    }
+    norm_case(from, shown, sizeof(shown), false);
+    OvEntry *gone = ov_push(o, f, shown);
+    if (!gone) {
+        return false;
+    }
+    gone->kind = OV_GONE;
+    norm_case(to, shown, sizeof(shown), false);
+    OvEntry *e = ov_push(o, t, shown);
+    if (!e) {
+        o->n--;
+        return false;
+    }
+    e->kind = OV_DISC;
+    e->disc = file;
+    e->size = file.size;
     return true;
 }
 
@@ -617,7 +657,7 @@ void nc_disc_overlay_seal(NcDisc *d)
     for (unsigned i = 0; i < o->n; i++) {
         /* of the entries at a path the last added stays; a file over a folder */
         if (n && !strcmp(o->e[n - 1].path, o->e[i].path)) {
-            if (!o->e[i].host && o->e[n - 1].host) {
+            if (o->e[i].kind == OV_DIR && o->e[n - 1].kind != OV_DIR) {
                 continue;
             }
             free(o->e[n - 1].host);
@@ -657,10 +697,17 @@ bool nc_disc_find(const NcDisc *d, const char *path, NcDiscFile *out)
         char p[256];
         norm_path(path, p, sizeof(p));
         const OvEntry *e = ov_find(d->ov, p);
+        if (e && e->kind == OV_GONE) {
+            return false;
+        }
+        if (e && e->kind == OV_DISC) {
+            *out = e->disc;                         /* read from the disc as itself */
+            return true;
+        }
         if (e) {
             out->sector = NC_DISC_OVERLAY + (uint32_t)(e - d->ov->e);
             out->size = e->size;
-            out->attr = e->host ? 0x01 : 0x10;      /* read-only, or a folder */
+            out->attr = e->kind == OV_HOST ? 0x01 : 0x10;      /* read-only, or a folder */
             return true;
         }
     }
@@ -696,7 +743,7 @@ bool nc_disc_overlay_patch(NcDisc *d, const char *path, uint64_t off, const uint
 }
 
 void nc_disc_overlay_list(const NcDisc *d, const char *dir,
-                          void (*fn)(void *ctx, const char *name, uint32_t size, bool is_dir), void *ctx)
+                          void (*fn)(void *ctx, const char *name, uint32_t size, bool is_dir, bool gone), void *ctx)
 {
     const NcDiscOverlay *o = d->ov;
     if (!o || !o->sealed) {
@@ -712,7 +759,7 @@ void nc_disc_overlay_list(const NcDisc *d, const char *dir,
         }
         const size_t at = n ? n + 1 : 0;
         if (e[at] && !strchr(e + at, '\\')) {
-            fn(ctx, o->e[i].shown + at, o->e[i].size, !o->e[i].host);
+            fn(ctx, o->e[i].shown + at, o->e[i].size, o->e[i].kind == OV_DIR, o->e[i].kind == OV_GONE);
         }
     }
 }
@@ -721,7 +768,7 @@ static bool ov_read(const NcDisc *d, const NcDiscFile *f, uint64_t off, void *bu
 {
     const NcDiscOverlay *o = d->ov;
     const uint32_t i = f->sector - NC_DISC_OVERLAY;
-    if (!o || i >= o->n || !o->e[i].host) {
+    if (!o || i >= o->n || o->e[i].kind != OV_HOST || !o->e[i].host) {
         return false;
     }
     OvEntry *e = &o->e[i];

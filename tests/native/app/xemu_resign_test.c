@@ -160,6 +160,92 @@ int main(void)
         SDL_free(o);
         free(d);
     }
+    /* The BIOS key's files: each way it can't be taken says why (a real boot
+     * ROM and BIOS aren't here: they aren't ours to ship). */
+    {
+        uint8_t key[16];
+        char why[400];
+        uint8_t *junk = calloc(1, 0x40000);
+        for (uint32_t i = 0; i < 0x40000; i++) {
+            junk[i] = (uint8_t)(i * 31 + 7);
+        }
+        save("resign_test/rom_512.bin", junk, 512);
+        save("resign_test/rom_256.bin", junk, 256);
+        save("resign_test/bios_small.bin", junk, 0x10000);
+        save("resign_test/bios.bin", junk, 0x40000);
+        CHECK(!cert_from_files("", "resign_test/bios.bin", key, why, sizeof(why)) && strstr(why, "bootrom_path"),
+              "no boot ROM named: %s", why);
+        CHECK(!cert_from_files("resign_test/rom_512.bin", "", key, why, sizeof(why)) && strstr(why, "flashrom_path"),
+              "no BIOS named: %s", why);
+        CHECK(!cert_from_files("resign_test/none.bin", "resign_test/bios.bin", key, why, sizeof(why)) &&
+                  strstr(why, "boot ROM none.bin can't be read"), "boot ROM missing: %s", why);
+        CHECK(!cert_from_files("resign_test/rom_512.bin", "resign_test/none.bin", key, why, sizeof(why)) &&
+                  strstr(why, "BIOS none.bin can't be read"), "BIOS missing: %s", why);
+        CHECK(!cert_from_files("resign_test/rom_256.bin", "resign_test/bios.bin", key, why, sizeof(why)) &&
+                  strstr(why, "256 bytes"), "boot ROM size: %s", why);
+        CHECK(!cert_from_files("resign_test/rom_512.bin", "resign_test/bios.bin", key, why, sizeof(why)) &&
+                  strstr(why, "isn't the MCPX 1.0"), "another boot ROM: %s", why);
+        free(junk);
+    }
+    /* More title folders than the 512 the list once held (#721): every one
+     * counted, so every one is re-signed */
+    {
+        SDL_CreateDirectory("resign_test/many/UDATA");
+        for (unsigned t = 0; t < 600; t++) {
+            char d[160], f[200];
+            snprintf(d, sizeof(d), "resign_test/many/UDATA/%08x/000000000001", 0x4d530100u + t);
+            SDL_CreateDirectory(d);
+            snprintf(f, sizeof(f), "%s/save", d);
+            save(f, (const uint8_t *)"data", 4);
+        }
+        memset(&g_run, 0, sizeof(g_run));
+        SDL_CreateDirectory("resign_test/p1");
+        copy_titles(&g_run, "resign_test/many/UDATA", "resign_test/p1", "UDATA");
+        CHECK(g_run.ntitles == 600 && !g_run.titles_full, "600 titles: %d listed", g_run.ntitles);
+        CHECK(g_run.nfiles == 600 && !g_run.files_full, "600 files: %d listed", g_run.nfiles);
+    }
+    /* A whole import from a folder whose boot ROM isn't the MCPX 1.0 (#721):
+     * the saves copied, and the report and the log say why none was re-signed */
+    {
+        SDL_CreateDirectory("resign_test/saves/UDATA/4d530004/000000000001");
+        save("resign_test/saves/UDATA/4d530004/000000000001/save", (const uint8_t *)"data", 4);
+        /* an EEPROM whose encrypted section opens (as a console's: its hash
+         * over the section, the section under RC4 of the hash's HMAC) */
+        uint8_t ee[256] = {0}, plain[0x1C], seed[20];
+        for (int i = 0; i < (int)sizeof(plain); i++) {
+            plain[i] = (uint8_t)(i * 9 + 1);
+        }
+        hmac_mid(0, plain, sizeof(plain), ee);
+        hmac_mid(0, ee, 20, seed);
+        memcpy(ee + 20, plain, sizeof(plain));
+        NcRc4 rc;
+        nc_rc4_key(&rc, seed, sizeof(seed));
+        nc_rc4_crypt(&rc, ee + 20, sizeof(plain));
+        uint8_t hd[16];
+        CHECK(eeprom_hd_key(ee, hd) && !memcmp(hd, plain + 8, 16), "the test's EEPROM opens");
+        save("resign_test/saves/UDATA/eeprom.bin", ee, sizeof(ee));
+        const char *toml = "[sys.files]\nbootrom_path = 'resign_test/rom_512.bin'\n"
+                           "flashrom_path = 'resign_test/bios.bin'\n";
+        save("resign_test/xemu.toml", (const uint8_t *)toml, strlen(toml));
+        SDL_CreateDirectory("resign_test/hdd");
+        xi_start_folder("resign_test/saves/UDATA", "resign_test/xemu.toml", "resign_test/hdd");
+        XiReport rep = {0};
+        for (int i = 0; i < 1000 && !xi_take_report(&rep); i++) {
+            SDL_Delay(10);
+        }
+        CHECK(rep.ok && rep.titles == 1 && rep.files >= 1, "folder import: %s (%d titles, %d files)", rep.error,
+              rep.titles, rep.files);
+        CHECK(rep.no_cert && strstr(rep.key_why, "isn't the MCPX 1.0"), "folder import's reason: %s", rep.key_why);
+        size_t m = 0;
+        char *log = SDL_LoadFile("save_import.log", &m);
+        CHECK(log && strstr(log, "BIOS key not found: the boot ROM rom_512.bin isn't the MCPX 1.0"),
+              "the reason in save_import.log");
+        SDL_free(log);
+        size_t n2 = 0;
+        void *copied = SDL_LoadFile("resign_test/hdd/Partition1/UDATA/4d530004/000000000001/save", &n2);
+        CHECK(copied && n2 == 4, "the save copied");
+        SDL_free(copied);
+    }
     printf("%s\n", g_fail ? "xemu_resign_test: FAILED" : "xemu_resign_test: ok");
     return g_fail != 0;
 }

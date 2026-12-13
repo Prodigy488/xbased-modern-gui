@@ -2400,6 +2400,18 @@ static void cmd_copy(const HleCmdCopy *c)
         return;
     }
     int32_t k = (int32_t)s->scale, kd = (int32_t)d->scale;
+    if (k != kd && !(s->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) {
+        /* depth at two scales: a blit, which a depth format needn't take */
+        VkFormatProperties fp;
+        vkGetPhysicalDeviceFormatProperties(g_hvk.phys, s->fmt, &fp);
+        const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+        if ((fp.optimalTilingFeatures & need) != need) {
+            if (g_back.st.copy_skips++ < 8) {
+                hle_log("xbased-hle-back", "copy %u -> %u skipped: no depth blits", c->src, c->dst);
+            }
+            return;
+        }
+    }
     uint32_t n = 0;
     for (uint32_t i = 0; i < c->nrects && i < HLE_CMD_MAX_RECTS; i++) {
         const HleRect *r = &c->rect[i];
