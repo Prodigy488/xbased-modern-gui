@@ -1773,8 +1773,8 @@ static const struct {
     {S_OVERSCAN, S_H_OVERSCAN, HELP_NOW}, {S_CROP_H, S_H_CROP, HELP_NOW}, {S_CROP_V, S_H_CROP, HELP_NOW},
     {S_FXAA, S_H_FXAA, HELP_NOW}, {S_ANISO, S_H_ANISO, HELP_ON_RESUME}, {S_UPSCALE, S_H_UPSCALE, HELP_NOW},
     {S_DOWNSAMPLE, S_H_DOWNSAMPLE, HELP_NOW},
-    {S_CRT, S_H_CRT, HELP_NOW}, {S_SIGNAL, S_H_SIGNAL, HELP_NOW}, {S_FULLSCREEN, S_H_FULLSCREEN, HELP_NOW},
-    {S_SHOW_FPS, S_H_SHOW_FPS, HELP_NOW}, {S_BRIGHTNESS, S_H_BRIGHTNESS, HELP_NOW},
+    {S_CRT, S_H_CRT, HELP_NOW}, {S_BFI, S_H_BFI, HELP_NOW}, {S_SIGNAL, S_H_SIGNAL, HELP_NOW}, {S_FULLSCREEN, S_H_FULLSCREEN, HELP_NOW},
+    {S_SHOW_FPS, S_H_SHOW_FPS, HELP_NOW},
 #ifndef XBASED_UWP
     {S_VSYNC, S_H_VSYNC_MODES, HELP_NOW},   /* (adaptive's too; the Xbox has no row) */
 #endif
@@ -1786,6 +1786,7 @@ static const struct {
     {S_P720, S_H_VMODE, HELP_NEXT_START}, {S_I1080, S_H_VMODE, HELP_NEXT_START},
     {S_PAL_GAMES, S_H_PAL, HELP_NEXT_START}, {S_RAM_SIZE, S_H_RAM, HELP_NEXT_START},
     {S_AVPACK, S_H_AVPACK, HELP_NEXT_START}, {S_DISC_SPEED, S_H_DISC, HELP_ON_RESUME},
+    {S_LOAD_RAM, S_H_LOAD_RAM, HELP_NEXT_START},
     {S_SHADERS_MODE, S_H_SHADERS, HELP_ON_RESUME}, {S_PREBUILD, S_H_PREBUILD, HELP_NEXT_START},
     {S_UI_LANG, S_H_UI_LANG, HELP_NOW}, {S_COVERS_ONLINE, S_H_COVERS, HELP_NOW},
     {S_ANIMATED_BG, S_H_ANIM_BG, HELP_NOW}, {S_TRANSITIONS, S_H_TRANSITIONS, HELP_NOW},
@@ -2043,32 +2044,6 @@ void opt_int(List *l, enum UiStr label, const char *key, int lo, int hi, int ste
             cfg_unset(c, key);      /* a game's back at the global value: the global setting again */
         } else {
             cfg_set_int(c, key, x);
-        }
-    }
-}
-
-void opt_brightness(List *l)
-{
-    Config *c = &D.game;
-    const char *v = cfg_get(c, "brightness");
-    int x = v ? atoi(v) : 0;
-    x = x < -50 ? -50 : x > 50 ? 50 : x;
-    char text[32];
-    if (x) {
-        snprintf(text, sizeof(text), "%+d", x);
-    } else {
-        snprintf(text, sizeof(text), "%s", T(S_BRIGHT_ORIGINAL));
-    }
-    int delta = 0;
-    list_row(l, T(S_BRIGHTNESS), text, &delta);
-    opt_help(l, S_BRIGHTNESS);
-    if (delta) {
-        x += delta * 5;
-        x = x < -50 ? -50 : x > 50 ? 50 : x;
-        if (x) {
-            cfg_set_int(c, "brightness", x);
-        } else {
-            cfg_unset(c, "brightness");
         }
     }
 }
@@ -3952,6 +3927,16 @@ void dash_cover_from_file(void)
     dash_browse_file(T(S_CHOOSE_COVER), "png;jpg;jpeg", cover_file_cb, NULL);
 }
 
+bool dash_cover_file_take(char *out, size_t n)
+{
+    if (!SDL_GetAtomicInt(&g_cover_file_set)) {
+        return false;
+    }
+    snprintf(out, n, "%s", g_cover_file);
+    SDL_SetAtomicInt(&g_cover_file_set, 0);
+    return true;
+}
+
 static void scr_game(void)
 {
     LibGame *g = D.cur;
@@ -4109,10 +4094,7 @@ static void scr_game(void)
         D.sel[SCR_MODS] = 0;
         dash_push(SCR_MODS);
     }
-    if (!arcade && list_row(&l, T(S_DOWNLOAD_COVER), NULL, NULL)) {
-        lib_fetch_cover(g);
-    }
-    if (list_row(&l, T(S_CHOOSE_COVER), NULL, NULL)) {
+    if (list_row(&l, T(S_COVERS), NULL, NULL)) {      /* the cover and where another comes from (dash_cover.c) */
         dash_cover_open(g);
     }
     if (disc) {
@@ -4143,11 +4125,9 @@ static void scr_game(void)
     }
     list_end(&l);
     /* a cover image picked (the dialog's callback may run on a thread of its own) */
-    if (SDL_GetAtomicInt(&g_cover_file_set)) {
-        if (!lib_set_cover_file(g, g_cover_file)) {
-            dash_toast(T(S_COVER_BAD));
-        }
-        SDL_SetAtomicInt(&g_cover_file_set, 0);
+    char cover_file[1200];
+    if (dash_cover_file_take(cover_file, sizeof(cover_file)) && !lib_set_cover_file(g, cover_file)) {
+        dash_toast(T(S_COVER_BAD));
     }
     /* Download cover's end, said: no name fitting the game did nothing to
      * be seen (#385), the picker opened for one */
@@ -4679,6 +4659,7 @@ int dash_run(SDL_Window *win, const char *exe)
         case SCR_BROWSE: scr_browse(); break;
         case SCR_FIND: scr_find(); break;
         case SCR_COVER: scr_cover(); break;
+        case SCR_CALIB: scr_calib(); break;
         default: break;
         }
         soundtracks_notice();
@@ -5111,6 +5092,7 @@ int dash_ingame(SDL_Window *win, const char *key, const char *title, const char 
         case SCR_STICKS: scr_sticks(); break;
         case SCR_TRIGGERS: scr_triggers(); break;
         case SCR_SETTINGS: scr_settings(); break;
+        case SCR_CALIB: scr_calib(); break;
         default: dash_pop(); break;
         }
         if (D.ask) {

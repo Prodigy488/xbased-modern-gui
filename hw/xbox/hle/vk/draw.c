@@ -6532,6 +6532,23 @@ static uint8_t dither_mode(const HleCmdState *s, const HleVkSurf *rt)
     }
 }
 
+/* The draw's triangles recorded once more, as they are (its state bound) */
+static void draw_again(VkCommandBuffer cb, const HleCmdDraw *c, uint32_t vfirst)
+{
+    if (c->ib_off != UINT32_MAX) {
+        const bool restart = c->restart && g_hvk.caps.eds2;
+        if (restart) {
+            T.vkCmdSetPrimitiveRestartEnable(cb, VK_TRUE);
+        }
+        T.vkCmdDrawIndexed(cb, c->count, 1, c->ib_off / 2, (int32_t)vfirst, 0);
+        if (restart) {
+            T.vkCmdSetPrimitiveRestartEnable(cb, VK_FALSE);
+        }
+    } else {
+        T.vkCmdDraw(cb, c->count, 1, vfirst, 0);
+    }
+}
+
 void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, uint32_t ds_id,
                        const HleCmdViewport *vpc)
 {
@@ -7166,9 +7183,19 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
      * the far plane, was black): the rasterizer's depth clamp */
     bool zclamp = ds && s->rs[RS_ZENABLE] != 0 && s->zclamp;
     /* a program's single depth (c->zconst): the depth range's, its z clips
-     * nothing (not with a depth offset, which goes on top of it) */
+     * nothing. A depth offset on it goes into that depth on an integer
+     * buffer (zcv, below): the polygon's slope is nothing with every vertex
+     * at one depth, its offset whole steps of the buffer. Madden NFL 2002's
+     * player shadows are such draws, depth tested LESS and written so that
+     * their overlapping triangles darken the field once, some players' with
+     * an offset of one step; through the clip space their triangles came out
+     * a step apart from pixel to pixel, overlaps passed, and darker
+     * triangles flickered inside the shadows (#716). A float buffer's steps
+     * are the depth's own: those keep the clip-space depth and the offset. */
+    const bool zcint = c->zscale == 0x1p-24f || c->zscale == 0x1p-16f;
     const bool zconst = prog && ds && s->rs[RS_ZENABLE] != 0 && !wbuf && c->zconst >= 0.0f &&
-                        !s->rs[RS_SOLIDOFFSETENABLE];
+                        (!s->rs[RS_SOLIDOFFSETENABLE] || zcint);
+    float zcv = c->zconst;
     if (prog) {
         k.vk.wbuf = wbuf;
         k.vk.zfree = !ds || s->rs[RS_ZENABLE] == 0 || zconst;
@@ -7237,6 +7264,14 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
     bool tri = c->prim >= VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     bool bias = zt && tri && !(dbgf & 4) && s->rs[RS_SOLIDOFFSETENABLE] && isfinite(zslope) &&
                 isfinite(zofs) && (zslope != 0.0f || zofs != 0.0f);
+    /* (zconst: the offset into the single depth, the slope nothing; the D24
+     * cut's pixel stage adds it itself, its depth's derivatives nothing) */
+    if (zconst && bias && !(s->psh && (k.pk.vol & HLE_PSH_ZCUT))) {
+        const double st = c->zscale == 0x1p-24f ? 1.0 / 16777215.0 : 1.0 / 65535.0;
+        zcv = (float)fmin(fmax((double)c->zconst + (double)zofs * st, 0.0), 1.0);
+        zslope = zofs = 0.0f;
+        bias = false;
+    }
     /* Passes that test without writing (LESSEQUAL / GREATEREQUAL) redraw
      * surfaces already in the depth buffer: the NV2A gives the same program
      * math the same depth on every pass, ours can come out a step off (the
@@ -7457,6 +7492,22 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
                          { x2 > x1 ? (uint32_t)(x2 - x1) * rs : 0,
                            y2 > y1 ? (uint32_t)(y2 - y1) * rs : 0 } };
     }
+    /* an exclusive window clip: the draw recorded once for each part of the
+     * scissor outside its rectangles (none left: an empty scissor) */
+    VkRect2D xs[HLE_XCLIP_MAX];
+    unsigned nx = 0;
+    if (vpc->xclip && !g_hle_gpucut) {
+        const int32_t r = (int32_t)rs;
+        for (unsigned i = 0; i < vpc->xn && i < HLE_XCLIP_MAX; i++) {
+            const int32_t x1 = MAX(vpc->xr[i][0] * r, sc.offset.x), y1 = MAX(vpc->xr[i][1] * r, sc.offset.y);
+            const int32_t x2 = MIN(vpc->xr[i][2] * r, sc.offset.x + (int32_t)sc.extent.width);
+            const int32_t y2 = MIN(vpc->xr[i][3] * r, sc.offset.y + (int32_t)sc.extent.height);
+            if (x2 > x1 && y2 > y1) {
+                xs[nx++] = (VkRect2D){ { x1, y1 }, { (uint32_t)(x2 - x1), (uint32_t)(y2 - y1) } };
+            }
+        }
+        sc = nx ? xs[0] : (VkRect2D){ { 0, 0 }, { 0, 0 } };
+    }
     if (g_hle_gpucut == 1 || g_hle_gpucut == 4) {
         sc = (VkRect2D){ { 0, 0 }, { 1, 1 } };  /* debug: next to no fragments */
     }
@@ -7466,7 +7517,7 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
         v.maxDepth = vpc->maxz;
     }
     if (zconst) {
-        v.minDepth = v.maxDepth = c->zconst;
+        v.minDepth = v.maxDepth = zcv;
     }
     if (!g_rec.valid || memcmp(&g_rec.vp, &v, sizeof(v))) {
         g_rec.vp = v;
@@ -7795,7 +7846,7 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
             /* debug: the state alone */
         } else if (g_hle_gpucut == 4) {
             T.vkCmdDraw(cb, MIN(c->count, 3u), 1, vfirst, 0);  /* debug: a draw's own cost */
-        } else if (q < 0 && (c->prim == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
+        } else if (q < 0 && nx <= 1 && (c->prim == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
                       c->prim == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN ||
                       c->prim == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP) &&
             hle_batch_draw(cb, (VkPrimitiveTopology)c->prim, vfirst, c->count)) {
@@ -7807,23 +7858,25 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
             T.vkCmdEndQuery(cb, g_probe.pool, (uint32_t)q);
         }
     }
+    /* the exclusive window clip's other parts (each pixel in one of them) */
+    for (unsigned i = 1; i < nx; i++) {
+        T.vkCmdSetScissor(cb, 0, 1, &xs[i]);
+        g_rec.sc = xs[i];
+        g_dr.emits[EM_SC]++;
+        draw_again(cb, c, vfirst);
+    }
     if (p2 && !g_hle_gpucut) {
         /* the signed blend's second pass (sblend_two_pass): the same
          * triangles, the output's part that lowers the target */
         T.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p2);
         g_rec.pipe = p2;
         g_dr.emits[EM_PIPE]++;
-        if (c->ib_off != UINT32_MAX) {
-            const bool restart = c->restart && g_hvk.caps.eds2;
-            if (restart) {
-                T.vkCmdSetPrimitiveRestartEnable(cb, VK_TRUE);
-            }
-            T.vkCmdDrawIndexed(cb, c->count, 1, c->ib_off / 2, (int32_t)vfirst, 0);
-            if (restart) {
-                T.vkCmdSetPrimitiveRestartEnable(cb, VK_FALSE);
-            }
-        } else {
-            T.vkCmdDraw(cb, c->count, 1, vfirst, 0);
+        draw_again(cb, c, vfirst);
+        for (unsigned i = nx - (nx > 0); i-- > 0;) {
+            T.vkCmdSetScissor(cb, 0, 1, &xs[i]);
+            g_rec.sc = xs[i];
+            g_dr.emits[EM_SC]++;
+            draw_again(cb, c, vfirst);
         }
     }
     g_rec.valid = true;

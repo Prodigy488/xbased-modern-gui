@@ -13,6 +13,7 @@
 #include "native/core/chd_image.h"
 #include "native/core/nbd_image.h"
 #include "native/core/gdox_image.h"
+#include "native/core/ram_image.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -50,6 +51,9 @@ static bool pread_all(int fd, void *buf, size_t len, uint64_t off)
  * title reads anyway. */
 static bool image_read(int fd, void *buf, size_t len, uint64_t off)
 {
+    if (nc_ram_image_read(fd, buf, len, off)) {
+        return true;    /* the image in memory (#696) */
+    }
     if (nc_chd_is(fd)) {
         return nc_chd_read(fd, buf, len, off);     /* a CHD: the image it holds */
     }
@@ -156,9 +160,133 @@ uint64_t nc_disc_image_size(const NcDisc *d)
     return fstat(d->fd, &st) == 0 ? (uint64_t)st.st_size : 0;
 }
 
+/* The image into memory (#696): the parts its files and folders take. */
+typedef struct RamWalk {
+    NcRamPart *v;
+    size_t n, cap;
+    uint32_t (*dirs)[2];        /* folders still to read: sector, size */
+    size_t nd, capd;
+    uint64_t base;
+} RamWalk;
+
+static bool ram_part(RamWalk *w, uint64_t off, uint64_t len)
+{
+    if (w->n == w->cap) {
+        const size_t cap = w->cap ? w->cap * 2 : 1024;
+        NcRamPart *v = realloc(w->v, cap * sizeof(*v));
+        if (!v) {
+            return false;
+        }
+        w->v = v;
+        w->cap = cap;
+    }
+    w->v[w->n++] = (NcRamPart){off, len};
+    return true;
+}
+
+static bool ram_entry(void *ctx, const uint8_t *e)
+{
+    RamWalk *w = ctx;
+    const uint32_t sector = nc_rd32(e + 4), size = nc_rd32(e + 8);
+    if (!size || sector >= NC_DISC_OVERLAY) {
+        return false;
+    }
+    const uint64_t len = ((uint64_t)size + NC_XDVDFS_SECTOR - 1) / NC_XDVDFS_SECTOR * NC_XDVDFS_SECTOR;
+    if (!ram_part(w, w->base + (uint64_t)sector * NC_XDVDFS_SECTOR, len)) {
+        return true;
+    }
+    if ((e[12] & 0x10) && size <= NC_DISC_DIR_MAX) {
+        if (w->nd == w->capd) {
+            const size_t cap = w->capd ? w->capd * 2 : 256;
+            uint32_t(*v)[2] = realloc(w->dirs, cap * sizeof(*v));
+            if (!v) {
+                return true;
+            }
+            w->dirs = v;
+            w->capd = cap;
+        }
+        w->dirs[w->nd][0] = sector;
+        w->dirs[w->nd][1] = size;
+        w->nd++;
+    }
+    return false;
+}
+
+/* the image's reads into memory: a CHD's by threads, each its own reader
+ * (decompressing beside the others), a plain image's by one (a hard
+ * drive's best read in a row) */
+static bool ram_read(void *own, int fd, void *buf, size_t len, uint64_t off)
+{
+    return own ? nc_chd_reader_read(own, buf, len, off) : image_read(fd, buf, len, off);
+}
+
+static int part_cmp(const void *a, const void *b)
+{
+    const NcRamPart *x = a, *y = b;
+    return x->off < y->off ? -1 : x->off > y->off;
+}
+
+void nc_disc_load_ram(NcDisc *d)
+{
+    if (d->fd < 0 || nc_nbd_is(d->fd) || nc_gdox_is(d->fd) || nc_fold_is(d->fd) || !nc_ram_image_wanted()) {
+        return;     /* (a plain image or a CHD's) */
+    }
+    const uint64_t size = nc_disc_image_size(d);
+    RamWalk w = {.base = d->part_off};
+    /* the volume's first sectors (its descriptor at 32), the root folder, and
+     * each folder's entries; a damaged table's loop ends at a bound */
+    bool ok = ram_part(&w, d->part_off, 34ull * NC_XDVDFS_SECTOR);
+    uint8_t root[14] = {0};
+    nc_wr32(root + 4, d->root_sector);
+    nc_wr32(root + 8, d->root_size);
+    root[12] = 0x10;
+    ok = ok && !ram_entry(&w, root);
+    for (size_t read = 0; ok && w.nd && read < 100000; read++) {
+        const uint32_t sector = w.dirs[w.nd - 1][0], len = w.dirs[w.nd - 1][1];
+        w.nd--;
+        uint8_t *dir = malloc(len);
+        ok = dir && image_read(d->fd, dir, len, d->part_off + (uint64_t)sector * NC_XDVDFS_SECTOR);
+        ok = ok && !nc_disc_dir_each(dir, len, ram_entry, &w);
+        free(dir);
+    }
+    if (ok && w.nd) {
+        nc_log("xbased-native", "disc: its folders go on past 100000: read from the disc");
+        ok = false;
+    }
+    if (ok) {
+        /* in order, those that meet or lie close (1 MiB) as one, within the image */
+        qsort(w.v, w.n, sizeof(*w.v), part_cmp);
+        size_t m = 0;
+        for (size_t i = 0; i < w.n; i++) {
+            uint64_t off = w.v[i].off, end = off + w.v[i].len;
+            end = end > size ? size : end;
+            if (off >= end) {
+                continue;
+            }
+            if (m && off <= w.v[m - 1].off + w.v[m - 1].len + (1u << 20)) {
+                const uint64_t e = w.v[m - 1].off + w.v[m - 1].len;
+                w.v[m - 1].len = (end > e ? end : e) - w.v[m - 1].off;
+            } else {
+                w.v[m++] = (NcRamPart){off, end - off};
+            }
+        }
+        NcRamSource src = {1, NULL, ram_read, NULL};
+        if (nc_chd_is(d->fd)) {
+            const long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+            src.threads = cpus > 9 ? 8 : cpus > 2 ? (unsigned)cpus - 1 : 1;
+            src.begin = nc_chd_reader_open;
+            src.end = nc_chd_reader_close;
+        }
+        nc_ram_image_load(d->fd, w.v, m, &src);
+    }
+    free(w.v);
+    free(w.dirs);
+}
+
 void nc_disc_close(NcDisc *d)
 {
     if (d->fd >= 0) {
+        nc_ram_image_detach(d->fd);
         nc_chd_detach(d->fd);
         nc_nbd_detach(d->fd);
         nc_gdox_detach(d->fd);

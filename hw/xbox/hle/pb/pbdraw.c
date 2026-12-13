@@ -1605,8 +1605,8 @@ static void zalias(void)
  * exclusive (outside). Unused ones: D3D sets the first over the whole
  * surface (w x h) when it clips nothing, and leaves the rest at 0, one pixel
  * at the origin. The used ones' box, [x1, y1, x2, y2), clips an inclusive
- * set (their union when they're apart); an exclusive one isn't done (a
- * scissor can't). False: no clip. */
+ * set (their union when they're apart); an exclusive one is
+ * window_clip_out's. False: no clip (or an exclusive one). */
 static bool window_clip(uint32_t w, uint32_t h, int32_t r[4])
 {
     int32_t b[4] = { INT32_MAX, INT32_MAX, INT32_MIN, INT32_MIN };
@@ -1626,6 +1626,100 @@ static bool window_clip(uint32_t w, uint32_t h, int32_t r[4])
     }
     memcpy(r, b, sizeof(b));
     return true;
+}
+
+/* An exclusive window clip: its used rectangles (as window_clip reads them),
+ * logical pixels [x1, y1, x2, y2). Group S Challenge's bumper view draws the
+ * scene round its rear-view box so (D3D's SetScissors, Exclusive), then the
+ * rear view inside it, inclusive: drawn over the box, the scene's depth
+ * there hid the rear view (#702). The count; 0: inclusive, or none. */
+static unsigned window_clip_out(uint32_t w, uint32_t h, int32_t r[8][4])
+{
+    unsigned n = 0;
+    if (!(R(NV097_SET_WINDOW_CLIP_TYPE) & 1)) {
+        return 0;
+    }
+    for (unsigned i = 0; i < 8; i++) {
+        const uint32_t x = R(NV097_SET_WINDOW_CLIP_HORIZONTAL + 4 * i), y = R(NV097_SET_WINDOW_CLIP_VERTICAL + 4 * i);
+        const int32_t x1 = x & 0xFFF, x2 = ((x >> 16) & 0xFFF) + 1, y1 = y & 0xFFF, y2 = ((y >> 16) & 0xFFF) + 1;
+        if ((!x && !y) || (x1 == 0 && y1 == 0 && x2 >= (int32_t)w && y2 >= (int32_t)h)) {
+            continue;
+        }
+        r[n][0] = x1;
+        r[n][1] = y1;
+        r[n][2] = x2;
+        r[n][3] = y2;
+        n++;
+    }
+    return n;
+}
+
+/* What of b [x1, y1, x2, y2) lies outside the n rectangles ex: disjoint
+ * rectangles in out (bands between their edges, each band's free spans, a
+ * span grown down while the band below has it too). The count; over max:
+ * more than out holds. */
+static unsigned rect_outside(const int32_t b[4], int32_t ex[][4], unsigned n, int32_t out[][4], unsigned max)
+{
+    int32_t ys[2 + 2 * 8];
+    unsigned ny = 0, k = 0;
+    ys[ny++] = b[1];
+    ys[ny++] = b[3];
+    for (unsigned i = 0; i < n; i++) {
+        ys[ny++] = MIN(MAX(ex[i][1], b[1]), b[3]);
+        ys[ny++] = MIN(MAX(ex[i][3], b[1]), b[3]);
+    }
+    for (unsigned i = 1; i < ny; i++) {
+        for (unsigned j = i; j > 0 && ys[j - 1] > ys[j]; j--) {
+            const int32_t t = ys[j];
+            ys[j] = ys[j - 1];
+            ys[j - 1] = t;
+        }
+    }
+    for (unsigned j = 0; j + 1 < ny; j++) {
+        const int32_t top = ys[j], bot = ys[j + 1];
+        if (top >= bot) {
+            continue;
+        }
+        /* the band's excluded spans, by their left edge */
+        int32_t sp[8][2];
+        unsigned ns = 0;
+        for (unsigned i = 0; i < n; i++) {
+            if (ex[i][1] <= top && ex[i][3] >= bot && ex[i][0] < ex[i][2]) {
+                unsigned at = ns++;
+                for (; at > 0 && sp[at - 1][0] > ex[i][0]; at--) {
+                    sp[at][0] = sp[at - 1][0];
+                    sp[at][1] = sp[at - 1][1];
+                }
+                sp[at][0] = ex[i][0];
+                sp[at][1] = ex[i][2];
+            }
+        }
+        int32_t x = b[0];
+        for (unsigned s = 0; s <= ns; s++) {
+            const int32_t end = s < ns ? MIN(sp[s][0], b[2]) : b[2];
+            if (end > x) {
+                unsigned m = 0;
+                while (m < k && !(out[m][0] == x && out[m][2] == end && out[m][3] == top)) {
+                    m++;
+                }
+                if (m < k) {
+                    out[m][3] = bot;
+                } else if (k == max) {
+                    return max + 1;
+                } else {
+                    out[k][0] = x;
+                    out[k][1] = top;
+                    out[k][2] = end;
+                    out[k][3] = bot;
+                    k++;
+                }
+            }
+            if (s < ns) {
+                x = MAX(x, sp[s][1]);
+            }
+        }
+    }
+    return k;
 }
 
 /* A video mode set since the display last followed one: the display is its
@@ -1883,13 +1977,34 @@ static void sync_rt(void)
         v->h = swz ? h : ch * sy;
         v->minz = 0.0f;
         v->maxz = 1.0f;
-        int32_t r[4];
+        int32_t r[4], ex[8][4];
+        unsigned nex;
         if (window_clip(swz ? w : cx + cw, swz ? h : cy + ch, r)) {
             v->clip = 1;
             v->cx1 = MAX(r[0] * (int32_t)g_pd.aa_x, (int32_t)v->x);
             v->cy1 = MAX(r[1] * (int32_t)g_pd.aa_y, (int32_t)v->y);
             v->cx2 = MIN(r[2] * (int32_t)g_pd.aa_x, (int32_t)(v->x + v->w));
             v->cy2 = MIN(r[3] * (int32_t)g_pd.aa_y, (int32_t)(v->y + v->h));
+        } else if (v->w && v->h && (nex = window_clip_out(swz ? w : cx + cw, swz ? h : cy + ch, ex))) {
+            /* drawn outside its rectangles: the parts of the viewport left */
+            const int32_t b[4] = { (int32_t)v->x, (int32_t)v->y, (int32_t)(v->x + v->w), (int32_t)(v->y + v->h) };
+            for (unsigned i = 0; i < nex; i++) {
+                ex[i][0] *= (int32_t)g_pd.aa_x;
+                ex[i][1] *= (int32_t)g_pd.aa_y;
+                ex[i][2] *= (int32_t)g_pd.aa_x;
+                ex[i][3] *= (int32_t)g_pd.aa_y;
+            }
+            const unsigned k = rect_outside(b, ex, nex, v->xr, HLE_XCLIP_MAX);
+            if (k <= HLE_XCLIP_MAX) {
+                v->xclip = 1;
+                v->xn = k;
+            } else {
+                static unsigned s_logged;
+                if (s_logged++ < 4) {
+                    hle_log("xbased-hle-pb", "window clip: %u exclusive rectangles leave more than %u parts, "
+                            "not clipped", nex, HLE_XCLIP_MAX);
+                }
+            }
         }
         hle_fe_commit();
     }
@@ -5883,6 +5998,31 @@ static bool vb_realign(HleCmdDraw *d, unsigned b, const uint8_t *src, uint32_t f
     return true;
 }
 
+/* A draw's vertices gathered (draw_arrays): vertex v - lo named this draw
+ * (stamp == the generation), its place among them, and the places' vertices */
+static uint32_t g_gat_gen, g_gat_stamp[0x10000], g_gat_vert[0x10000];
+static uint16_t g_gat_place[0x10000];
+
+/* The vertices the n indices name (lo their lowest), in the order first
+ * named: g_gat_vert, each one's place in g_gat_place. Their count. */
+static uint32_t gather_named(uint32_t n, uint32_t lo)
+{
+    if (++g_gat_gen == 0) {
+        memset(g_gat_stamp, 0, sizeof(g_gat_stamp));
+        g_gat_gen = 1;
+    }
+    uint32_t nu = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t v = g_pd.idx[i] - lo;
+        if (g_gat_stamp[v] != g_gat_gen) {
+            g_gat_stamp[v] = g_gat_gen;
+            g_gat_place[v] = (uint16_t)nu;
+            g_gat_vert[nu++] = v;
+        }
+    }
+    return nu;
+}
+
 /* The vertex arrays the indices reach, read in place or copied to the
  * arena, the indices converted for the primitive and rebased. */
 static void draw_arrays(void)
@@ -5937,6 +6077,25 @@ static void draw_arrays(void)
         end[b] = MAX(end[b], pa - base[b] + attr_bytes(fmt));
         d.attr[a] = (fmt & 0xFF) | b << 8 | (pa - base[b]) << 16;
     }
+    /* Few indices over a long run of vertices: the vertices they name
+     * gathered, not the run. World Racing draws its scenery as triangle
+     * lists of a few dozen indices over 20000 and more vertices of one
+     * buffer: ~650 KB copied for each, 16 GB a second, and the decoder held
+     * the frame rate (20 to 45 fps on the reporters' PCs, #703). Each vertex
+     * whole (a binding's attributes within its stride), none moved for
+     * alignment (vb_realign), no strips joined, and not under the fog a
+     * program finds left (vk/draw.c reads it by the vertex's place in the
+     * run). */
+    bool gat = !joined && !g_fogc.on && hi - lo + 1 > 4 * n + 256;
+    for (unsigned b = 0; b < d.nbind && gat; b++) {
+#ifdef XBASED_DOZEN
+        const bool realign = hle_quirk(HLE_QUIRK_VB_ALIGN | HLE_QUIRK_VB_ALIGN4) && vb_misaligned(&d, b, base[b]);
+#else
+        const bool realign = hle_quirk(HLE_QUIRK_VB_ALIGN) && vb_misaligned(&d, b, base[b]);
+#endif
+        gat = !realign && end[b] <= d.bind_stride[b];
+    }
+    const uint32_t nu = gat ? gather_named(n, lo) : 0;
     for (unsigned b = 0; b < d.nbind; b++) {
         uint32_t st = d.bind_stride[b], from, len;
         if (!hle_vimm_span(base[b], st, lo, hi, end[b], hle_ram_size(), &from, &len)) {
@@ -5958,7 +6117,7 @@ static void draw_arrays(void)
             continue;
         }
         uint8_t *dst;
-        uint32_t off = src ? arena(len, &dst) : HLE_ARENA_FULL;
+        uint32_t off = src ? arena(gat && st ? nu * st : len, &dst) : HLE_ARENA_FULL;
         if (off == HLE_ARENA_FULL) {
             skip(SK_DRAW_ARRAYS_ARENA);
             return;
@@ -5966,11 +6125,20 @@ static void draw_arrays(void)
         if (recopied(from, len)) {
             hle_barrier_arm_copied(from, len);
         }
-        memcpy(dst, src, len);
+        if (gat && st) {
+            for (uint32_t u = 0; u < nu; u++) {
+                const uint32_t o = g_gat_vert[u] * st;
+                memcpy(dst + (size_t)u * st, src + o, MIN(st, len - o));
+            }
+        } else {
+            memcpy(dst, src, len);
+        }
         d.bind_off[b] = off;
         g_pd.vb_copied++;
         bool pos = ((R(NV097_SET_VERTEX_DATA_ARRAY_FORMAT) >> 4) & 0xF) && ((d.attr[0] >> 8) & 0xFF) == b;
-        vbrace(from, len, st, pos ? (int)(d.attr[0] >> 16) : -1, dst);
+        if (!gat || !st) {
+            vbrace(from, len, st, pos ? (int)(d.attr[0] >> 16) : -1, dst);
+        }
     }
     uint32_t pt = g_pd.prim;
 #ifdef XBASED_DOZEN
@@ -6019,7 +6187,7 @@ static void draw_arrays(void)
         pt == HLE_PT_QUADSTRIP_EDGES) {
 #endif
         for (uint32_t i = 0; i < n; i++) {
-            g_pd.idx16[i] = (uint16_t)(g_pd.idx[i] - lo);
+            g_pd.idx16[i] = gat ? g_gat_place[g_pd.idx[i] - lo] : (uint16_t)(g_pd.idx[i] - lo);
         }
         hle_draw_prim_indices(pt, g_pd.idx16, n, 0, (uint16_t *)ib);
     } else if (joined) {
@@ -6028,6 +6196,11 @@ static void draw_arrays(void)
             o[i] = g_pd.idx[i] == JOIN_SEP ? 0xFFFFu : (uint16_t)(g_pd.idx[i] - lo);
         }
         d.restart = 1;
+    } else if (gat) {
+        uint16_t *o = (uint16_t *)ib;
+        for (uint32_t i = 0; i < n; i++) {
+            o[i] = g_gat_place[g_pd.idx[i] - lo];
+        }
     } else {
         uint16_t *o = (uint16_t *)ib;
         for (uint32_t i = 0; i < n; i++) {

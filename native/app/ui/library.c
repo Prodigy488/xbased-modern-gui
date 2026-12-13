@@ -113,6 +113,21 @@ static void cover_path(const XdGame *g, char *out, size_t n)
     snprintf(out, n, "%s/%s.png", d, g->key);
 }
 
+/* covers/<key>.none: the cover taken off by hand, none fetched for it again */
+static void none_path(const XdGame *g, char *out, size_t n)
+{
+    char d[1100];
+    covers_dir(d, sizeof(d));
+    snprintf(out, n, "%s/%s.none", d, g->key);
+}
+
+static bool cover_none(const XdGame *g)
+{
+    char p[1200];
+    none_path(g, p, sizeof(p));
+    return SDL_GetPathInfo(p, NULL);
+}
+
 /* ------------------------------------------------------------ the user's */
 
 /* playtime.txt: a line a game the user changed, its key, 1 if hidden (else
@@ -1662,23 +1677,261 @@ int lib_hidden_count(void)
     return k;
 }
 
-bool lib_set_cover_file(LibGame *g, const char *path)
+/* ------------------------------------------------------------ a game's own covers
+ * covers/<key>/: the pictures a game's cover can be, those downloaded, set
+ * from a file or copied there by hand; its .current names the one in use
+ * (the cover itself is covers/<key>.png, as the rest of the library reads
+ * it). */
+
+void lib_cover_dir(const LibGame *g, char *out, size_t n)
+{
+    char d[1100];
+    covers_dir(d, sizeof(d));
+    snprintf(out, n, "%s/%s", d, g->g.key);
+}
+
+static void make_dir(const char *p)
+{
+#ifdef XBASED_UWP
+    cfg_make_dir(p);
+#else
+    SDL_CreateDirectory(p);
+#endif
+}
+
+static bool is_pic_name(const char *name)
+{
+    const char *dot = strrchr(name, '.');
+    return name[0] != '.' && dot &&
+           (!SDL_strcasecmp(dot, ".png") || !SDL_strcasecmp(dot, ".jpg") || !SDL_strcasecmp(dot, ".jpeg"));
+}
+
+/* a name as a file's: what Windows refuses in one left out, its length kept short */
+static void file_safe(const char *in, char *out, size_t n)
+{
+    size_t k = 0;
+    for (const char *c = in; *c && k + 1 < n && k < 120; c++) {
+        if (!strchr("<>:\"/\\|?*", *c) && (uint8_t)*c >= 32) {
+            out[k++] = *c;
+        }
+    }
+    while (k && (out[k - 1] == ' ' || out[k - 1] == '.')) {
+        k--;
+    }
+    out[k] = 0;
+    if (!k) {
+        snprintf(out, n, "cover");
+    }
+}
+
+static void current_path(const LibGame *g, char *out, size_t n)
+{
+    char d[1100];
+    lib_cover_dir(g, d, sizeof(d));
+    snprintf(out, n, "%s/.current", d);
+}
+
+static void current_get(const LibGame *g, char *out, size_t n)
+{
+    char p[1200];
+    current_path(g, p, sizeof(p));
+    size_t len = 0;
+    char *d = SDL_LoadFile(p, &len);
+    snprintf(out, n, "%.*s", d ? (int)len : 0, d ? d : "");
+    SDL_free(d);
+    out[strcspn(out, "\r\n")] = 0;
+}
+
+static void current_set(const LibGame *g, const char *name)
+{
+    char p[1200];
+    current_path(g, p, sizeof(p));
+    if (!name || !name[0]) {
+        SDL_RemovePath(p);
+        return;
+    }
+    SDL_SaveFile(p, name, strlen(name));
+}
+
+static void cover_reload(LibGame *g)
+{
+    if (g->cover_tex) {
+        ui_texture_free(g->cover_tex);
+        g->cover_tex = NULL;
+    }
+    g->cover_tried = false;
+}
+
+/* The picture at path as g's cover, kept in its folder as keep's (a file
+ * name there, made safe; NULL: it is the folder's file `as` already). */
+static bool cover_from(LibGame *g, const char *path, const char *keep, const char *as)
 {
     int w, h, c;
     uint8_t *px = stbi_load(path, &w, &h, &c, 4);
     if (!px) {
         return false;
     }
-    char to[1200];
+    char to[1200], dir[1200], name[256], safe[200];
     cover_path(&g->g, to, sizeof(to));
-    const bool ok = stbi_write_png(to, w, h, 4, px, w * 4) != 0;
-    stbi_image_free(px);
-    if (g->cover_tex) {
-        ui_texture_free(g->cover_tex);
-        g->cover_tex = NULL;
+    bool ok = stbi_write_png(to, w, h, 4, px, w * 4) != 0;
+    snprintf(name, sizeof(name), "%s", as ? as : "");
+    if (ok && keep) {
+        lib_cover_dir(g, dir, sizeof(dir));
+        make_dir(dir);
+        file_safe(keep, safe, sizeof(safe));
+        snprintf(name, sizeof(name), "%s.png", safe);
+        char kp[1500];
+        snprintf(kp, sizeof(kp), "%s/%s", dir, name);
+        stbi_write_png(kp, w, h, 4, px, w * 4);
     }
-    g->cover_tried = false;
+    stbi_image_free(px);
+    if (ok) {
+        current_set(g, name);
+        char np[1200];
+        none_path(&g->g, np, sizeof(np));
+        SDL_RemovePath(np);
+    }
+    cover_reload(g);
     return ok;
+}
+
+bool lib_set_cover_file(LibGame *g, const char *path)
+{
+    /* its name as the folder keeps it: the file's, without its extension */
+    const char *base = path + strlen(path);
+    while (base > path && base[-1] != '/' && base[-1] != '\\') {
+        base--;
+    }
+    char keep[256];
+    snprintf(keep, sizeof(keep), "%s", base);
+    char *dot = strrchr(keep, '.');
+    if (dot && dot != keep) {
+        *dot = 0;
+    }
+    return cover_from(g, path, keep, NULL);
+}
+
+static int name_cmp(const void *a, const void *b)
+{
+    return SDL_strcasecmp((const char *)a, (const char *)b);
+}
+
+int lib_cover_files(LibGame *g, char (*names)[256], int max)
+{
+    char dir[1200], cur[1200], in_use[256];
+    lib_cover_dir(g, dir, sizeof(dir));
+    cover_path(&g->g, cur, sizeof(cur));
+    current_get(g, in_use, sizeof(in_use));
+    char used[1500];
+    snprintf(used, sizeof(used), "%s/%s", dir, in_use);
+    if (SDL_GetPathInfo(cur, NULL) && (!in_use[0] || !SDL_GetPathInfo(used, NULL))) {
+        /* a cover from before the folder (fetched, or set): kept in it */
+        char safe[200], kp[1500];
+        file_safe(g->g.title, safe, sizeof(safe));
+        make_dir(dir);
+        snprintf(kp, sizeof(kp), "%s/%s.png", dir, safe);
+        for (int i = 2; SDL_GetPathInfo(kp, NULL) && i < 100; i++) {
+            snprintf(kp, sizeof(kp), "%s/%s %d.png", dir, safe, i);
+        }
+        size_t len = 0;
+        void *d = SDL_LoadFile(cur, &len);
+        if (d && SDL_SaveFile(kp, d, len)) {
+            current_set(g, strrchr(kp, '/') + 1);
+        }
+        SDL_free(d);
+    }
+    int n = 0, count = 0;
+    char **l = SDL_GlobDirectory(dir, NULL, 0, &count);
+    for (int i = 0; l && i < count && n < max; i++) {
+        if (is_pic_name(l[i]) && !strchr(l[i], '/') && !strchr(l[i], '\\')) {
+            snprintf(names[n++], 256, "%s", l[i]);
+        }
+    }
+    SDL_free(l);
+    qsort(names, (size_t)n, sizeof(names[0]), name_cmp);
+    return n;
+}
+
+bool lib_cover_is(const LibGame *g, const char *name)
+{
+    char in_use[256];
+    current_get(g, in_use, sizeof(in_use));
+    return in_use[0] && !SDL_strcasecmp(in_use, name);
+}
+
+bool lib_use_cover(LibGame *g, const char *name)
+{
+    char dir[1200], p[1500];
+    lib_cover_dir(g, dir, sizeof(dir));
+    snprintf(p, sizeof(p), "%s/%s", dir, name);
+    return cover_from(g, p, NULL, name);
+}
+
+bool lib_delete_cover_file(LibGame *g, const char *name)
+{
+    char dir[1200], p[1500];
+    lib_cover_dir(g, dir, sizeof(dir));
+    snprintf(p, sizeof(p), "%s/%s", dir, name);
+    if (!SDL_RemovePath(p)) {
+        return false;
+    }
+    if (lib_cover_is(g, name)) {
+        /* the one in use: the game's cover goes with it (kept, it would be
+         * copied into the folder again), none fetched for it again */
+        char cp[1200];
+        cover_path(&g->g, cp, sizeof(cp));
+        SDL_RemovePath(cp);
+        current_set(g, NULL);
+        none_path(&g->g, cp, sizeof(cp));
+        SDL_SaveFile(cp, "", 0);
+        cover_reload(g);
+    }
+    return true;
+}
+
+bool lib_has_cover(const LibGame *g)
+{
+    char p[1200];
+    cover_path(&g->g, p, sizeof(p));
+    return SDL_GetPathInfo(p, NULL);
+}
+
+bool lib_remove_cover(LibGame *g)
+{
+    char names[1][256];
+    lib_cover_files(g, names, 0);   /* (kept in the folder first, if it isn't) */
+    char p[1200];
+    cover_path(&g->g, p, sizeof(p));
+    SDL_RemovePath(p);
+    current_set(g, NULL);
+    none_path(&g->g, p, sizeof(p));
+    const bool ok = SDL_SaveFile(p, "", 0);
+    cover_reload(g);
+    return ok;
+}
+
+UiTex *lib_cover_file_tex(const LibGame *g, const char *name)
+{
+    static UiTex *s_tex;
+    static char s_key[600];
+    char key[600];
+    snprintf(key, sizeof(key), "%s/%s", g->g.key, name ? name : "");
+    if (!name || !name[0]) {
+        return NULL;
+    }
+    if (s_tex && !strcmp(s_key, key)) {
+        return s_tex;
+    }
+    if (s_tex) {
+        ui_texture_free(s_tex);
+        s_tex = NULL;
+    }
+    char dir[1200], p[1500];
+    lib_cover_dir(g, dir, sizeof(dir));
+    snprintf(p, sizeof(p), "%s/%s", dir, name);
+    s_tex = lib_load_png(p);
+    snprintf(s_key, sizeof(s_key), "%s", key);
+    return s_tex;
 }
 
 bool lib_icon_files(const LibGame *g, char *png, size_t pn, char *ico, size_t in)
@@ -2213,8 +2466,8 @@ static int fetch_thread(void *arg)
         if (if_none) {
             char have[1200];
             cover_path(&g->g, have, sizeof(have));
-            if (SDL_GetPathInfo(have, NULL)) {
-                continue;   /* it has one */
+            if (SDL_GetPathInfo(have, NULL) || cover_none(&g->g)) {
+                continue;   /* it has one, or it was taken off */
             }
         }
 #else
@@ -2305,7 +2558,7 @@ void lib_adopt(LibGame *g, bool fetch)
         }
     }
     cover_path(&g->g, p, sizeof(p));
-    if (fetch && !SDL_GetPathInfo(p, NULL)) {
+    if (fetch && !SDL_GetPathInfo(p, NULL) && !cover_none(&g->g)) {
         SDL_LockMutex(L.mu);
         if (L.nq < MAX_GAMES) {
             L.queue[L.nq++] = g;
@@ -2540,10 +2793,18 @@ UiTex *lib_cover_preview(const char *name, bool *failed)
 
 bool lib_set_cover_name(LibGame *g, const char *name)
 {
-    char p[1200];
+    char p[1200], keep[512];
     preview_path(name, p, sizeof(p));
     SDL_PathInfo pi;
-    return SDL_GetPathInfo(p, &pi) && pi.size > 0 && lib_set_cover_file(g, p);
+    if (!SDL_GetPathInfo(p, &pi) || pi.size <= 0) {
+        return false;
+    }
+    snprintf(keep, sizeof(keep), "%s", name);   /* kept by its name in the list, without ".png" */
+    const size_t l = strlen(keep);
+    if (l > 4 && !SDL_strcasecmp(keep + l - 4, ".png")) {
+        keep[l - 4] = 0;
+    }
+    return cover_from(g, p, keep, NULL);
 }
 
 bool lib_has_key(const char *key)
@@ -2577,7 +2838,8 @@ void lib_fetch_all_covers(void)
         char p[1200];
         cover_path(&L.games[i]->g, p, sizeof(p));
         LibGame *g = L.games[i];
-        if (!g->gone && !g->dup && !g->fetch_tried && !SDL_GetPathInfo(p, NULL) && L.nq < MAX_GAMES) {
+        if (!g->gone && !g->dup && !g->fetch_tried && !SDL_GetPathInfo(p, NULL) && !cover_none(&g->g) &&
+            L.nq < MAX_GAMES) {
             g->fetch_tried = true;      /* once a run (none online: not asked again each scan) */
 #endif
             L.queue[L.nq++] = g;

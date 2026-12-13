@@ -75,16 +75,21 @@ int hle_present_presets_state(char *why, size_t n, uint32_t *seq);
  * simulator's subframes, each refresh presented, the first one with each
  * new frame; 1 none, the default). */
 void hle_present_set_subframes(uint32_t n);
+/* Black frame insertion (#697): of each frame's subframes, the last n black
+ * (fewer than the subframes; 0 none). */
+void hle_present_set_bfi(uint32_t n);
 /* V-Sync: 1 on (the default), 0 off (tearing), 2 adaptive (#554: on, a
  * picture that missed its refresh shown at once, torn; on while the beam
  * simulator runs): applied at the next frame */
 void hle_present_set_vsync(int mode);
 /* The frame rate shown in the window's corner, 0 none (any thread). */
 void hle_present_set_osd(float fps);
-/* A game's brightness (#692), -50 to +50, 0 the picture as the game makes
- * it: a gamma curve after the game's own ramp, black and white kept and the
- * tones between them lifted or lowered (any thread; the next present). */
-void hle_present_set_brightness(int b);
+/* The picture's calibration (#692, hw/xbox/hle/calib.h): RGB range,
+ * brightness, contrast, saturation and gamma after the game's own ramp;
+ * NULL or all 0 the picture as the game makes it (any thread; the next
+ * present). */
+struct HleCalib;
+void hle_present_set_calib(const struct HleCalib *c);
 /* Fast forward on (#404): a >> in the picture's top right corner. */
 void hle_present_set_ff(bool on);
 /* Windows: the pictures drawn for the game's frame (vk/share.h, token: its

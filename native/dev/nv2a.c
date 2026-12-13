@@ -1049,6 +1049,7 @@ static uint64_t grid_at_or_after(uint64_t t, uint64_t vs, uint64_t pd, int64_t a
 #endif
 
 static unsigned g_vblank_k;     /* the display's refreshes a vblank, locked (0: not) */
+static unsigned g_lock_max = 4; /* ... at most (nc_dev_nv2a_set_lock_max) */
 
 static uint64_t place_vblank(uint64_t prev, bool *locked, bool *timed)
 {
@@ -1060,7 +1061,8 @@ static uint64_t place_vblank(uint64_t prev, bool *locked, bool *timed)
         return prev + frame;                /* no panel's vsyncs to keep to: free running */
     }
     const uint64_t k = (frame + pd / 2) / pd;
-    if (k < 1 || k > 4 || llabs((int64_t)(k * pd) - (int64_t)frame) > (int64_t)(frame / LOCK_PART)) {
+    if (k < 1 || k > __atomic_load_n(&g_lock_max, __ATOMIC_RELAXED) ||
+        llabs((int64_t)(k * pd) - (int64_t)frame) > (int64_t)(frame / LOCK_PART)) {
         return prev + frame;                /* 90 Hz and the like: free running */
     }
     *locked = true;
@@ -1091,6 +1093,11 @@ static uint64_t next_vblank(uint64_t prev)
         __atomic_store_n(&g_vblank_k, 0u, __ATOMIC_RELAXED);
     }
     return next;
+}
+
+void nc_dev_nv2a_set_lock_max(unsigned k)
+{
+    __atomic_store_n(&g_lock_max, k < 4 ? 4u : k > 8 ? 8u : k, __ATOMIC_RELAXED);
 }
 
 unsigned nc_dev_nv2a_vblank_refreshes(void)

@@ -32,6 +32,7 @@
 #include "native/app/ui/input_map.h"
 #include "native/app/ui/pointer.h"
 #include "native/app/ui/ui.h"
+#include "hw/xbox/hle/calib.h"
 #include "hw/xbox/hle/vk/swapchain.h"
 #include "hw/xbox/hle/vk/share.h"
 #include "native/app/ui/xbox_data.h"
@@ -39,6 +40,7 @@
 #include "native/app/win_aslr.h"
 #include "native/core/nbd_image.h"
 #include "native/core/gdox_image.h"
+#include "native/core/ram_image.h"
 #include "native/net/net.h"
 #include "native/core/fold_image.h"
 #include "native/app/win_frame.h"
@@ -114,6 +116,9 @@ static int g_disc_fd = -1;
 /* the disc in a drive (#606): held open for the run */
 static bool g_real_drive;
 static int g_drive_fd = -1;
+#ifndef XBASED_UWP
+static bool g_loadram;          /* the game's image read into memory before it boots (#696) */
+#endif
 static char g_drive_title[128];     /* its game's (the window's title) */
 static SDL_AtomicInt g_core_state; /* 0 booting, 1 running, -1 failed or stopped */
 static HleWindow g_nw;
@@ -2151,6 +2156,29 @@ static void overlay_tick(void)
         g_notice_t0 = ui_time();
     }
     const double now = ui_time();
+    static bool ram_told;
+    if (!ram_told && nc_ram_image_result() == NC_RAM_NO_ROOM && nc_present_shown()) {
+        ram_told = true;
+        notice(T(S_RAM_NO_ROOM), NULL);     /* (#696: read from the disc as always) */
+    }
+    const int ram = nc_ram_image_progress();
+    if (ram >= 0 && g_boot < 2 && !nc_present_shown()) {
+        /* the game's image read into memory before it boots (#696): how far */
+        ui_begin();
+        if (g_hold) {
+            ui_fill(g_hold, UI_WHITE);
+            ui_rect(0, 0, ui_w(), ui_h(), (UiColor){0, 0, 0, 150});
+        }
+        const float w = 420, x = (ui_w() - w) / 2, y = ui_h() - 120;
+        char t[160];
+        snprintf(t, sizeof(t), "%s  %d%%", T(S_RAM_LOADING), ram / 10);
+        ui_text_fit(ui_w() / 2, y, t, 20, UI_FONT_REGULAR, UI_WHITE, UI_ALIGN_CENTER, ui_w() - 80);
+        ui_round(x, y + 36, w, 8, 4, (UiColor){0x20, 0x30, 0x18, 0xFF});
+        ui_round(x, y + 36, w * (float)ram / 1000.0f, 8, 4, UI_GREEN);
+        ui_overlay_submit(true);
+        g_ov_up = true;
+        return;
+    }
     if (g_boot < 2) {
         const bool shown = nc_present_shown();
         if (!shown && (g_hold || g_fx)) {
@@ -2212,6 +2240,7 @@ static void overlay_tick(void)
         const float x = (ui_w() - w) / 2, y = (ui_h() - h) / 2 - 18;
         sbc_draw(x, y, w, 1.0f, g_sbp.sel, lights, NULL, sw, gear, tuner);
         ui_text_fit(ui_w() / 2, y + h + 18, T(S_SB_HINT), 18, UI_FONT_REGULAR, UI_GREEN_HI, UI_ALIGN_CENTER, w);
+        nc_osd_draw();
         ui_overlay_submit(false);
         g_ov_up = true;
         return;
@@ -2232,6 +2261,7 @@ static void overlay_tick(void)
         ui_text(x + 40, y + 10, g_notice, sz, UI_FONT_REGULAR, UI_WHITE, UI_ALIGN_LEFT);
         ui_set_alpha(1.0f);
         gun_sights(true);
+        nc_osd_draw();
         ui_overlay_submit(false);
         g_ov_up = true;
         return;
@@ -2239,9 +2269,11 @@ static void overlay_tick(void)
     if (g_notice[0] && g_notice_t0 > 0) {
         g_notice[0] = 0;
     }
-    if (gun_sights(false)) {
+    /* the light guns' sights, the frame rate's panel (#699) */
+    if (gun_sights(false) || nc_osd_panel()) {
         ui_begin();
         gun_sights(true);
+        nc_osd_draw();
         ui_overlay_submit(false);
         g_ov_up = true;
         return;
@@ -2264,6 +2296,12 @@ static struct {
     double bad_t0;          /* the refreshes not fitting it since (0: they do) */
     bool told;              /* this run's notice of it given */
     uint32_t seq;           /* the presets' outcome last looked at */
+    /* black frame insertion (#697): the black refreshes a frame asked for,
+     * the refreshes a frame it runs at (0: not), as the beam's */
+    int bfi;
+    unsigned bfi_k;
+    double bfi_bad_t0;
+    bool bfi_told;
 } g_pre;
 
 static void presets_apply(void)
@@ -2284,13 +2322,29 @@ static void presets_apply(void)
     if (beam && !g_pre.k) {
         tube[0] = 0;        /* not before the display's refreshes are seen to fit it */
     }
-    hle_present_set_subframes(beam && g_pre.k ? g_pre.k : 1);
+    /* black frames: not with the beam simulator, the vblank let lock to up
+     * to 8 refreshes for them (480 Hz) */
+    const bool bfi = !beam && g_pre.bfi > 0;
+    if (!bfi) {
+        g_pre.bfi_k = 0;
+        g_pre.bfi_bad_t0 = 0;
+    }
+    nc_dev_nv2a_set_lock_max(bfi ? 8 : 4);
+    const unsigned k = beam ? g_pre.k : g_pre.bfi_k;
+    hle_present_set_subframes(k ? k : 1);
+    hle_present_set_bfi(bfi && g_pre.bfi_k ? ((unsigned)g_pre.bfi < g_pre.bfi_k ? (unsigned)g_pre.bfi : g_pre.bfi_k - 1) : 0);
     hle_present_set_presets(sig, tube);
 }
 
-/* crt, sig: the settings' values (NULL: as they were) */
-static void presets_set(const char *crt, const char *sig)
+/* crt, sig: the settings' values (NULL: as they were); bfi the black
+ * frames' (-1: as it was) */
+static void presets_set(const char *crt, const char *sig, int bfi)
 {
+    if (bfi >= 0 && bfi != g_pre.bfi) {
+        g_pre.bfi = bfi;
+        g_pre.bfi_k = 0;
+        g_pre.bfi_bad_t0 = 0;
+    }
     if (crt) {
         snprintf(g_pre.crt, sizeof(g_pre.crt), "%s", crt);
     }
@@ -2298,6 +2352,45 @@ static void presets_set(const char *crt, const char *sig)
         snprintf(g_pre.sig, sizeof(g_pre.sig), "%s", sig);
     }
     presets_apply();
+}
+
+/* Each refresh, black frame insertion asked for (#697): on while the vblank
+ * keeps to 2-8 of the display's refreshes (as many black as asked, up to
+ * all but the first), off once it doesn't for a while (a notice, once a
+ * run), as the beam simulator below. */
+static void bfi_tick(void)
+{
+    if (g_pre.bfi <= 0) {
+        return;
+    }
+    const unsigned k = nc_dev_nv2a_vblank_refreshes();
+    const double now = ui_time();
+    if (k >= 2 && k <= 8) {
+        g_pre.bfi_bad_t0 = 0;
+        if (k != g_pre.bfi_k) {
+            g_pre.bfi_k = k;
+            nc_log("xbased-app", "black frame insertion: %u refreshes a frame, %u of them black", k,
+                   (unsigned)g_pre.bfi < k ? (unsigned)g_pre.bfi : k - 1);
+            presets_apply();
+        }
+        return;
+    }
+    if (g_pre.bfi_bad_t0 <= 0) {
+        g_pre.bfi_bad_t0 = now;
+    }
+    if (now - g_pre.bfi_bad_t0 < (g_pre.bfi_k ? 1.5 : 4.0)) {
+        return;
+    }
+    if (g_pre.bfi_k) {
+        g_pre.bfi_k = 0;
+        presets_apply();
+    }
+    if (!g_pre.bfi_told) {
+        g_pre.bfi_told = true;
+        nc_log("xbased-app", "black frame insertion: off, the vblank keeps to %u of the display's refreshes "
+               "(needs 2-8: a multiple of 60 Hz up to 480 for 60 Hz games, no G-Sync or FreeSync)", k);
+        notice(T(S_BFI_OFF), NULL);
+    }
 }
 
 /* Each refresh: a preset that couldn't be made told; the beam simulator on
@@ -2321,6 +2414,7 @@ static void presets_tick(void)
         }
     }
     if (!g_pre.beam) {
+        bfi_tick();
         return;
     }
     const unsigned k = nc_dev_nv2a_vblank_refreshes();
@@ -2362,6 +2456,19 @@ static const char *cfg_eff(const Config *global, const Config *game, const char 
         v = cfg_get(global, key);
     }
     return v && v[0] ? v : def;
+}
+
+/* The picture's calibration (#692) as it applies: each value the game's,
+ * else the global one; 1.3.4's brightness of a game (the same curve) its
+ * gamma when it has none of its own. */
+static void cfg_calib(const Config *global, const Config *game, HleCalib *c)
+{
+    c->limited = !strcmp(cfg_eff(global, game, "cal.range", "full"), "limited");
+    c->bright = atoi(cfg_eff(global, game, "cal.bright", "0"));
+    c->contrast = atoi(cfg_eff(global, game, "cal.contrast", "0"));
+    c->sat = atoi(cfg_eff(global, game, "cal.sat", "0"));
+    const char *g = game ? cfg_get(game, "cal.gamma") : NULL, *old = game ? cfg_get(game, "brightness") : NULL;
+    c->gamma = atoi(g && g[0] ? g : old && old[0] ? old : cfg_eff(global, NULL, "cal.gamma", "0"));
 }
 
 /* The settings the in-game menu changes with the game going on (#567), as
@@ -2485,6 +2592,8 @@ static void apply_cfg(const Config *global, const Config *game, bool sound)
     const Config *pick[2] = {game, global};
     int crop_h = 0, crop_v = 0;     /* none unless set (a game's back to "global" leaves none) */
     const char *crt = "0", *sig = "off";
+    int fps_level = -1;             /* (the counter's level once, the game's over the global one) */
+    int bfi = 0;
     for (int k = 1; k >= 0; k--) {
         const Config *c = pick[k];
         const char *v;
@@ -2520,8 +2629,13 @@ static void apply_cfg(const Config *global, const Config *game, bool sound)
             hle_present_set_vsync(atoi(v));   /* 0 off, 1 on, 2 adaptive (#554) */
         }
         if ((v = cfg_get(c, "showfps"))) {
-            nc_present_set_show_fps(atoi(v) != 0);
+            fps_level = atoi(v);
         }
+#ifndef XBASED_UWP
+        if ((v = cfg_get(c, "bfi"))) {
+            bfi = atoi(v);      /* black frames (#697; the Xbox: its compositor's vsyncs are 60 Hz) */
+        }
+#endif
         if (!sound) {
             continue;
         }
@@ -2539,9 +2653,15 @@ static void apply_cfg(const Config *global, const Config *game, bool sound)
         }
     }
     nc_present_set_crop(crop_h, crop_v);
-    presets_set(crt, sig);
-    /* a game's own (#692): none unless set, as the crop */
-    hle_present_set_brightness(atoi(cfg_eff(global, game, "brightness", "0")));
+    presets_set(crt, sig, bfi);
+    if (fps_level >= 0) {
+        nc_osd_set_level(fps_level);
+    }
+    /* the picture's calibration (#692): the game's own values, else the
+     * global ones, Original unless set */
+    HleCalib cal = {0};
+    cfg_calib(global, game, &cal);
+    hle_present_set_calib(&cal);
     g_fx = cfg_bool(global, "ui.fx", true);
 }
 
@@ -3100,12 +3220,17 @@ static void ff_apply(void)
     hle_present_set_ff(on);
 }
 
-/* The frame rate's counter on or off (its shortcut, #468): its setting
+/* The frame rate's counter on or off (its shortcut, #468), on again at the
+ * level it had (the number alone, off from the start): its setting
  * changed where it is set, the game's file if the game has it, else
  * xbased.ini, so the menu shows it as it is and the next run starts so. */
 static void fps_toggle(void)
 {
-    const bool on = !nc_present_show_fps();
+    static int last = 1;
+    if (nc_osd_level()) {
+        last = nc_osd_level();
+    }
+    const int level = nc_osd_level() ? 0 : last;
     Config global, game;
     cfg_load(&global, cfg_global_path());
     Config *c = &global;
@@ -3117,10 +3242,12 @@ static void fps_toggle(void)
             c = &game;
         }
     }
-    cfg_set_bool(c, "showfps", on);
+    char v[8];
+    snprintf(v, sizeof(v), "%d", level);
+    cfg_set(c, "showfps", v);
     cfg_save(c);
-    nc_present_set_show_fps(on);
-    nc_log("xbased-app", "frame rate %s", on ? "shown" : "hidden");
+    nc_osd_set_level(level);
+    nc_log("xbased-app", "frame rate %s", level ? "shown" : "hidden");
 }
 
 static void hotkey_do(SDL_Window *win, int h, bool down, int slot, bool *paused, bool minimized)
@@ -3636,6 +3763,7 @@ int main(int argc, char *argv[])
         nc_log("xbased-app", "online mode: original frame rate and speed, no patches, mods or cheats (%d settings "
                "left out)", dropped);
     }
+    HleCalib cal = {0};     /* the picture's calibration (#692): the global values, then the game's */
     for (int i = 0; i < g_nargs; i++) {
         const char *a = g_args[i];
         char resolved[2400];
@@ -3685,24 +3813,41 @@ int main(int argc, char *argv[])
         } else if (!strncmp(a, "downsample=", 11)) {
             nc_present_set_down(atoi(a + 11));
         } else if (!strncmp(a, "crt=", 4)) {
-            presets_set(a + 4, NULL);
+            presets_set(a + 4, NULL, -1);
         } else if (!strncmp(a, "signal=", 7)) {
-            presets_set(NULL, a + 7);
+            presets_set(NULL, a + 7, -1);
+#ifndef XBASED_UWP
+        } else if (!strncmp(a, "bfi=", 4)) {
+            presets_set(NULL, NULL, atoi(a + 4));
+#endif
         } else if (!strncmp(a, "vsync=", 6)) {
             hle_present_set_vsync(atoi(a + 6));
-        } else if (!strncmp(a, "brightness=", 11)) {
-            hle_present_set_brightness(atoi(a + 11));
+        } else if (!strncmp(a, "cal.range=", 10)) {
+            cal.limited = !strcmp(a + 10, "limited");
+        } else if (!strncmp(a, "cal.bright=", 11)) {
+            cal.bright = atoi(a + 11);
+        } else if (!strncmp(a, "cal.contrast=", 13)) {
+            cal.contrast = atoi(a + 13);
+        } else if (!strncmp(a, "cal.sat=", 8)) {
+            cal.sat = atoi(a + 8);
+        } else if (!strncmp(a, "cal.gamma=", 10) || !strncmp(a, "brightness=", 11)) {
+            cal.gamma = atoi(strchr(a, '=') + 1);   /* (brightness: 1.3.4's of a game, the same curve) */
         } else if (!strncmp(a, "volume=", 7)) {
             g_volume = atoi(a + 7) / 100.0f;
             nc_audio_set_volume(g_volume);
         } else if (!strncmp(a, "showfps=", 8)) {
-            nc_present_set_show_fps(atoi(a + 8) != 0);
+            nc_osd_set_level(atoi(a + 8));
+        } else if (!strncmp(a, "loadram=", 8)) {
+#ifndef XBASED_UWP
+            g_loadram = atoi(a + 8) != 0;   /* (the Xbox: its app's 5 GB don't hold a game's image) */
+#endif
         } else if (!strncmp(a, "mutebg=", 7)) {
 #ifndef XBASED_UWP
             g_mute_bg = atoi(a + 7) != 0;
 #endif
         }
     }
+    hle_present_set_calib(&cal);
     if (g_online) {
         nc_win_mods_cleanup(g_exe_dir);     /* none of the mods, the widescreen database's included */
     } else {
@@ -3875,12 +4020,16 @@ int main(int argc, char *argv[])
     wh_sync();          /* the wheels there already: each port's kind from the start (#556) */
     pads_changed();
 
+#ifndef XBASED_UWP
+    nc_ram_image_want(g_loadram && !g_real_drive);
+#endif
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 16u << 20);
     pthread_t core;
     pthread_create(&core, &attr, core_thread, NULL);
     pthread_attr_destroy(&attr);
+    nc_osd_set_vcpu(core);
 
     nc_win_thread_name("window");
     bool quit = false, paused = false, minimized = false, focused = true, told = false;

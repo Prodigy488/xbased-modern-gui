@@ -13,6 +13,8 @@
 #include "native/kernel/kernel.h"
 #include "native/core/irq.h"
 #include "native/core/xdvdfs.h"
+#include "native/core/chd_image.h"
+#include "native/core/ram_image.h"
 #include "native/state/sections.h"
 #include "native/state/state.h"
 
@@ -92,6 +94,13 @@ bool nc_chd_is(int fd) { (void)fd; return false; }
 bool nc_chd_read(int fd, void *buf, size_t len, uint64_t off) { (void)fd; (void)buf; (void)len; (void)off; return false; }
 uint64_t nc_chd_size(int fd) { (void)fd; return 0; }
 uint64_t nc_nbd_size(int fd) { (void)fd; return 0; }
+bool nc_ram_image_wanted(void) { return false; }
+bool nc_ram_image_read(int fd, void *buf, size_t len, uint64_t off) { (void)fd; (void)buf; (void)len; (void)off; return false; }
+void *nc_chd_reader_open(int fd) { (void)fd; return NULL; }
+bool nc_chd_reader_read(void *r, void *buf, size_t len, uint64_t off) { (void)r; (void)buf; (void)len; (void)off; return false; }
+void nc_chd_reader_close(void *r) { (void)r; }
+void nc_ram_image_load(int fd, const NcRamPart *parts, size_t n, const NcRamSource *src) { (void)fd; (void)parts; (void)n; (void)src; }
+void nc_ram_image_detach(int fd) { (void)fd; }
 void nc_vm_kpool(NcVm *vm, uint32_t pa, uint32_t len) { (void)vm; (void)pa; (void)len; }
 NcThread *nc_ps_thread_of(NcKernel *k, uint32_t ethread) { (void)k; (void)ethread; return NULL; }
 uint32_t nc_ke_mutant_owner(NcKernel *k, uint32_t mutant) { (void)k; (void)mutant; return 0; }

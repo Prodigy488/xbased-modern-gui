@@ -348,6 +348,30 @@ uint32_t nc_ob_handle(NcKernel *k, uint32_t object, enum NcObType type)
     return 0;
 }
 
+/* A thread's id handle: the Xbox kernel gives a thread its id by putting it
+ * in the handle table (ObInsertObject into UniqueThread), so the id is a
+ * handle of the thread too while it runs, closed as it ends. G-B.O.S. keeps
+ * its loader thread's id from CreateThread, not the handle, and asks
+ * GetExitCodeThread with it whether the loading is done: with an id that
+ * named nothing (or another object) the answer was "done" at once and the
+ * game read what wasn't loaded yet (#667). Marked in the table, so a thread
+ * of a state saved before (its id a plain number) closes nothing. */
+#define OB_THREAD_ID 0x100u
+
+uint32_t nc_ob_thread_id(NcKernel *k, uint32_t ethread)
+{
+    return nc_ob_handle(k, ethread, (enum NcObType)(NC_OB_THREAD | OB_THREAD_ID));
+}
+
+void nc_ob_thread_id_close(NcKernel *k, uint32_t ethread, uint32_t id)
+{
+    const uint32_t i = id / 4;
+    if (!(id & 3) && i && i < NC_MAX_HANDLES && k->handle_table[i].object == ethread &&
+        (uint32_t)k->handle_table[i].type == (NC_OB_THREAD | OB_THREAD_ID)) {
+        nc_ob_close(k, id);
+    }
+}
+
 uint32_t nc_ob_lookup(NcKernel *k, uint32_t handle, enum NcObType *type)
 {
     uint32_t i = handle / 4;
@@ -355,7 +379,7 @@ uint32_t nc_ob_lookup(NcKernel *k, uint32_t handle, enum NcObType *type)
         return 0;
     }
     if (type) {
-        *type = k->handle_table[i].type;
+        *type = (enum NcObType)(k->handle_table[i].type & ~OB_THREAD_ID);
     }
     return k->handle_table[i].object;
 }
@@ -368,7 +392,7 @@ bool nc_ob_close(NcKernel *k, uint32_t handle)
         return false;
     }
     const uint32_t object = k->handle_table[i].object;
-    const enum NcObType type = k->handle_table[i].type;
+    const enum NcObType type = (enum NcObType)(k->handle_table[i].type & ~OB_THREAD_ID);
     const uint32_t hdr = object - OB_HEADER;
     const uint32_t count = nc_vm_rd32(k->vm, hdr + 0x4) - 1;
     nc_vm_wr32(k->vm, hdr + 0x4, count);

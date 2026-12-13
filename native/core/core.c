@@ -380,6 +380,9 @@ bool nc_core_boot(NcCore *c, int disc_fd)
         nc_mods_after_load(&c->kernel, c->kernel.image_path);
         g_loaded = true;
     }
+    /* the disc into memory (#696): here, once the title's GPU is up, the
+     * app's progress on the screen meanwhile */
+    nc_disc_load_ram(&c->disc);
     return true;
 }
 

@@ -378,6 +378,10 @@ void nc_ob_mutant_owned(uint32_t mutant);
 void nc_ob_forget(void);
 uint32_t nc_ob_create(NcKernel *k, enum NcObType type, uint32_t body_size);
 uint32_t nc_ob_handle(NcKernel *k, uint32_t object, enum NcObType type);
+/* A thread's id (its ETHREAD's UniqueThread), a handle of the thread as the
+ * Xbox kernel's are, and its close as the thread ends (ob.c) */
+uint32_t nc_ob_thread_id(NcKernel *k, uint32_t ethread);
+void nc_ob_thread_id_close(NcKernel *k, uint32_t ethread, uint32_t id);
 uint32_t nc_ob_lookup(NcKernel *k, uint32_t handle, enum NcObType *type);
 bool nc_ob_close(NcKernel *k, uint32_t handle);
 void nc_ob_register(NcKernel *k);

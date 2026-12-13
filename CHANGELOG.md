@@ -1,5 +1,42 @@
 # xbased changelog
 
+## 1.3.5 (2026-12)
+
+### New
+- Calibration takes the place of each game's brightness (#692). RGB range
+  (full or limited), brightness, contrast, color saturation and gamma, each
+  with its own test pattern, for every game or just one. Original leaves the
+  picture as the game makes it, and a brightness set in 1.3.4 carries over
+  as its gamma.
+- The frame rate counter has levels (#690, #699). The number alone, with
+  the frame times, with their graph, and Full, which adds the 1% and 0.1%
+  lows, CPU and GPU use of the PC and of the emulated Xbox, memory and the
+  system. The number takes only the room its digits need and updates every
+  half second.
+- Black frame insertion, in Video right after the CRT filter and per game
+  (#697). 1 to 7 black frames after each frame, as many as the refresh
+  fits, and the help under it says which. It needs a fixed refresh and
+  can't be on with CRT Beam. Not on the Xbox.
+- Games can be loaded into RAM before they start, in System and per game
+  (#696). Only the parts the game's files use are read, CHDs on several
+  threads, with a progress bar. PC only.
+- Covers have one section in a game's menu. Download with the likeliest
+  names first and their pictures, the game's own covers, from a file, its
+  folder, or no cover at all.
+
+### Fixes
+- At high render scales on smaller GPUs, games with 2D could stutter while
+  the counter showed 60, as Dead or Alive 2 Ultimate at 6x (#715). The 2D
+  smoothing costs about half as much now, with the same picture.
+- Madden NFL 2002 had darker triangles flickering inside the players'
+  shadows (#716).
+- ESPN NFL 2K5 froze right after the intro of a Quick Game (#708).
+- Group S Challenge's rear view box was empty in the bumper view (#702).
+- World Racing ran far below 60 in races (#703).
+- Gundam Battle Operating Simulator stopped at Error 5, and its netboot
+  image wasn't recognized (#667).
+- The CRT beam simulator dropped many of its refreshes on Windows.
+
 ## 1.3.4 (2026-12)
 
 ### New

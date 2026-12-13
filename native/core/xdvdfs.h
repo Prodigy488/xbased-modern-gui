@@ -43,6 +43,9 @@ typedef struct NcDiscFile {
 
 bool nc_disc_open(NcDisc *d, int fd);
 void nc_disc_close(NcDisc *d);
+/* The image into memory before the title runs (#696, ram_image.h): the
+ * parts the disc's files and folders take, when the app wants it. */
+void nc_disc_load_ram(NcDisc *d);
 
 /* Finds a path such as "\\default.xbe" or "media/x.bin" (either slash,
  * case-insensitive). */

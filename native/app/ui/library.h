@@ -122,6 +122,20 @@ int64_t lib_last_played_time(void);
 /* A picture file (PNG or JPEG) as the game's box art: false if it can't
  * be read. The UI's thread. */
 bool lib_set_cover_file(LibGame *g, const char *path);
+/* A game's own covers (its folder, covers/<key>): those downloaded, set
+ * from a file or copied there by hand, their file names (A to Z); a cover
+ * from before the folder is put in it first. */
+void lib_cover_dir(const LibGame *g, char *out, size_t n);
+int lib_cover_files(LibGame *g, char (*names)[256], int max);
+bool lib_cover_is(const LibGame *g, const char *name);    /* the one in use */
+bool lib_use_cover(LibGame *g, const char *name);
+/* (the one in use: the game's cover goes too, as lib_remove_cover's) */
+bool lib_delete_cover_file(LibGame *g, const char *name);
+UiTex *lib_cover_file_tex(const LibGame *g, const char *name);
+bool lib_has_cover(const LibGame *g);
+/* The cover taken off (it stays in the folder): the default card, and no
+ * cover downloaded for the game by itself again until one is set. */
+bool lib_remove_cover(LibGame *g);
 /* The game's title icon as a file: its PNG; *ico an ICO of it (made on
  * the first call). False without one. */
 bool lib_icon_files(const LibGame *g, char *png, size_t pn, char *ico, size_t in);

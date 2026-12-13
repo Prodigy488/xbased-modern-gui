@@ -39,18 +39,6 @@ static struct {
     bool average;
 } g_dbg = {-1, -1, true};
 
-static bool g_show_fps;
-
-void nc_present_set_show_fps(bool on)
-{
-    g_show_fps = on;
-}
-
-bool nc_present_show_fps(void)
-{
-    return g_show_fps;
-}
-
 int nc_upscale_from_name(const char *v)
 {
     return v && (!strcmp(v, "fsr") || !strcmp(v, "sgsr")) ? NC_UPSCALE_FSR
@@ -129,6 +117,7 @@ static void count_frames(void)
 {
     const uint64_t now = now_ns();
     const uint64_t presented = hle_disp_stats().presented;
+    nc_osd_tick(presented);
     if (!g_win_start_ns) {
         g_win_start_ns = now;
         g_win_presented = g_seen_presented = presented;
@@ -379,7 +368,8 @@ bool nc_present_frame(HleWindow *win)
         hle_present_set_growth(kx, ky);
         __atomic_store_n(&g_shown, true, __ATOMIC_RELAXED);
     }
-    hle_present_set_osd(g_show_fps ? (g_fps > 0 ? g_fps : 0.01f) : 0);
+    const float fps = nc_osd_fps();
+    hle_present_set_osd(nc_osd_level() ? (fps > 0 ? fps : 0.01f) : 0);
     hle_present_end(sx, sy, fxaa, upscale, g_dbg.average, g_down, key);
     g_presented_ns = now_ns();
     if (fresh) {
