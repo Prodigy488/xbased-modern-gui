@@ -1,3 +1,14 @@
+## 1.3.6.7 (Modern GUI fork)
+
+- Back on this fork's own code. Builds 1.3.6.1 to 1.3.6.6 merged upstream xbased 1.3.6 into the fork; some games
+  looked worse after it (Jedi Academy's characters in shards, Thrillville), so this build is the fork as it was
+  in 1.0.76.46 again: its picture fixes, SMAA, frame interpolation, sharpening, movie cleanup and upscaled
+  textures with the upscaling speed setting. The version number is above 1.3.6.6 only so the updater offers it.
+- Save states made by 1.3.6.x builds do not load here (they are written by the newer core); in-game saves and
+  the console's hard disk are unaffected.
+- New: hold F4 (or hold Back on controller 1 for a second) to skip a cutscene: player 1's Start and A are pressed
+  over and over while it is held. A hint shows on screen when the game starts, and again when it opens a movie.
+
 # xbased changelog
 
 ## 1.0.76.46 (Modern GUI fork)

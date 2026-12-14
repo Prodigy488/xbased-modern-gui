@@ -797,6 +797,52 @@ static void quick_buttons(void)
     was_load = load;
 }
 
+unsigned nc_io_movie_opens(void);
+
+/* Skip a cutscene: while F4 is held (or Back on player 1's controller for over a second), player 1's Start and
+ * A are pressed and let go over and over, which is what a movie or an intro waits for; letting go stops it, so
+ * the menu after it is left alone. A hint shows when the game opens a movie file, and once at the start. */
+static void skip_cutscene_pad(NcPadState *s, bool focused, SDL_Gamepad *pad)
+{
+    static bool was;
+    static Uint64 back_since;
+    static unsigned seen_movies;
+    static Uint64 hint_at, boot_hint;
+    const Uint64 now = SDL_GetTicks();
+    bool back = false;
+    if (pad && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_BACK)) {
+        if (!back_since) {
+            back_since = now;
+        }
+        back = now - back_since > 1000;
+    } else {
+        back_since = 0;
+    }
+    const bool held = (focused && SDL_GetKeyboardState(NULL)[SDL_SCANCODE_F4]) || back;
+    if (held != was) {
+        was = held;
+        if (held) {
+            nc_log("xbased-app", "skip cutscene: held");
+        }
+    }
+    const unsigned movies = nc_io_movie_opens();
+    if (!boot_hint) {
+        boot_hint = now + 4000;
+    }
+    if (movies != seen_movies && now - hint_at > 6000) {
+        seen_movies = movies;
+        hint_at = now;
+        notice("Hold F4 (or hold Back on a controller) to skip this cutscene", NULL);
+    } else if (boot_hint != 1 && now > boot_hint) {
+        boot_hint = 1;
+        notice("Hold F4 (or hold Back on a controller) to skip cutscenes", NULL);
+    }
+    if (held && ((now / 120) & 1)) {
+        s->buttons |= NC_PAD_START;
+        s->analog[0] = 255;                 /* A */
+    }
+}
+
 static void update_pads(bool focused)
 {
     const bool *keys = SDL_GetKeyboardState(NULL);
@@ -838,6 +884,7 @@ static void update_pads(bool focused)
         s.ry = m.ry;
         if (i == 0) {
             nc_auto_pad(&s);
+            skip_cutscene_pad(&s, focused, pad);
         }
         nc_pad_set(i, &s);
         uint16_t l = 0, r = 0;

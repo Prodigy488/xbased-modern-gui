@@ -11,6 +11,7 @@
  * names. I/O completes synchronously: IoStatusBlock and the event are set
  * before the call returns; APC completion routines are not delivered yet.
  */
+#include <strings.h>
 #include "native/kernel/kernel.h"
 #include "native/core/irq.h"
 #include "native/core/xdvdfs.h"
@@ -1472,6 +1473,13 @@ bool nc_io_disc_lacks_language(const NcDisc *disc, int lang)
     return lacks;
 }
 
+/* how many movie files the title has opened (read by the window for its skip hint) */
+unsigned g_movie_opens;
+unsigned nc_io_movie_opens(void)
+{
+    return __atomic_load_n(&g_movie_opens, __ATOMIC_RELAXED);
+}
+
 static uint32_t do_open(NcKernel *k, uint32_t access, uint32_t share, uint32_t attrs, uint32_t disposition,
                         uint32_t options, uint32_t *handle, uint32_t *info)
 {
@@ -1485,6 +1493,18 @@ static uint32_t do_open(NcKernel *k, uint32_t access, uint32_t share, uint32_t a
     if (!canon(name, path, sizeof(path))) {
         nc_log("xbased-native-io", "open %s: no such drive", name);
         return STATUS_OBJECT_PATH_NOT_FOUND;
+    }
+    {
+        /* a movie being opened: the window offers to skip it (nc_io_movie_opens) */
+        const char *dot = strrchr(path, '.');
+        static const char *const ext[] = { ".bik", ".bk2", ".xmv", ".wmv", ".mpg", ".mpeg", ".mp4", ".pss", ".sfd",
+                                           ".vid", ".m2v", ".avi", ".smk", ".mov", ".ogv", ".webm", ".usm" };
+        for (unsigned e = 0; dot && e < sizeof(ext) / sizeof(ext[0]); e++) {
+            if (!strcasecmp(dot, ext[e])) {
+                __atomic_fetch_add(&g_movie_opens, 1, __ATOMIC_RELAXED);
+                break;
+            }
+        }
     }
     const char *rel;
     const int dev = device_of(path, &rel);
