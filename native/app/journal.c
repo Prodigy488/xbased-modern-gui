@@ -55,6 +55,7 @@ static const struct {
     {"catch-up timed out", NULL, "the GPU side timed out waiting for the game's draw commands"},
     {"contiguous allocation", " failed", "a memory allocation the game asked for failed (RAM full or fragmented)"},
     {"autofix: stalled", NULL, "the picture stalled (autofix saw no frames)"},
+    {"running again:", "fixtrial=", "autofix restarted the game with a trial fix"},
     {"DEVICE_LOST", NULL, "the GPU was lost (a driver reset)"},
     {"VK_ERROR", NULL, "a Vulkan call failed"},
     {"query information class", "not implemented", "a file query the game made is not implemented"},

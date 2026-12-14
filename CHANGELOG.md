@@ -1,5 +1,16 @@
 # xbased changelog
 
+## 1.3.6.5 (Modern GUI fork)
+
+- Fixed games being restarted by autofix after a minute or two of play. Autofix (the check that runs a stalled
+  game again with a trial fix) counts the frames drawn through the monitor that upstream compiles out of desktop
+  builds, so in 1.3.6.1 to 1.3.6.4 it counted none: after 90 seconds it decided every game had "stalled at
+  frame 0", showed a countdown and restarted the game, however well it ran. The frame count is now kept without
+  the monitor. (Checked: Auto Modellista, 2 minutes, 27 frame-rate readings, no stall; the same build before the
+  fix restarted it.) What this build can no longer see is a game that freezes after it has drawn frames; the
+  check catches a game that never draws one.
+- The journal names a run autofix restarted ("autofix restarted the game with a trial fix").
+
 ## 1.3.6.4 (Modern GUI fork)
 
 - A session journal, `logs/journal.txt`: one entry for every game that was run, kept across runs (xbased.log is

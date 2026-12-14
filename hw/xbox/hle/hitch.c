@@ -553,6 +553,13 @@ static void window(uint32_t id);
 void hle_hitch_pb_swap(uint32_t id)
 {
     start();
+    if (!g_hitch_on) {
+        /* The monitor is compiled out (XBASED_DIAG is 0 in a desktop build) or off. The front end's stall check
+         * (autofix) reads the frames drawn from here: left at 0 it saw "no frame for 90 s" in every game, however
+         * well it ran, and restarted the game with a trial fix. The count is all it needs. */
+        __atomic_fetch_add(&g_frames_closed, 1, __ATOMIC_RELAXED);
+        return;
+    }
     window(id);
 }
 
