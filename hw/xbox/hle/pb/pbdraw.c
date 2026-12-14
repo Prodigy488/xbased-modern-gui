@@ -6832,6 +6832,9 @@ static void draw_arrays(void)
         hi = hi_o + xtra;
         n = g_pd.nidx;
     }
+    if (!g_pd.nidx) {
+        return;                             /* every triangle was clipped away: nothing to draw */
+    }
     uint8_t *dstp[HLE_DRAW_MAX_BIND] = { 0 };
     HleCmdDraw d;
     memset(&d, 0, sizeof(d));
@@ -6880,7 +6883,7 @@ static void draw_arrays(void)
      * alignment (vb_realign), no strips joined, and not under the fog a
      * program finds left (vk/draw.c reads it by the vertex's place in the
      * run). */
-    bool gat = !joined && !g_fogc.on && hi - lo + 1 > 4 * n + 256;
+    bool gat = !joined && !xtra && !g_fogc.on && hi - lo + 1 > 4 * n + 256;
     for (unsigned b = 0; b < d.nbind && gat; b++) {
 #ifdef XBASED_DOZEN
         const bool realign = hle_quirk(HLE_QUIRK_VB_ALIGN | HLE_QUIRK_VB_ALIGN4) && vb_misaligned(&d, b, base[b]);
@@ -6932,11 +6935,11 @@ static void draw_arrays(void)
             }
         } else {
             memcpy(dst, src, len);
-        if (lenx > len) {
-            memset(dst + len, 0, lenx - len);
+            if (lenx > len) {
+                memset(dst + len, 0, lenx - len);
+            }
         }
         dstp[b] = dst;
-        }
         d.bind_off[b] = off;
         g_pd.vb_copied++;
         bool pos = ((R(NV097_SET_VERTEX_DATA_ARRAY_FORMAT) >> 4) & 0xF) && ((d.attr[0] >> 8) & 0xFF) == b;
@@ -7200,7 +7203,9 @@ static void draw_prim(void)
         }
     } else {
         draw_arrays();
-        carry_latch(g_pd.idx[g_pd.nidx - 1], NULL);
+        if (g_pd.nidx) {
+            carry_latch(g_pd.idx[g_pd.nidx - 1], NULL);
+        }
         n = g_pd.nidx;
     }
     if ((R(NV097_SET_TRANSFORM_EXECUTION_MODE) & 3) == 2) {

@@ -1,5 +1,13 @@
 # xbased changelog
 
+## 1.3.6.3 (Modern GUI fork)
+
+- Fixed a crash in Tony Hawk's Pro Skater 2x (and any game that draws only geometry the fork's near-plane
+  clipper throws away): when every triangle of a draw was clipped, the draw code read the index list one slot
+  before its start and the emulator stopped with an access violation. Such a draw is now skipped.
+- Played through every game in the library for a few minutes each (menus, intros, loading, some gameplay,
+  keyboard-driven): none crashed.
+
 ## 1.3.6.2 (Modern GUI fork)
 
 - Automatic texture upscaling and texture packs work again: in 1.3.6.1 the fork's texture code sat in a part of
