@@ -7,6 +7,8 @@
 #define XBASED_VERSION_H
 
 #define XBASED_VERSION "@XBASED_VERSION@"
+/* the commit the build was made from (a crash's exe offsets mean nothing without the exact build) */
+#define XBASED_BUILD "@XBASED_GIT@"
 /* FILEVERSION / PRODUCTVERSION: major, minor, patch, 0 */
 #define XBASED_VERSION_RC @XBASED_VERSION_RC@
 

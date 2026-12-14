@@ -1,5 +1,19 @@
 # xbased changelog
 
+## 1.3.6.4 (Modern GUI fork)
+
+- A session journal, `logs/journal.txt`: one entry for every game that was run, kept across runs (xbased.log is
+  written over by the next launch). Each entry has the game and its disc, when it ran and for how long, the
+  frame rate (average, lowest), the GPU and driver, the settings, and how it ended: a normal exit, an xbased
+  crash (with the crash's exe offsets and frames), the game stopped by a fault in its own code (the reason,
+  and the memory fault behind it), a boot failure, or no exit line at all (killed, or crashed hard). It lists
+  the problems the log showed (GPU timeouts, failed memory allocations, a stalled picture, failed shaders and
+  texture work), the last file the game opened, and, for a run that ended badly, the last lines of its log.
+  Send that one file with a report.
+- The log of a run that ended badly is kept under a name that says so (`... [CRASH].log`, `[STOPPED]`,
+  `[NO EXIT]`) and kept longer: the 60 newest of those, besides the 40 newest of the others.
+- The log's first line names the exact build (`1.3.6.4+<commit>`), so a crash's offsets can be matched to it.
+
 ## 1.3.6.3 (Modern GUI fork)
 
 - Fixed a crash in Tony Hawk's Pro Skater 2x (and any game that draws only geometry the fork's near-plane

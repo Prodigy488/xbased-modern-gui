@@ -27,6 +27,7 @@
 #include <math.h>
 
 #include "native/app/app.h"
+#include "native/app/journal.h"
 #include "native/app/ui/autofix.h"
 #include "native/app/ui/compat_scan.h"
 #include "native/app/ui/config.h"
@@ -482,6 +483,28 @@ static void on_hangup(int sig)
 }
 #endif
 
+/* A run's end, for the journal (journal.h): the line that says the game's own process ended, then the entry for
+ * the game that ran in it (none for a run that goes on in another process: code bit 30). */
+static bool g_ran_game;        /* this process started a game (the dashboard's does not: no entry of its own) */
+
+static void journal_finish(int code)
+{
+    if (!g_ran_game) {
+        return;
+    }
+    nc_log("xbased-app", "exit: the run ended (code %d)", code);
+    if (code & 0x40000000) {
+        return;
+    }
+    char dir[MAX_PATH + 16], lp[MAX_PATH + 16], tag[32];
+    snprintf(dir, sizeof(dir), "%slogs", g_data_dir);
+    snprintf(lp, sizeof(lp), "%sxbased.log", g_data_dir);
+    SDL_CreateDirectory(dir);
+    if (nc_journal_record(lp, dir, NULL, true, tag, sizeof(tag))) {
+        nc_log("xbased-journal", "entry written (result: %s)", tag[0] ? tag : "normal");
+    }
+}
+
 static _Noreturn void exit_now(int code)
 {
     /* automatic texture upscaling: what this run wrote out goes to the upscaler, which runs on after it */
@@ -501,6 +524,7 @@ static _Noreturn void exit_now(int code)
     saves_finish();         /* a savestate being written: whole first */
     nc_hle_save_caches();   /* the shaders built since their last write */
     paused_note();
+    journal_finish(code);
 #ifdef XBASED_UWP
     dash_save_wait();       /* the settings the in-game menu saved: written */
     /* one process for all (uwp.h): back to the dashboard is the app started
@@ -3356,8 +3380,12 @@ static void log_keep(const char *path)
     if (!SDL_GetPathInfo(path, &pi) || !SDL_TimeToDateTime(pi.modify_time, &dt, true)) {
         memset(&dt, 0, sizeof(dt));
     }
-    snprintf(to, sizeof(to), "%s/%04d%02d%02d-%02d%02d%02d %s.log", dir, dt.year, dt.month, dt.day, dt.hour,
-             dt.minute, dt.second, name);
+    char stem[300], tag[32];
+    snprintf(stem, sizeof(stem), "%04d%02d%02d-%02d%02d%02d %s", dt.year, dt.month, dt.day, dt.hour, dt.minute,
+             dt.second, name);
+    /* the journal's entry for the run, and how it ended (a crash's log is named for it and kept longer) */
+    nc_journal_record(path, dir, stem, false, tag, sizeof(tag));
+    snprintf(to, sizeof(to), "%s/%s%s%s%s.log", dir, stem, tag[0] ? " [" : "", tag, tag[0] ? "]" : "");
     remove(to);
     if (rename(path, to) != 0) {
         return;
@@ -3374,10 +3402,16 @@ static void log_keep(const char *path)
             }
         }
     }
-    for (int i = 0; names && i < count - 40; i++) {
-        char old[MAX_PATH + 300];
-        snprintf(old, sizeof(old), "%s/%s", dir, names[i]);
-        remove(old);
+    /* the 40 newest logs, and the 60 newest of the runs that ended badly besides (named "... [CRASH].log") */
+    int plain = 0, bad = 0;
+    for (int i = count - 1; names && i >= 0; i--) {
+        const size_t nl = strlen(names[i]);
+        const bool tagged = nl > 6 && !strcmp(names[i] + nl - 5, "].log");
+        if (tagged ? ++bad > 60 : ++plain > 40) {
+            char old[MAX_PATH + 300];
+            snprintf(old, sizeof(old), "%s/%s", dir, names[i]);
+            remove(old);
+        }
     }
     SDL_free(names);
 }
@@ -3932,7 +3966,7 @@ int main(int argc, char *argv[])
     atexit(exit_note);
     signal(SIGABRT, signal_note);
     signal(SIGTERM, signal_note);
-    nc_log("xbased-app", "xbased " XBASED_VERSION " (Modern GUI fork of xbased, an original Xbox emulator by crazyriddler, based on xbased), " NC_PLATFORM_NAME);
+    nc_log("xbased-app", "xbased " XBASED_VERSION "+" XBASED_BUILD " (Modern GUI fork of xbased, an original Xbox emulator by crazyriddler, based on xbased), " NC_PLATFORM_NAME);
     nc_win_mods_cleanup(g_exe_dir);     /* what an update took away (win_mods.h) */
 
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
@@ -4322,6 +4356,7 @@ int main(int argc, char *argv[])
     nc_present_set_widescreen(opt.video >= 0 && (opt.video & NC_VIDEO_WIDESCREEN));
     nc_present_set_widescreen_patch(!g_online && nc_win_mods_widescreen());
     nc_log("xbased-app", "native core: disc %s, hdd %s%s", g_disc, hdd, opt.uncap ? ", frame rate uncapped" : "");
+    g_ran_game = true;
     if (!xbox_dash && g_disc_fd >= 0) {
         /* the lead before a run: kernel functions the title imports that this build doesn't have */
         char names[600];

@@ -3,6 +3,7 @@
 # app/vsync.c), and the dashboard (app/ui/).
 set(NC_APP_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/app/win_main.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/app/journal.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/app/texauto.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/app/texscan.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/app/win_mods.c"
@@ -81,13 +82,18 @@ endif()
 set_target_properties(xbased PROPERTIES OUTPUT_NAME xbased)
 # xbased's version, set here alone: the app's (xbased_version.h, from
 # app/version.h.in) and the executable's version information (xbased.rc)
-set(XBASED_VERSION 1.3.6.3)
+set(XBASED_VERSION 1.3.6.4)
 string(REPLACE "." ";" XBASED_VERSION_PARTS "${XBASED_VERSION}")
 list(LENGTH XBASED_VERSION_PARTS XBASED_VERSION_N)
 if(XBASED_VERSION_N LESS 4)
   list(APPEND XBASED_VERSION_PARTS 0)
 endif()
 string(REPLACE ";" "," XBASED_VERSION_RC "${XBASED_VERSION_PARTS}")
+execute_process(COMMAND git -C "${CMAKE_CURRENT_SOURCE_DIR}" rev-parse --short=9 HEAD
+  OUTPUT_VARIABLE XBASED_GIT OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+if(NOT XBASED_GIT)
+  set(XBASED_GIT "unknown")
+endif()
 configure_file("${CMAKE_CURRENT_SOURCE_DIR}/app/version.h.in" "${CMAKE_CURRENT_BINARY_DIR}/gen/xbased_version.h" @ONLY)
 if(XBASED_UWP)
   # the package's manifest at this version, beside xbased.exe (app/uwp: its
