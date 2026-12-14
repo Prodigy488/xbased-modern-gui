@@ -1,5 +1,5 @@
 /*
- * hakuX native core — threads and the scheduler.
+ * xbased native core — threads and the scheduler.
  *
  * Every guest thread runs on the core's one JIT thread. A thread that isn't
  * running keeps its CPU state in NcThread.ctx; switching happens inside a
@@ -105,7 +105,7 @@ bool nc_ps_stack_alloc(NcKernel *k, uint32_t size, uint32_t *base)
     }
     const uint32_t slot = k->next_stack_va;
     if (span > NC_GPU_WINDOW - slot) {
-        nc_log("hakuX-native", "ps: the stack region is full (%u KiB more asked)", size >> 10);
+        nc_log("xbased-native", "ps: the stack region is full (%u KiB more asked)", size >> 10);
         return false;
     }
     if (!nc_vm_alloc_at(k->vm, slot + STACK_GUARD, size, NULL)) {
@@ -141,7 +141,7 @@ static NcThread *thread_create(NcKernel *k, uint32_t stack_size, uint32_t tls_si
         }
     }
     if (!t) {
-        nc_log("hakuX-native", "ps: out of thread slots");
+        nc_log("xbased-native", "ps: out of thread slots");
         return NULL;
     }
     if ((unsigned)(t - k->threads) + 1 > k->threads_hi) {
@@ -262,7 +262,7 @@ void nc_ps_old_stacks(NcKernel *k)
         }
     }
     if (n) {
-        nc_log("hakuX-native", "ps: %u threads from an older state: a page over each stack", n);
+        nc_log("xbased-native", "ps: %u threads from an older state: a page over each stack", n);
     }
 }
 
@@ -308,7 +308,7 @@ NcThread *nc_ps_kernel_thread(NcKernel *k, uint32_t stack_size, int priority)
     NcThread *t = thread_create(k, stack_size, 0, 0);
     if (t) {
         t->priority = priority;
-        nc_log("hakuX-native", "ps: kernel thread %u, priority %d, stack %08x-%08x", t->id, priority,
+        nc_log("xbased-native", "ps: kernel thread %u, priority %d, stack %08x-%08x", t->id, priority,
                t->stack_limit, t->stack_base);
     }
     return t;
@@ -613,7 +613,7 @@ static uint64_t PsCreateSystemThreadEx(NcKernel *k, NcFrame *f, const uint32_t *
     }
     t->state = NC_T_READY;
     t->suspend = (a[7] & 0xff) ? 1 : 0;
-    nc_log("hakuX-native", "ps: thread %u created: start %08x (%s), stack %08x-%08x, tls %u%s, handle %x", t->id,
+    nc_log("xbased-native", "ps: thread %u created: start %08x (%s), stack %08x-%08x, tls %u%s, handle %x", t->id,
            a[5], a[9] ? "via system routine" : "direct", t->stack_limit, t->stack_base, a[3],
            t->suspend ? ", suspended" : "", h);
     return NC_STATUS_SUCCESS;
@@ -653,7 +653,7 @@ void nc_ps_debug_resume(NcKernel *k, unsigned id)
     for (unsigned i = 0; i < NC_MAX_THREADS; i++) {
         NcThread *t = &k->threads[i];
         if (t->state != NC_T_FREE && t->id == id) {
-            nc_log("hakuX-native", "debug: t%u resumed (suspend count was %u)", id, resume(k, t));
+            nc_log("xbased-native", "debug: t%u resumed (suspend count was %u)", id, resume(k, t));
             return;
         }
     }
@@ -710,7 +710,7 @@ static uint64_t KeResumeThread(NcKernel *k, NcFrame *f, const uint32_t *a)
 /* PsTerminateSystemThread(ExitStatus): never returns. */
 static uint64_t PsTerminateSystemThread(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
-    nc_log("hakuX-native", "ps: thread %u exits (%08x)", k->current ? k->current->id : 0, a[0]);
+    nc_log("xbased-native", "ps: thread %u exits (%08x)", k->current ? k->current->id : 0, a[0]);
     nc_ps_terminate_current(k, a[0]);
     return 0;
 }
@@ -730,7 +730,7 @@ void nc_ps_register(NcKernel *k)
 static void dump_bytes(NcKernel *k, int fd, const char *what, uint32_t va, unsigned before, unsigned len)
 {
     char line[400];
-    int n = snprintf(line, sizeof(line), "hakuX-native-frontier:   bytes %s %08x:", what, va - before);
+    int n = snprintf(line, sizeof(line), "xbased-native-frontier:   bytes %s %08x:", what, va - before);
     for (unsigned i = 0; i < len && n < (int)sizeof(line) - 6; i++) {
         const uint32_t a = va - before + i;
         if (nc_vm_phys(k->vm, a) == UINT32_MAX) {
@@ -760,7 +760,7 @@ void nc_kernel_dump_threads(NcKernel *k, int fd)
         const bool cur = t == k->current;
         const uint32_t eip = cur && k->frame ? nc_frame_eip(k->frame) : nc_context_eip(&t->ctx);
         const uint32_t esp = cur && k->frame ? nc_frame_gpr(k->frame, NC_ESP) : nc_context_gpr(&t->ctx, NC_ESP);
-        int n = snprintf(line, sizeof(line), "hakuX-native-frontier:   thread t%u %s prio %d%s eip %08x esp %08x",
+        int n = snprintf(line, sizeof(line), "xbased-native-frontier:   thread t%u %s prio %d%s eip %08x esp %08x",
                          t->id, k_state[t->state], t->priority, t->suspend ? " suspended" : "", eip, esp);
         if (t->state == NC_T_WAITING) {
             n += snprintf(line + n, sizeof(line) - (size_t)n, " | wait%s%s", t->wait.wait_all ? " all" : "",

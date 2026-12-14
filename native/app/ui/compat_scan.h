@@ -1,5 +1,5 @@
 /*
- * hakuX front end — the library scan (compat_scan.c): for each game, the kernel functions its
+ * xbased front end — the library scan (compat_scan.c): for each game, the kernel functions its
  * default.xbe imports that this emulator doesn't implement (a call to one stops the game), read
  * from the images without running them, with a report file.
  */

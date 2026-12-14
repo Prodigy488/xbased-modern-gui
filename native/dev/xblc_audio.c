@@ -1,5 +1,5 @@
 /*
- * hakuX native core — the headset's (xid_xblc.c) sound: the PC's default microphone in, the game's sound device
+ * xbased native core — the headset's (xid_xblc.c) sound: the PC's default microphone in, the game's sound device
  * out, as SDL3 audio streams (mono signed 16-bit at the headset's rate). Opened by a thread of their own when the
  * title first uses the headset (a microphone can take a moment to open, or ask the system's permission), so the
  * USB frames never wait for it; until then the microphone is silent and the speaker's samples are dropped.
@@ -27,10 +27,10 @@ static int SDLCALL open_thread(void *arg)
         g_spk = SDL_OpenAudioDeviceStream(nc_audio_output_device(), &spec, NULL, NULL);
         g_mic = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_RECORDING, &spec, NULL, NULL);
     }
-    nc_log("hakuX-native-usb", "headset: speaker %s, microphone %s%s%s", g_spk ? "open" : "not available",
+    nc_log("xbased-native-usb", "headset: speaker %s, microphone %s%s%s", g_spk ? "open" : "not available",
            g_mic ? "open" : "not available", g_mic ? "" : " (SDL: ", g_mic ? "" : SDL_GetError());
     if (!g_mic) {
-        nc_log("hakuX-native-usb", "headset: no microphone: the system may be asking for permission, or has none");
+        nc_log("xbased-native-usb", "headset: no microphone: the system may be asking for permission, or has none");
     }
     if (g_spk) {
         SDL_ResumeAudioStreamDevice(g_spk);

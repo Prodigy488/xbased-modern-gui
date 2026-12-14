@@ -1,5 +1,5 @@
 /*
- * hakuX front end — the Steel Battalion controller from a keyboard and a
+ * xbased front end — the Steel Battalion controller from a keyboard and a
  * gamepad. See sbc_map.h and README.md ("Steel Battalion") for the layout.
  */
 #include "native/app/ui/sbc_map.h"

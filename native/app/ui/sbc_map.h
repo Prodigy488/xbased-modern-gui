@@ -1,5 +1,5 @@
 /*
- * hakuX front end — the Steel Battalion controller from a keyboard and a
+ * xbased front end — the Steel Battalion controller from a keyboard and a
  * gamepad (sbc_map.c): its 40-odd buttons, two levers, sight stick, pedals,
  * tuner dial and gear lever, read from the keys (all of them) and the pad
  * (the ones the game is played with, the rest under the Back button).

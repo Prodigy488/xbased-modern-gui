@@ -191,7 +191,7 @@ static int SDLCALL scan_thread(void *arg)
         fprintf(m, "%u textures in %u containers, %u written\n", s->found, s->containers, s->written);
         fclose(m);
     }
-    nc_log("hakuX-app", "texture scan: %s read (%.0f MiB in %.1f s): %u textures in %u XPR containers, %u written "
+    nc_log("xbased-app", "texture scan: %s read (%.0f MiB in %.1f s): %u textures in %u XPR containers, %u written "
            "out for the upscaler%s", s->disc, (double)s->bytes / 1048576.0, (double)(SDL_GetTicks() - t0) / 1000.0,
            s->found, s->containers, s->written,
            s->found ? "" : " (this game keeps its textures another way: they are learned as it plays)");

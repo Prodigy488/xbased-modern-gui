@@ -1,5 +1,5 @@
 /*
- * hakuX native core — the Steel Battalion controller: an XID device (class
+ * xbased native core — the Steel Battalion controller: an XID device (class
  * 0x58, bType 0x80) with a 26-byte input report on interrupt IN 2 and the
  * 22-byte panel report (the lamps) on interrupt OUT 1. Steel Battalion
  * (title 43430002) will not play with a gamepad: it looks for this one.
@@ -110,7 +110,7 @@ static void log_lamps(const uint8_t *r)
     if (n == (int)strlen("steel battalion controller: lamps lit:")) {
         snprintf(line + n, sizeof(line) - (size_t)n, " none");
     }
-    nc_log("hakuX-native-usb", "%s", line);
+    nc_log("xbased-native-usb", "%s", line);
 }
 
 static void take_lamps(const uint8_t *r, int len)
@@ -125,7 +125,7 @@ static void take_lamps(const uint8_t *r, int len)
     const unsigned n = ++g_lamp_reports;
     pthread_mutex_unlock(&g_lock);
     if (n == 1) {
-        nc_log("hakuX-native-usb", "steel battalion controller: the title sent its panel report (%d bytes)", len);
+        nc_log("xbased-native-usb", "steel battalion controller: the title sent its panel report (%d bytes)", len);
     }
     log_lamps(l);
 }
@@ -149,7 +149,7 @@ static void log_changes(const uint8_t r[SBC_IN_LEN])
     }
     memcpy(last, now, sizeof(now));
     logged++;
-    nc_log("hakuX-native-usb",
+    nc_log("xbased-native-usb",
            "steel battalion controller: the title reads buttons %02x %02x %02x %02x %02x, pedals %x %x %x, tuner %u, gear %d",
            now[0], now[1], now[2], now[3], now[4], now[5], now[6], now[7], now[8], (int8_t)now[9]);
 }
@@ -194,7 +194,7 @@ static int sbc_control(NcUsbDev *d, const uint8_t *s, uint8_t *data, int len)
         }
         return NC_USB_STALL;
     default:
-        nc_log("hakuX-native-usb", "steel battalion controller: unhandled request %02x %02x value %04x", type, req,
+        nc_log("xbased-native-usb", "steel battalion controller: unhandled request %02x %02x value %04x", type, req,
                value);
         return NC_USB_STALL;
     }
@@ -210,7 +210,7 @@ static int sbc_data(NcUsbDev *d, bool in, int ep, uint8_t *buf, int len)
         static bool polled;
         if (!polled) {
             polled = true;
-            nc_log("hakuX-native-usb", "steel battalion controller: polled");
+            nc_log("xbased-native-usb", "steel battalion controller: polled");
         }
         uint8_t r[SBC_IN_LEN];
         make_report(r);

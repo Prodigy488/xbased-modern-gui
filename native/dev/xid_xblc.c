@@ -1,5 +1,5 @@
 /*
- * hakuX native core — the Xbox Live Communicator (the headset): a USB 1.1 device with two interfaces of one
+ * xbased native core — the Xbox Live Communicator (the headset): a USB 1.1 device with two interfaces of one
  * isochronous endpoint each, the speaker (endpoint 4, OUT) and the microphone (endpoint 5, IN), mono signed 16-bit
  * samples at one rate for both (8000, 11025, 16000, 22050 or 24000 Hz, set by a vendor request), 48 bytes at most
  * a frame. It goes in a controller's memory unit slot (port 2 of its hub).
@@ -67,7 +67,7 @@ static int xblc_control(NcUsbDev *d, const uint8_t *s, uint8_t *data, int len)
         const uint16_t value = nc_rd16(s + 2), index = nc_rd16(s + 4);
         if (index == 0 && (value >> 8) == 1 && (value & 0xff) < 5) {
             g_rate = k_rates[value & 0xff];
-            nc_log("hakuX-native-usb", "headset: sample rate %u Hz", g_rate);
+            nc_log("xbased-native-usb", "headset: sample rate %u Hz", g_rate);
             if (g_audio.set_rate) {
                 g_audio.set_rate(g_rate);
             }

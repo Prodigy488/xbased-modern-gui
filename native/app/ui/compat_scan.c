@@ -1,5 +1,5 @@
 /*
- * hakuX front end — the library scan: see compat_scan.h.
+ * xbased front end — the library scan: see compat_scan.h.
  *
  * What it can tell: a game that imports a kernel function this emulator lacks stops the moment it
  * calls it ("kunimpl <ordinal> <name>" in the log). Many titles import such functions and never

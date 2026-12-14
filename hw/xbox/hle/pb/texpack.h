@@ -1,5 +1,5 @@
 /*
- * hakuX HLE GPU — texture packs: a game's textures written out as PNG files, and PNG files of the same names
+ * xbased HLE GPU — texture packs: a game's textures written out as PNG files, and PNG files of the same names
  * drawn in their place (any size). The files are in <base>textures/<title id>/ (dumps in its dump/ folder), named
  * by a hash of the texture as the game holds it (XXH3-64 of its largest level's bytes, then of its palette, its
  * format and size). hle_host_texpack(): bit 0 use packs, bit 1 write the textures out, bit 2 both, for an

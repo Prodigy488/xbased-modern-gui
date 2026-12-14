@@ -1,4 +1,4 @@
-# hakuX native core: the HLE GPU layer (hw/xbox/hle) on its host interface
+# xbased native core: the HLE GPU layer (hw/xbox/hle) on its host interface
 # (hw/xbox/hle/host.h, native/hle) and the GLib subset (native/compat/glib);
 # the MCPX APU (native/dev/apu).
 #
@@ -41,7 +41,7 @@ target_include_directories(nc_glib PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/compat/gl
 set(NC_VSH "${NC_DEPS}/root/subprojects/nv2a_vsh_cpu/src")
 
 # Every HLE GPU source.
-add_library(hakux_hle STATIC
+add_library(xbased_hle STATIC
   ${NC_HLE}/hle.c
   ${NC_HLE}/hitch.c
   ${NC_HLE}/core/title.c
@@ -92,24 +92,24 @@ add_library(hakux_hle STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/hle/host_native.c
   ${CMAKE_CURRENT_SOURCE_DIR}/hle/dirty.c
 )
-target_include_directories(hakux_hle PUBLIC "${NC_REPO}" "${NC_DEPS}/root" "${NC_DEPS}/vma/include"
+target_include_directories(xbased_hle PUBLIC "${NC_REPO}" "${NC_DEPS}/root" "${NC_DEPS}/vma/include"
                            "${NC_DEPS}/glslang")
 # xxhash (single header, FEX's copy): pb/pbdraw.c's span hashes
-target_include_directories(hakux_hle PRIVATE "${NC_XXHASH_DIR}")
-target_compile_definitions(hakux_hle PUBLIC CONFIG_VULKAN=1 HAKUX_HLE_GPU=1 HAKUX_NATIVE_CORE=1)
-target_compile_options(hakux_hle PRIVATE -Wno-unused-parameter -Wno-unused-function -Wno-sign-compare)
+target_include_directories(xbased_hle PRIVATE "${NC_XXHASH_DIR}")
+target_compile_definitions(xbased_hle PUBLIC CONFIG_VULKAN=1 XBASED_HLE_GPU=1 XBASED_NATIVE_CORE=1)
+target_compile_options(xbased_hle PRIVATE -Wno-unused-parameter -Wno-unused-function -Wno-sign-compare)
 if(WIN32 OR NC_LINUX_X64)
   set(NC_HLE_SYS_LIBS)
 else()
   set(NC_HLE_SYS_LIBS android log)
 endif()
-target_link_libraries(hakux_hle PUBLIC nc_glib nc_volk nc_spirv_reflect glslang SPIRV
+target_link_libraries(xbased_hle PUBLIC nc_glib nc_volk nc_spirv_reflect glslang SPIRV
                       glslang-default-resource-limits ${NC_HLE_SYS_LIBS})
 
 # The MCPX APU: xemu's device (hw/xbox/mcpx/apu) ported onto the core's own
 # services (native/dev/apu/apu_base.h).
 set(NC_APU "${CMAKE_CURRENT_SOURCE_DIR}/dev/apu")
-add_library(hakux_apu STATIC
+add_library(xbased_apu STATIC
   ${NC_APU}/apu.c
   ${NC_APU}/out.c
   ${NC_APU}/state.c
@@ -121,17 +121,17 @@ add_library(hakux_apu STATIC
   ${NC_APU}/vp/resample.c
   ${NC_APU}/vp/vp.c
 )
-target_include_directories(hakux_apu PRIVATE "${NC_REPO}")
-target_compile_options(hakux_apu PRIVATE -Wno-unused-parameter -Wno-unused-function -Wno-sign-compare
+target_include_directories(xbased_apu PRIVATE "${NC_REPO}")
+target_compile_options(xbased_apu PRIVATE -Wno-unused-parameter -Wno-unused-function -Wno-sign-compare
                        -Wno-unused-variable)
 if(WIN32 OR NC_LINUX_X64)
   # the audio output on SDL3's audio streams (dev/apu/out.c)
-  target_link_libraries(hakux_apu PUBLIC hakux_hle SDL3::SDL3)
+  target_link_libraries(xbased_apu PUBLIC xbased_hle SDL3::SDL3)
 else()
-  target_link_libraries(hakux_apu PUBLIC hakux_hle aaudio log)
+  target_link_libraries(xbased_apu PUBLIC xbased_hle aaudio log)
 endif()
 
 if(NC_LINUX_X64)
   # the window's Vulkan surface from SDL (vk/swapchain.c)
-  target_link_libraries(hakux_hle PUBLIC SDL3::SDL3)
+  target_link_libraries(xbased_hle PUBLIC SDL3::SDL3)
 endif()

@@ -1,5 +1,5 @@
 /*
- * hakuX native core — interrupt objects and interrupt delivery.
+ * xbased native core — interrupt objects and interrupt delivery.
  *
  * KINTERRUPT (nxdk xboxkrnl.h, CC0): ServiceRoutine 0x00, ServiceContext 0x04,
  * BusInterruptLevel 0x08, Irql 0x0C, Connected 0x10, ShareVector 0x11,
@@ -71,7 +71,7 @@ static uint64_t KeConnectInterrupt(NcKernel *k, NcFrame *f, const uint32_t *a)
     i[KI_CONNECTED] = 1;
     k->irq_obj[level] = a[0];
     nc_irq_enable(level, true);
-    nc_log("hakuX-native", "ke: interrupt connected: level %u, irql %u, routine %08x", level,
+    nc_log("xbased-native", "ke: interrupt connected: level %u, irql %u, routine %08x", level,
            nc_vm_rd32(k->vm, a[0] + KI_IRQL), nc_vm_rd32(k->vm, a[0] + KI_ROUTINE));
     return 1;
 }
@@ -168,7 +168,7 @@ static void hold_report(unsigned l)
             if (d1 > d0) {
                 snprintf(dl, sizeof(dl), ", waited for a host CPU %.1f ms", (d1 - d0) / 1e6);
             }
-            nc_log("hakuX-native-irq", "line %u delivered %.1f ms after it rose: %u refusals, first %s "
+            nc_log("xbased-native-irq", "line %u delivered %.1f ms after it rose: %u refusals, first %s "
                    "(IRQL %u, ISR line %d, thread t%u); the guest CPU's thread ran %.1f ms of it%s",
                    l, lat / 1e6, same ? g_hold[l].refusals : 0,
                    same ? k_hold[g_hold[l].why] : "none: no kernel entry meanwhile", same ? g_hold[l].irql : 0,
@@ -251,7 +251,7 @@ void nc_intr_return(NcKernel *k)
                 logged = 0;
             }
             if (logged++ < 8) {
-                nc_log("hakuX-native-irq", "ISR line %u (routine %08x, IRQL %u) ran %.1f ms before it returned; thread t%u was "
+                nc_log("xbased-native-irq", "ISR line %u (routine %08x, IRQL %u) ran %.1f ms before it returned; thread t%u was "
                        "current at its start", g_isr_line, g_isr_routine, *irql(k), dur / 1e6,
                        k->isr_interrupted ? k->isr_interrupted->id : 0);
             }

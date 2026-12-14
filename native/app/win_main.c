@@ -1,10 +1,10 @@
 /*
- * xbased (hakuX for PC) — the front end: an SDL3 window, the controllers and
+ * xbased (xbased for PC) — the front end: an SDL3 window, the controllers and
  * the keyboard, the core on its own thread, the HLE GPU's frames presented
  * into the window once per display refresh (present.c), as the Android
  * app's NativeCoreActivity and app_main.c do.
  *
- *   hakux [disc image] [option...]
+ *   xbased [disc image] [option...]
  *
  * With no disc image, a file dialog asks for one. Options are the Android
  * app's arguments: the core's (native/core/options.h: scale=, loadstate=,
@@ -131,16 +131,16 @@ static void add_arg(const char *a)
         g_args[g_nargs++] = strdup(a);
     } else if (a && a[0] && !told) {
         told = true;
-        nc_log("hakuX-app", "more than %d options: %s and those after it left out", MAX_ARGS, a);
+        nc_log("xbased-app", "more than %d options: %s and those after it left out", MAX_ARGS, a);
     }
 }
 
-/* xbased.ini: one option a line (hakux.ini, an earlier build's, becomes it) */
+/* xbased.ini: one option a line (xbased.ini, an earlier build's, becomes it) */
 static void read_ini(void)
 {
     char path[MAX_PATH + 16], old[MAX_PATH + 16];
     snprintf(path, sizeof(path), "%sxbased.ini", g_data_dir);
-    snprintf(old, sizeof(old), "%shakux.ini", g_data_dir);
+    snprintf(old, sizeof(old), "%sxbased.ini", g_data_dir);
     if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) {
         MoveFileA(old, path);
     }
@@ -247,7 +247,7 @@ static void game_options(const char *disc)
         }
     }
     if (c.n) {
-        nc_log("hakuX-app", "%d options of the game's (%s)", c.n, path);
+        nc_log("xbased-app", "%d options of the game's (%s)", c.n, path);
     }
     snprintf(g_key, sizeof(g_key), "%s", g.key);
     g_title_id = g.title_id;
@@ -354,12 +354,12 @@ static int SDLCALL texlive_thread(void *arg)
     nc_texauto_set_live(hle_host_texlive_speed()); /* a run of a second or so of the GPU, then it lets go; the speed sets how much */
     const int n = nc_texauto_run(hle_texpack_dir(), g_exe_dir, g_data_dir, note, sizeof(note));
     if (n > 0) {
-        nc_log("hakuX-app", "texture upscaling (while playing): %s", note);
+        nc_log("xbased-app", "texture upscaling (while playing): %s", note);
     } else if (n < 0) {
         static bool said;
         if (!said) {
             said = true;
-            nc_log("hakuX-app", "texture upscaling: %s", note);
+            nc_log("xbased-app", "texture upscaling: %s", note);
         }
     }
     return 0;
@@ -373,11 +373,11 @@ static _Noreturn void exit_now(int code)
         nc_texauto_set_budget(0);       /* the game is over: everything that is waiting */
         const int n = nc_texauto_run(hle_texpack_dir(), g_exe_dir, g_data_dir, note, sizeof(note));
         if (n || note[0]) {
-            nc_log("hakuX-app", "texture upscaling: %s", note[0] ? note : "nothing new");
+            nc_log("xbased-app", "texture upscaling: %s", note[0] ? note : "nothing new");
         }
         unsigned used = 0, refused = 0;
         hle_texpack_counts(&used, &refused);
-        nc_log("hakuX-app", "texture upscaling: this run drew %u upscaled textures and refused %u", used, refused);
+        nc_log("xbased-app", "texture upscaling: this run drew %u upscaled textures and refused %u", used, refused);
     }
     fflush(NULL);
 #ifdef _WIN32
@@ -432,7 +432,7 @@ static void run_again(const char *extra, bool hold)
     if (extra) {
         n += snprintf(cmd + n, sizeof(cmd) - (size_t)n, " \"%s\"", extra);
     }
-    nc_log("hakuX-app", "running again: %s", cmd);
+    nc_log("xbased-app", "running again: %s", cmd);
 #ifdef _WIN32
     SetEnvironmentVariableA("XBASED_HOLD", hold_path[0] ? hold_path : NULL);
     char ev_name[96];
@@ -502,7 +502,7 @@ static void *core_thread(void *arg)
     nc_win_thread_name("vcpu");
     nc_win_thread_priority(1);
     if (!nc_core_boot(&g_core, g_disc_fd)) {
-        nc_log("hakuX-app", "core: boot failed");
+        nc_log("xbased-app", "core: boot failed");
         if (!nc_hle_fatal()) {
             nc_hle_set_fatal(NC_FATAL_BOOT, "The game stopped while starting.");
         }
@@ -511,7 +511,7 @@ static void *core_thread(void *arg)
     }
     SDL_SetAtomicInt(&g_core_state, 1);
     nc_core_run(&g_core);
-    nc_log("hakuX-app", "core: stopped");
+    nc_log("xbased-app", "core: stopped");
     SDL_SetAtomicInt(&g_core_state, -1);
     return NULL;
 }
@@ -558,7 +558,7 @@ static void pad_added(SDL_JoystickID id)
     for (unsigned i = 0; i < 4; i++) {
         if (!g_pads[i]) {
             g_pads[i] = SDL_OpenGamepad(id);
-            nc_log("hakuX-app", "controller for player %u: %s", i + 1,
+            nc_log("xbased-app", "controller for player %u: %s", i + 1,
                    g_pads[i] ? SDL_GetGamepadName(g_pads[i]) : SDL_GetError());
             pads_changed();
             return;
@@ -586,7 +586,7 @@ static void joystick_added(SDL_JoystickID id)
              "back:b8,start:b9,leftstick:b10,rightstick:b11,dpup:h0.1,dpright:h0.2,dpdown:h0.4,dpleft:h0.8,"
              "leftx:a0,lefty:a1,rightx:a2,righty:a3,",
              guid, name ? name : "Joystick");
-    nc_log("hakuX-app", "joystick without a gamepad mapping: \"%s\" (%s); the generic layout given", name ? name : "?",
+    nc_log("xbased-app", "joystick without a gamepad mapping: \"%s\" (%s); the generic layout given", name ? name : "?",
            guid);
     SDL_AddGamepadMapping(map); /* a gamepad now: SDL_EVENT_GAMEPAD_ADDED follows */
 }
@@ -597,7 +597,7 @@ static void pad_removed(SDL_JoystickID id)
         if (g_pads[i] && SDL_GetGamepadID(g_pads[i]) == id) {
             SDL_CloseGamepad(g_pads[i]);
             g_pads[i] = NULL;
-            nc_log("hakuX-app", "player %u's controller unplugged", i + 1);
+            nc_log("xbased-app", "player %u's controller unplugged", i + 1);
             pads_changed();
         }
     }
@@ -657,7 +657,7 @@ static void mouse_capture(SDL_Window *win)
         g_mouse_skip = true;
         g_mouse_dx = g_mouse_dy = g_mouse_sx = g_mouse_sy = 0;
         g_mouse_t = SDL_GetTicks();
-        nc_log("hakuX-app", "mouse captured (stick: %s, sensitivity %d%%)", g_map.mouse_stick ? "left" : "right", (int)(g_map.mouse_sens * 100));
+        nc_log("xbased-app", "mouse captured (stick: %s, sensitivity %d%%)", g_map.mouse_stick ? "left" : "right", (int)(g_map.mouse_sens * 100));
         notice(T(S_MOUSE_CAPTURED), NULL);
     }
 }
@@ -893,7 +893,7 @@ static void *save_thread(void *arg)
     char path[MAX_PATH * 2];
     state_path(slot, path, sizeof(path));
     const char *err = nc_state_save(path);
-    nc_log("hakuX-app", "savestate %d: %s", slot, err ? err : "saved");
+    nc_log("xbased-app", "savestate %d: %s", slot, err ? err : "saved");
     if (!err) {
         /* its picture: the frame shown, the dashboard's thumbnail */
         char pic[MAX_PATH * 2];
@@ -913,7 +913,7 @@ static void *save_thread(void *arg)
 static void save_state(int slot)
 {
     if (SDL_GetAtomicInt(&g_core_state) != 1 || !hle_pb_active()) {
-        nc_log("hakuX-app", "savestate: not available now");
+        nc_log("xbased-app", "savestate: not available now");
         SDL_SetAtomicInt(&g_saved_slot, -1);
         return;
     }
@@ -934,7 +934,7 @@ static void load_state(int slot)
     state_path(slot, path, sizeof(path));
     const char *err = nc_state_compat(path);
     if (err) {
-        nc_log("hakuX-app", "savestate %d: %s", slot, err);
+        nc_log("xbased-app", "savestate %d: %s", slot, err);
         return;
     }
     snprintf(opt, sizeof(opt), "loadstate=%s", path);
@@ -1265,7 +1265,7 @@ static void quit_to_dash(SDL_Window *win)
     /* straight out: nothing of the run is taken back first (the
      * presenter's swapchain, the paused threads), so nothing can hold the
      * window */
-    nc_log("hakuX-app", "quit to the dashboard");
+    nc_log("xbased-app", "quit to the dashboard");
     give_foreground(true);
     SDL_HideWindow(win);
     exit_now(0);
@@ -1281,7 +1281,7 @@ static bool start_quit_save(bool close)
         SDL_GetAtomicInt(&g_core_state) != 1 || !hle_pb_active()) {
         return false;
     }
-    nc_log("hakuX-app", "leaving: saving the state (slot 0) first");
+    nc_log("xbased-app", "leaving: saving the state (slot 0) first");
     g_quit_pending = true;
     g_quit_close = close;
     g_quit_deadline = SDL_GetTicks() + 25000;
@@ -1389,7 +1389,7 @@ static void ingame_menu(SDL_Window *win, bool *paused, bool minimized)
     }
 }
 
-/* debug.hakux.state ("save:<slot>", "load:<slot>"), as the app's menu would */
+/* debug.xbased.state ("save:<slot>", "load:<slot>"), as the app's menu would */
 /* ---- stalled games (ui/autofix.c) ----
  * A game that has stopped for AF_STALL_S seconds (no frame, the monitor's hang) is run again with the next
  * fix that fits what the threads and the render thread are doing; the run that gets 900 frames past the
@@ -1435,7 +1435,7 @@ static void autofix_tick(bool away)
         if (away) {
             g_af_pend.active = false;
             g_af.enabled = false;
-            nc_log("hakuX-app", "autofix: cancelled (the menu, a pause or the window went away)");
+            nc_log("xbased-app", "autofix: cancelled (the menu, a pause or the window went away)");
             notice(T(S_AF_CANCELLED), NULL);
         } else if (now_ms >= g_af_pend.until_ms) {
             g_af_pend.active = false;
@@ -1473,13 +1473,13 @@ static void autofix_tick(bool away)
         af_record_pass(game, learned, p.sym, pub, p.fix->id);
         cfg_save(game);
         cfg_save(learned);
-        nc_log("hakuX-app", "autofix: \"%s\" got the game %d frames past the stall: kept in %s", p.fix->id,
+        nc_log("xbased-app", "autofix: \"%s\" got the game %d frames past the stall: kept in %s", p.fix->id,
                AF_PASS_FRAMES, gp);
         char t[260];
         snprintf(t, sizeof(t), T(S_AF_KEPT), p.fix->label);
         notice(t, NULL);
     } else if (p.act == AF_TRY || p.act == AF_GIVEUP) {
-        nc_log("hakuX-app",
+        nc_log("xbased-app",
                "autofix: stalled (%s) at frame %llu after %.0f s: threads %u (%u running, %u ready, %u waiting, %u suspended), "
                "render %d",
                af_sym_name(p.sym), (unsigned long long)p.stall_frame, hang, f.threads, f.running, f.ready, f.waiting,
@@ -1488,10 +1488,10 @@ static void autofix_tick(bool away)
             af_record_fail(game, learned, g_af.trial_sym, pub, p.failed->id);
             cfg_save(game);
             cfg_save(learned);
-            nc_log("hakuX-app", "autofix: \"%s\" didn't help", p.failed->id);
+            nc_log("xbased-app", "autofix: \"%s\" didn't help", p.failed->id);
         }
         if (p.act == AF_GIVEUP) {
-            nc_log("hakuX-app", "autofix: no fix left to try for this game (%d tried)", g_af.trials);
+            nc_log("xbased-app", "autofix: no fix left to try for this game (%d tried)", g_af.trials);
             notice(T(S_AF_GIVEUP), NULL);
         } else {
             char v[200];
@@ -1500,7 +1500,7 @@ static void autofix_tick(bool away)
             snprintf(g_af_pend.label, sizeof(g_af_pend.label), "%s", p.fix->label);
             g_af_pend.until_ms = now_ms + 10000;
             g_af_pend.active = true;
-            nc_log("hakuX-app", "autofix: trying \"%s\" (%s) in 10 s", p.fix->id, p.fix->what);
+            nc_log("xbased-app", "autofix: trying \"%s\" (%s) in 10 s", p.fix->id, p.fix->what);
             af_countdown_notice(now_ms);
         }
     }
@@ -1517,7 +1517,7 @@ static void state_request_poll(void)
         return;
     }
     char v[PROP_VALUE_MAX] = "";
-    __system_property_get("debug.hakux.state", v);
+    __system_property_get("debug.xbased.state", v);
     if (!primed || !strcmp(v, last)) {
         primed = true;
         snprintf(last, sizeof(last), "%s", v);
@@ -1720,7 +1720,7 @@ static void shader_cache_by_version(const char *base)
         fprintf(f, "%s\n", XBASED_VERSION);
         fclose(f);
     }
-    nc_log("hakuX-app", "shader caches of %s cleared (%s)", seen[0] ? seen : "an earlier version",
+    nc_log("xbased-app", "shader caches of %s cleared (%s)", seen[0] ? seen : "an earlier version",
            XBASED_VERSION);
 }
 #ifdef _WIN32
@@ -1733,12 +1733,12 @@ static void shader_cache_by_version(const char *base)
 /* How the process ended, for a log that stops short (1.0.76.50): a normal exit, an abort, or a termination signal. */
 static void exit_note(void)
 {
-    nc_log("hakuX-app", "exit: the process is ending normally");
+    nc_log("xbased-app", "exit: the process is ending normally");
 }
 
 static void signal_note(int sig)
 {
-    nc_log("hakuX-app", "exit: signal %d (%s)", sig, sig == SIGABRT ? "abort" : sig == SIGSEGV ? "segmentation fault" :
+    nc_log("xbased-app", "exit: signal %d (%s)", sig, sig == SIGABRT ? "abort" : sig == SIGSEGV ? "segmentation fault" :
            sig == SIGILL ? "illegal instruction" : sig == SIGFPE ? "arithmetic error" : "terminate");
     signal(sig, SIG_DFL);
     raise(sig);
@@ -1795,12 +1795,12 @@ int main(int argc, char *argv[])
     }
     log_setup(opt_flag("console"), again);
     if (again) {
-        nc_log("hakuX-app", "---- started again (%s)", opt_flag("relaunch") ? "the title's relaunch" : "a state loaded");
+        nc_log("xbased-app", "---- started again (%s)", opt_flag("relaunch") ? "the title's relaunch" : "a state loaded");
     }
     atexit(exit_note);
     signal(SIGABRT, signal_note);
     signal(SIGTERM, signal_note);
-    nc_log("hakuX-app", "xbased " XBASED_VERSION " (Modern GUI fork of xbased, an original Xbox emulator by crazyriddler, based on hakuX), " NC_PLATFORM_NAME);
+    nc_log("xbased-app", "xbased " XBASED_VERSION " (Modern GUI fork of xbased, an original Xbox emulator by crazyriddler, based on xbased), " NC_PLATFORM_NAME);
     nc_win_mods_cleanup(g_exe_dir);     /* what an update took away (win_mods.h) */
 
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
@@ -1818,7 +1818,7 @@ int main(int argc, char *argv[])
         snprintf(db, sizeof(db), "%sgamecontrollerdb.txt", g_exe_dir);
         const int n = SDL_AddGamepadMappingsFromFile(db);
         if (n > 0) {
-            nc_log("hakuX-app", "%d gamepad mappings from %s", n, db);
+            nc_log("xbased-app", "%d gamepad mappings from %s", n, db);
         }
     }
     /* "dash" with no disc: the Xbox dashboard from the hard disk's C: drive,
@@ -1857,7 +1857,7 @@ int main(int argc, char *argv[])
         game_options(g_disc);
         g_disc_fd = open(g_disc, O_RDONLY | O_BINARY);
         if (g_disc_fd < 0) {
-            nc_log("hakuX-app", "can't open the disc %s", g_disc);
+            nc_log("xbased-app", "can't open the disc %s", g_disc);
         }
     }
     char hdd[1024];
@@ -1872,17 +1872,17 @@ int main(int argc, char *argv[])
         /* downloaded content and title updates copied in by hand: signed for this console */
         const int resigned = xi_resign_downloads(hdd, g_title_id);
         if (resigned) {
-            nc_log("hakuX-app", "%d downloaded content file(s) of %08x re-signed for this console", resigned, g_title_id);
+            nc_log("xbased-app", "%d downloaded content file(s) of %08x re-signed for this console", resigned, g_title_id);
         }
     }
     nc_io_set_hdd_root(hdd);
-    setenv("HAKUX_HLE_MODE", "replace", 0);
+    setenv("XBASED_HLE_MODE", "replace", 0);
     {
         char base[1100];
         snprintf(base, sizeof(base), "%s/../hle", hdd);
         mkdir(base, 0775);
-        setenv("HAKUX_NATIVE_BASE", base, 0);
-        shader_cache_by_version(getenv("HAKUX_NATIVE_BASE"));
+        setenv("XBASED_NATIVE_BASE", base, 0);
+        shader_cache_by_version(getenv("XBASED_NATIVE_BASE"));
     }
 
     NcOptions opt;
@@ -1961,15 +1961,15 @@ int main(int argc, char *argv[])
             g_af_on = atoi(a + 8) != 0;
         } else if (!strncmp(a, "fix=", 4)) {
             /* a fix the game's file keeps (autofix.c) */
-            nc_log("hakuX-app", "autofix: %s \"%s\"", af_apply(a + 4, &opt) ? "applied the kept fix" : "unknown fix", a + 4);
+            nc_log("xbased-app", "autofix: %s \"%s\"", af_apply(a + 4, &opt) ? "applied the kept fix" : "unknown fix", a + 4);
         } else if (!strncmp(a, "fixtrial=", 9)) {
             /* the fix this run is a trial of: kept if the game gets past where it stalled */
             if (af_run_set_trial(&g_af, a + 9)) {
                 af_apply(g_af.trial_id, &opt);
-                nc_log("hakuX-app", "autofix: trial %d: \"%s\" (for \"%s\", the stall at frame %llu)", g_af.trials,
+                nc_log("xbased-app", "autofix: trial %d: \"%s\" (for \"%s\", the stall at frame %llu)", g_af.trials,
                        g_af.trial_id, af_sym_name(g_af.trial_sym), (unsigned long long)g_af.trial_frame);
             } else {
-                nc_log("hakuX-app", "autofix: unreadable trial %s", a + 9);
+                nc_log("xbased-app", "autofix: unreadable trial %s", a + 9);
             }
         }
     }
@@ -1977,7 +1977,7 @@ int main(int argc, char *argv[])
     nc_dev_ohci_use_sbc(g_sbc_on);
     nc_dev_ohci_use_voice(g_voice_on);
     if (g_sbc_on) {
-        nc_log("hakuX-app", "the Steel Battalion controller is player 1's: %s", sbc_layout_text());
+        nc_log("xbased-app", "the Steel Battalion controller is player 1's: %s", sbc_layout_text());
     }
     g_af.enabled = g_af_on && !xbox_dash && g_key[0] && g_disc_fd >= 0;
     g_af.started_s = (double)SDL_GetTicks() / 1000.0;
@@ -1986,13 +1986,13 @@ int main(int argc, char *argv[])
     g_uncap = opt.uncap;
     g_fps_cap = opt.fps_cap;
     nc_present_set_widescreen(opt.video >= 0 && (opt.video & NC_VIDEO_WIDESCREEN));
-    nc_log("hakuX-app", "native core: disc %s, hdd %s%s", g_disc, hdd, opt.uncap ? ", frame rate uncapped" : "");
+    nc_log("xbased-app", "native core: disc %s, hdd %s%s", g_disc, hdd, opt.uncap ? ", frame rate uncapped" : "");
     if (!xbox_dash && g_disc_fd >= 0) {
         /* the lead before a run: kernel functions the title imports that this build doesn't have */
         char names[600];
         const int miss = cs_missing_for_disc(g_disc, names, sizeof(names));
         if (miss > 0) {
-            nc_log("hakuX-app", "known gaps: the title imports %d kernel function(s) this build lacks (%s); a call to one stops it, "
+            nc_log("xbased-app", "known gaps: the title imports %d kernel function(s) this build lacks (%s); a call to one stops it, "
                    "and no setting helps", miss, names);
         }
     }
@@ -2014,7 +2014,7 @@ int main(int argc, char *argv[])
         return 1;
     }
     pointer_hide();     /* the game doesn't use the mouse */
-    nc_log("hakuX-app", "pointer: hidden over the game");
+    nc_log("xbased-app", "pointer: hidden over the game");
     refresh_note(win);
     {
         /* the run before's window's place (run_again), windowed */
@@ -2036,23 +2036,23 @@ int main(int argc, char *argv[])
     g_nw.height = ph;
 
     {
-        /* Settings > Video > Graphics card: the Nth Vulkan device (vkdev.c's HAKUX_GPU) */
+        /* Settings > Video > Graphics card: the Nth Vulkan device (vkdev.c's XBASED_GPU) */
         char ip[MAX_PATH + 32];
         snprintf(ip, sizeof(ip), "%sxbased.ini", g_data_dir);
         Config gc;
         cfg_load(&gc, ip);
         const char *gv = cfg_get(&gc, "gpu");
-        if (gv && atoi(gv) > 0 && !getenv("HAKUX_GPU")) {
+        if (gv && atoi(gv) > 0 && !getenv("XBASED_GPU")) {
             char b[16];
             snprintf(b, sizeof(b), "%d", atoi(gv) - 1);
 #ifdef _WIN32
-            _putenv_s("HAKUX_GPU", b);
+            _putenv_s("XBASED_GPU", b);
 #else
-            setenv("HAKUX_GPU", b, 0);
+            setenv("XBASED_GPU", b, 0);
 #endif
         }
         /* Settings > System > disk sizes: what the title is told its drives hold (kernel/io.c) */
-        static const struct { const char *key, *env; } disks[] = {{"hdd.mb", "HAKUX_E_MB"}, {"cache.mb", "HAKUX_CACHE_MB"}};
+        static const struct { const char *key, *env; } disks[] = {{"hdd.mb", "XBASED_E_MB"}, {"cache.mb", "XBASED_CACHE_MB"}};
         for (int i = 0; i < 2; i++) {
             const char *dv = cfg_get(&gc, disks[i].key);
             if (dv && atoi(dv) > 0 && !getenv(disks[i].env)) {
@@ -2073,7 +2073,7 @@ int main(int argc, char *argv[])
         char fonts[MAX_PATH + 16];
         snprintf(fonts, sizeof(fonts), "%sfonts/", g_exe_dir);
         if (!ui_init_overlay(fonts, ov_present, ov_size)) {
-            nc_log("hakuX-app", "no overlay: the in-game menu on a renderer of its own");
+            nc_log("xbased-app", "no overlay: the in-game menu on a renderer of its own");
         }
         char path[MAX_PATH + 16];
         snprintf(path, sizeof(path), "%sxbased.ini", g_data_dir);
@@ -2133,7 +2133,7 @@ int main(int argc, char *argv[])
                     static bool said;
                     if (!said) {
                         said = true;
-                        nc_log("hakuX-app", "a mouse click: the mouse is off (Settings > Controls > Mouse as a stick)");
+                        nc_log("xbased-app", "a mouse click: the mouse is off (Settings > Controls > Mouse as a stick)");
                     }
                 }
                 break;
@@ -2167,14 +2167,14 @@ int main(int argc, char *argv[])
                     paused = !paused;
                     nc_kernel_set_paused(&g_core.kernel, paused || minimized);
                     nc_audio_set_paused(paused || minimized);
-                    nc_log("hakuX-app", "%s", paused ? "paused" : "resumed");
+                    nc_log("xbased-app", "%s", paused ? "paused" : "resumed");
                 } else if (ev.key.key == g_map.hotkey[IM_HK_SAVE]) {
                     save_state(ev.key.mod & SDL_KMOD_SHIFT ? 2 : 1);
                 } else if (ev.key.key == g_map.hotkey[IM_HK_LOAD]) {
                     load_state(ev.key.mod & SDL_KMOD_SHIFT ? 2 : 1);
                 } else if (ev.key.key == g_map.hotkey[IM_HK_TURBO]) {
-                    nc_win_prop_set("debug.hakux.uncap", "1");  /* frames as fast as they come, while held */
-                    nc_win_prop_set("debug.hakux.fpscap", "0");
+                    nc_win_prop_set("debug.xbased.uncap", "1");  /* frames as fast as they come, while held */
+                    nc_win_prop_set("debug.xbased.fpscap", "0");
                 } else if (ev.key.key == SDLK_F9) {
                     /* a graphics capture for a bug report: the next frame's render targets
                      * (hle_shadow/) and 800 draws with their textures in the log; each press a
@@ -2182,36 +2182,36 @@ int main(int argc, char *argv[])
                     static int s_cap;
                     char v[16];
                     snprintf(v, sizeof(v), "%d", ++s_cap);
-                    nc_win_prop_set("debug.hakux.rtdump", v);
+                    nc_win_prop_set("debug.xbased.rtdump", v);
                     snprintf(v, sizeof(v), "%d", 2600 + s_cap);   /* a frame is ~1800 draws in 007: all of them */
-                    nc_win_prop_set("debug.hakux.pbdraws", v);
-                    nc_log("hakuX-app", "capture %d: the next frame's render targets and 2600 draws", s_cap);
+                    nc_win_prop_set("debug.xbased.pbdraws", v);
+                    nc_log("xbased-app", "capture %d: the next frame's render targets and 2600 draws", s_cap);
                     notice("Graphics capture taken (F9): see the log and hle_shadow", NULL);
                 } else if (ev.key.key == SDLK_F6) {
-                    /* which draws make an artifact (debug.hakux.dskip): 0 none left out, 1 to 8 a class of draws left out */
+                    /* which draws make an artifact (debug.xbased.dskip): 0 none left out, 1 to 8 a class of draws left out */
                     static int s_ds;
                     char v[8];
                     s_ds = (s_ds + 1) % 9;
                     snprintf(v, sizeof(v), "%d", s_ds);
-                    nc_win_prop_set("debug.hakux.dskip", v);
-                    nc_log("hakuX-app", "draw class test %d (F6)", s_ds);
+                    nc_win_prop_set("debug.xbased.dskip", v);
+                    nc_log("xbased-app", "draw class test %d (F6)", s_ds);
                     char msg[64];
                     snprintf(msg, sizeof(msg), "Draw class test %d (F6)", s_ds);
                     notice(msg, NULL);
                 } else if (ev.key.key == SDLK_F7) {
-                    /* a depth-bias A/B for a bug report (debug.hakux.zbias): 0 the default, 1 to 3 move the passes that
+                    /* a depth-bias A/B for a bug report (debug.xbased.zbias): 0 the default, 1 to 3 move the passes that
                      * redraw surfaces without writing depth further toward the eye (wedges over large near walls) */
                     static int s_zb;
                     char v[8];
                     s_zb = (s_zb + 1) & 3;
                     snprintf(v, sizeof(v), "%d", s_zb);
-                    nc_win_prop_set("debug.hakux.zbias", v);
-                    nc_log("hakuX-app", "depth bias test %d (F7)", s_zb);
+                    nc_win_prop_set("debug.xbased.zbias", v);
+                    nc_log("xbased-app", "depth bias test %d (F7)", s_zb);
                     char msg[64];
                     snprintf(msg, sizeof(msg), "Depth bias test %d (F7)", s_zb);
                     notice(msg, NULL);
                 } else if (ev.key.key == SDLK_F10) {
-                    /* a graphics A/B for a bug report (debug.hakux.fbdbg): auto (default), 0 normal, 1 programs that read their
+                    /* a graphics A/B for a bug report (debug.xbased.fbdbg): auto (default), 0 normal, 1 programs that read their
                      * own target use a copy of it, 2 those draws skipped, 3 draws reading depth skipped */
                     static int s_dbg = -1;      /* -1: auto (mode 3 for Jade Empire, else 0) */
                     char v[8];
@@ -2221,8 +2221,8 @@ int main(int argc, char *argv[])
                     } else {
                         snprintf(v, sizeof(v), "%d", s_dbg);
                     }
-                    nc_win_prop_set("debug.hakux.fbdbg", v);
-                    nc_log("hakuX-app", "graphics test mode %s (F10)", v);
+                    nc_win_prop_set("debug.xbased.fbdbg", v);
+                    nc_log("xbased-app", "graphics test mode %s (F10)", v);
                     char msg[64];
                     snprintf(msg, sizeof(msg), "Graphics test mode %s (F10)", v);
                     notice(msg, NULL);
@@ -2234,10 +2234,10 @@ int main(int argc, char *argv[])
                 break;
             case SDL_EVENT_KEY_UP:
                 if (ev.key.key == g_map.hotkey[IM_HK_TURBO]) {
-                    nc_win_prop_set("debug.hakux.uncap", g_uncap ? "1" : "0");
+                    nc_win_prop_set("debug.xbased.uncap", g_uncap ? "1" : "0");
                     char cap[16];
                     snprintf(cap, sizeof(cap), "%d", g_fps_cap);
-                    nc_win_prop_set("debug.hakux.fpscap", cap);
+                    nc_win_prop_set("debug.xbased.fpscap", cap);
                 }
                 break;
             case SDL_EVENT_GAMEPAD_BUTTON_DOWN: {
@@ -2310,7 +2310,7 @@ int main(int argc, char *argv[])
             static bool said;
             if (!said) {
                 said = true;
-                nc_log("hakuX-app", "pointer: it showed again over the game and was hidden");
+                nc_log("xbased-app", "pointer: it showed again over the game and was hidden");
             }
             pointer_hide();     /* the game doesn't draw one: a message box, a focus change or a mouse move shows it again */
         }
@@ -2391,7 +2391,7 @@ int main(int argc, char *argv[])
             if (!scanned && (hle_host_texpack() & 4) && hle_texpack_dir()) {
                 scanned = true;
                 if (nc_texscan_start(g_disc, hle_texpack_dir())) {
-                    nc_log("hakuX-app", "texture scan: reading %s for textures (in the background)", g_disc);
+                    nc_log("xbased-app", "texture scan: reading %s for textures (in the background)", g_disc);
                 }
             }
         }
@@ -2406,6 +2406,6 @@ int main(int argc, char *argv[])
         }
 #endif
     }
-    nc_log("hakuX-app", "native core: leaving");
+    nc_log("xbased-app", "native core: leaving");
     exit_now(0); /* the core thread has no stop yet */
 }

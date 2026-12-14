@@ -1,5 +1,5 @@
 /*
- * hakuX front end — xbased's updates (update.h).
+ * xbased front end — xbased's updates (update.h).
  *
  * The latest release comes from GitHub's API through curl, as the box art
  * does (library.c): Windows 10 and 11 ship it, and Linux distributions do.
@@ -153,20 +153,20 @@ static void sha256_hex(const uint8_t *d, size_t n, char out[65])
 static bool digest_ok(const char *path)
 {
     if (strncmp(U.digest, "sha256:", 7) != 0 || strlen(U.digest) != 7 + 64) {
-        nc_log("hakuX-app", "update: the release lists no SHA-256 for the package, so it is not checked");
+        nc_log("xbased-app", "update: the release lists no SHA-256 for the package, so it is not checked");
         return true;
     }
     size_t n = 0;
     uint8_t *f = SDL_LoadFile(path, &n);
     if (!f) {
-        nc_log("hakuX-app", "update: the download couldn't be read back to check it");
+        nc_log("xbased-app", "update: the download couldn't be read back to check it");
         return false;
     }
     char hex[65];
     sha256_hex(f, n, hex);
     SDL_free(f);
     const bool ok = !SDL_strcasecmp(hex, U.digest + 7);
-    nc_log("hakuX-app", "update: the download's SHA-256 %s the release's", ok ? "matches" : "DOES NOT match");
+    nc_log("xbased-app", "update: the download's SHA-256 %s the release's", ok ? "matches" : "DOES NOT match");
     return ok;
 }
 
@@ -202,10 +202,10 @@ static int check_thread(void *arg)
             U.asset[0] = 0;
             prev = p;
         }
-        nc_log("hakuX-app", "update: latest release %s (this is %s)%s", U.version, U.current,
+        nc_log("xbased-app", "update: latest release %s (this is %s)%s", U.version, U.current,
                 U.asset[0] ? "" : ", without a package for this platform");
     } else {
-        nc_log("hakuX-app", "update: no answer from GitHub");
+        nc_log("xbased-app", "update: no answer from GitHub");
     }
     SDL_free(body);
     SDL_SetAtomicInt(&U.state, U.version[0] && newer(U.version, U.current) ? UPD_AVAILABLE : UPD_IDLE);
@@ -399,13 +399,13 @@ static bool move_over(const char *from, const char *to, const char *rel)
             snprintf(aside, sizeof(aside), "%s" UPD_OLD, d);
             SDL_RemovePath(aside);
             if (!SDL_RenamePath(d, aside)) {
-                nc_log("hakuX-app", "update: %s is in use: %s", d, SDL_GetError());
+                nc_log("xbased-app", "update: %s is in use: %s", d, SDL_GetError());
                 ok = false;
                 break;
             }
         }
         if (!SDL_RenamePath(s, d)) {
-            nc_log("hakuX-app", "update: %s couldn't be written: %s", d, SDL_GetError());
+            nc_log("xbased-app", "update: %s couldn't be written: %s", d, SDL_GetError());
             ok = false;
         }
     }
@@ -461,7 +461,7 @@ static bool zip_unpacked(const char *zip, const char *dir)
             snprintf(path, sizeof(path), "%s/%.*s", dir, (int)name_len, name);
             SDL_PathInfo pi;
             if (!SDL_GetPathInfo(path, &pi) || pi.type != SDL_PATHTYPE_FILE || pi.size != size) {
-                nc_log("hakuX-app", "update: %.*s isn't unpacked whole", (int)name_len, name);
+                nc_log("xbased-app", "update: %.*s isn't unpacked whole", (int)name_len, name);
                 ok = false;
             }
             files++;
@@ -470,7 +470,7 @@ static bool zip_unpacked(const char *zip, const char *dir)
     }
     SDL_free(z);
     if (ok) {
-        nc_log("hakuX-app", "update: tar reported an error, but all %u files of the package are unpacked", files);
+        nc_log("xbased-app", "update: tar reported an error, but all %u files of the package are unpacked", files);
     }
     return ok && files > 0;
 }
@@ -486,7 +486,7 @@ static bool install(void)
     snprintf(unpacked, sizeof(unpacked), "%s/files", tmp);
     SDL_CreateDirectory(unpacked);
     if (!curl(U.asset, zip, "600")) {
-        nc_log("hakuX-app", "update: the download failed");
+        nc_log("xbased-app", "update: the download failed");
         return false;
     }
     if (!digest_ok(zip)) {
@@ -498,13 +498,13 @@ static bool install(void)
     snprintf(tar, sizeof(tar), "%s\\System32\\tar.exe", root ? root : "C:\\Windows");
     const char *args[] = {tar, "-xf", zip, "-C", unpacked, NULL};
     if (!run(args) && !zip_unpacked(zip, unpacked)) {
-        nc_log("hakuX-app", "update: the package couldn't be unpacked");
+        nc_log("xbased-app", "update: the package couldn't be unpacked");
         return false;
     }
     char exe[1200];
     snprintf(exe, sizeof(exe), "%s/xbased.exe", unpacked);
     if (!SDL_GetPathInfo(exe, NULL)) {
-        nc_log("hakuX-app", "update: the package has no xbased.exe");
+        nc_log("xbased-app", "update: the package has no xbased.exe");
         return false;
     }
     char to[1100];
@@ -523,7 +523,7 @@ static bool install(void)
     char part[1200];
     snprintf(part, sizeof(part), "%s.new", a);
     if (!curl(U.asset, part, "600")) {
-        nc_log("hakuX-app", "update: the download failed");
+        nc_log("xbased-app", "update: the download failed");
         SDL_RemovePath(part);
         return false;
     }
@@ -533,13 +533,13 @@ static bool install(void)
     }
     SDL_PathInfo pi;
     if (!SDL_GetPathInfo(part, &pi) || pi.size < 1024 * 1024) {
-        nc_log("hakuX-app", "update: the download is too small for an AppImage");
+        nc_log("xbased-app", "update: the download is too small for an AppImage");
         SDL_RemovePath(part);
         return false;
     }
     chmod(part, 0755);
     if (!SDL_RenamePath(part, a)) {
-        nc_log("hakuX-app", "update: %s couldn't be replaced: %s", a, SDL_GetError());
+        nc_log("xbased-app", "update: %s couldn't be replaced: %s", a, SDL_GetError());
         SDL_RemovePath(part);
         return false;
     }
@@ -550,7 +550,7 @@ static bool install(void)
 static int install_thread(void *arg)
 {
     const bool ok = install();
-    nc_log("hakuX-app", "update: %s %s", ok ? "installed" : "not installed:", ok ? U.version : "the release page instead");
+    nc_log("xbased-app", "update: %s %s", ok ? "installed" : "not installed:", ok ? U.version : "the release page instead");
     SDL_SetAtomicInt(&U.state, ok ? UPD_INSTALLED : UPD_FAILED);
     return 0;
 }

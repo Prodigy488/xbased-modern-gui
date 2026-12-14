@@ -1,5 +1,5 @@
 /*
- * hakuX front end — stalled games (autofix.h).
+ * xbased front end — stalled games (autofix.h).
  */
 #include "native/app/ui/autofix.h"
 
@@ -33,18 +33,18 @@ static const AfFix k_fixes[] = {
       SYM(AF_SYM_DEADLOCK) | SYM(AF_SYM_SPIN), 0, NULL, "NC_QUANTUM_US", "2000", NULL, NULL },
     { "no-audio-patch", "no audio wait patch",
       "DirectSound's waits on the audio chip are left as the title has them.",
-      SYM(AF_SYM_DEADLOCK) | SYM(AF_SYM_SPIN), NC_FIXUP_APU, NULL, NULL, NULL, "debug.hakux.apuspin", "0" },
+      SYM(AF_SYM_DEADLOCK) | SYM(AF_SYM_SPIN), NC_FIXUP_APU, NULL, NULL, NULL, "debug.xbased.apuspin", "0" },
     { "no-movie-patch", "no movie wait patch",
       "The movie player's wait for its audio streams is left as the title has it.",
       SYM(AF_SYM_DEADLOCK) | SYM(AF_SYM_SPIN) | SYM(AF_SYM_NOFRAME), NC_FIXUP_XMV, NULL, NULL, NULL,
-      "debug.hakux.xmvwait", "0" },
+      "debug.xbased.xmvwait", "0" },
     { "no-timer-patch", "no D3D timer patch",
       "Direct3D's timer callback is left as the title has it.",
       SYM(AF_SYM_SPIN) | SYM(AF_SYM_GPU) | SYM(AF_SYM_NOFRAME), NC_FIXUP_D3D_TIMER, NULL, NULL, NULL,
-      "debug.hakux.d3dtimer", "0" },
+      "debug.xbased.d3dtimer", "0" },
     { "gpu-unbatched", "GPU commands one by one",
       "Draw commands are not merged before they go to the GPU.",
-      SYM(AF_SYM_GPU) | SYM(AF_SYM_NOFRAME), 0, NULL, NULL, NULL, "debug.hakux.batch", "0" },
+      SYM(AF_SYM_GPU) | SYM(AF_SYM_NOFRAME), 0, NULL, NULL, NULL, "debug.xbased.batch", "0" },
     { "debug-kit-memory", "128 MiB of memory",
       "The console has a debug kit's 128 MiB (a title marked for 64 gets 64 still).",
       SYM(AF_SYM_DEADLOCK) | SYM(AF_SYM_NOFRAME), 0, "ram=128", NULL, NULL, NULL, NULL },

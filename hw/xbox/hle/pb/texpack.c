@@ -1,5 +1,5 @@
 /*
- * hakuX HLE GPU — texture packs (texpack.h).
+ * xbased HLE GPU — texture packs (texpack.h).
  */
 #include "hw/xbox/hle/base.h"
 #include "hw/xbox/hle/hle.h"
@@ -112,7 +112,7 @@ static const char *pack_dir(void)
         g_autofree char *aut = g_strdup_printf("%sauto", dir);
         g_mkdir_with_parents(dump, 0775);
         g_mkdir_with_parents(aut, 0775);
-        hle_log("hakuX-hle-front", "texture packs: %s (PNG files named by the textures' hashes; dump/ holds the "
+        hle_log("xbased-hle-front", "texture packs: %s (PNG files named by the textures' hashes; dump/ holds the "
                 "game's own, written out when that is on; auto/ those an upscaler made of them)", dir);
     }
     return dir;
@@ -188,7 +188,7 @@ void hle_texpack_reject(uint64_t hash, uint32_t w, uint32_t h, uint32_t ow, uint
     remove(png);
     set_add(&g_refused, hash);
     if (g_nrejected++ < 24) {
-        hle_log("hakuX-hle-front", "texture packs: auto/%016llx.png (%ux%u) not used: the game's texture is %ux%u "
+        hle_log("xbased-hle-front", "texture packs: auto/%016llx.png (%ux%u) not used: the game's texture is %ux%u "
                 "format 0x%02X%s, colour off by %.1f of 255 (28 allowed); %s (#%u of 24 logged)", x, w, h, ow, oh,
                 fmt, decoded ? "" : " (not decoded)", (double)colour,
                 again ? "to be made again after this run" : "the second time: left alone from now on", g_nrejected);
@@ -199,7 +199,7 @@ void hle_texpack_used(uint64_t hash, uint32_t w, uint32_t h, bool from_auto)
 {
     g_nused++;
     if (g_nloaded++ < 16) {
-        hle_log("hakuX-hle-front", "texture packs: %s%016llx.png %ux%u in use (#%u of 16 logged)",
+        hle_log("xbased-hle-front", "texture packs: %s%016llx.png %ux%u in use (#%u of 16 logged)",
                 from_auto ? "auto/" : "", (unsigned long long)hash, w, h, g_nloaded);
     }
 }
@@ -239,7 +239,7 @@ uint8_t *hle_texpack_load(uint64_t hash, uint32_t *w, uint32_t *h, bool *from_au
         return NULL;                    /* the upscaler is still writing it: asked again later */
     }
     if (!px || iw < 1 || ih < 1 || iw > 8192 || ih > 8192) {
-        hle_log("hakuX-hle-front", "texture packs: %s not used (%s)", path,
+        hle_log("xbased-hle-front", "texture packs: %s not used (%s)", path,
                 px ? "larger than 8192 pixels a side" : "not a PNG this reads");
         if (px) {
             stbi_image_free(px);
@@ -336,7 +336,7 @@ void hle_texpack_dump(uint64_t hash, const uint8_t *rgba, uint32_t w, uint32_t h
     g_autofree char *path = g_strdup_printf("%sdump/%016llx.png", pack_dir(), (unsigned long long)hash);
     if (dump_write(path, rgba, w, h)) {
         if (g_ndumped++ < 8 || !(g_ndumped & 255)) {
-            hle_log("hakuX-hle-front", "texture packs: wrote dump/%016llx.png (%ux%u; %u so far)",
+            hle_log("xbased-hle-front", "texture packs: wrote dump/%016llx.png (%ux%u; %u so far)",
                     (unsigned long long)hash, w, h, g_ndumped);
         }
     }

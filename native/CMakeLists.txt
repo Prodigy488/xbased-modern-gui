@@ -1,10 +1,10 @@
-# hakuX native core (QEMU-free): FEXCore fork + reimplemented Xbox kernel.
+# xbased native core (QEMU-free): FEXCore fork + reimplemented Xbox kernel.
 #
-# hakux_native is the core library; xboxrun runs a title from the command
+# xbased_native is the core library; xboxrun runs a title from the command
 # line on the device (adb shell) for the frontier loop. Cross-compiled with
 # the NDK into build/native/core; the steps are in android/README.md.
 cmake_minimum_required(VERSION 3.20)
-project(hakux_native C CXX)
+project(xbased_native C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 20)
@@ -13,8 +13,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # ThinLTO for Release builds of everything but FEX (its own ENABLE_LTO stays
 # off, fex.cmake): the decoder and the renderer ~2% lighter (the RP5, DOA2).
 # The cache keeps relinking after a change to the files changed.
-option(HAKUX_LTO "ThinLTO in Release builds (FEX excepted)" ON)
-if(HAKUX_LTO AND CMAKE_BUILD_TYPE STREQUAL "Release")
+option(XBASED_LTO "ThinLTO in Release builds (FEX excepted)" ON)
+if(XBASED_LTO AND CMAKE_BUILD_TYPE STREQUAL "Release")
   include(CheckIPOSupported)
   check_ipo_supported(RESULT nc_ipo LANGUAGES C CXX)
   if(nc_ipo)
@@ -37,7 +37,7 @@ elseif(WIN32)
   include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/win.cmake")
 else()
   include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/fex.cmake")
-  set(NC_XXHASH_DIR "${HAKUX_FEX_DIR}/External/xxhash")
+  set(NC_XXHASH_DIR "${XBASED_FEX_DIR}/External/xxhash")
 endif()
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/hle.cmake")
 
@@ -93,7 +93,7 @@ else()
   set(NC_SYS_LIBS log)
 endif()
 
-add_library(hakux_native STATIC
+add_library(xbased_native STATIC
   ${NC_PLATFORM_SOURCES}
   core/log.c
   core/xdvdfs.c
@@ -146,14 +146,14 @@ add_library(hakux_native STATIC
   state/cache.c
   "${NC_REPO}/hw/xbox/hle/core/xbe.c"
 )
-target_include_directories(hakux_native PUBLIC "${NC_REPO}")
+target_include_directories(xbased_native PUBLIC "${NC_REPO}")
 # xxhash (single header, FEX's copy): the savestates' blob store (state/cache.c)
-target_include_directories(hakux_native PRIVATE "${NC_XXHASH_DIR}")
+target_include_directories(xbased_native PRIVATE "${NC_XXHASH_DIR}")
 # The HLE layer's pure modules build without QEMU in this mode.
-target_compile_definitions(hakux_native PRIVATE HLE_HOST_TEST)
-target_link_libraries(hakux_native PUBLIC ${NC_CPU_LIB} hakux_hle hakux_apu nc_slirp ${NC_SYS_LIBS} z)
-target_compile_options(hakux_native PRIVATE -Wall -Wno-unused-parameter)
-target_sources(hakux_native PRIVATE core/chd_image.c)
+target_compile_definitions(xbased_native PRIVATE HLE_HOST_TEST)
+target_link_libraries(xbased_native PUBLIC ${NC_CPU_LIB} xbased_hle xbased_apu nc_slirp ${NC_SYS_LIBS} z)
+target_compile_options(xbased_native PRIVATE -Wall -Wno-unused-parameter)
+target_sources(xbased_native PRIVATE core/chd_image.c)
 
 # libchdr (NC_DEPS/libchdr, BSD-3, unmodified): CHD disc images
 # (core/chd_image.c), with its own LZMA, Zstandard and FLAC decoders and the
@@ -165,8 +165,8 @@ if(EXISTS "${NC_DEPS}/libchdr/CMakeLists.txt")
   set(INSTALL_STATIC_LIBS OFF CACHE BOOL "" FORCE)
   add_subdirectory("${NC_DEPS}/libchdr" "${CMAKE_BINARY_DIR}/libchdr" EXCLUDE_FROM_ALL)
   target_compile_options(chdr-static PRIVATE -w)
-  target_link_libraries(hakux_native PRIVATE chdr-static)
-  target_compile_definitions(hakux_native PRIVATE NC_HAVE_CHD)
+  target_link_libraries(xbased_native PRIVATE chdr-static)
+  target_compile_definitions(xbased_native PRIVATE NC_HAVE_CHD)
 endif()
 
 # xboxrun's custom Vulkan driver ("vkdriver="): the app's code for it
@@ -174,16 +174,16 @@ endif()
 # (cmake/app.cmake).
 if(WIN32 OR NC_LINUX_X64)
   add_executable(xboxrun EXCLUDE_FROM_ALL run/xboxrun.c run/capture.c)
-  target_link_libraries(xboxrun PRIVATE hakux_native hakux_hle z)
+  target_link_libraries(xboxrun PRIVATE xbased_native xbased_hle z)
 else()
   add_executable(xboxrun run/xboxrun.c run/capture.c app/vkdriver.c app/vklayer.c)
-  target_link_libraries(xboxrun PRIVATE hakux_native hakux_hle z log)
+  target_link_libraries(xboxrun PRIVATE xbased_native xbased_hle z log)
 endif()
-target_link_libraries(hakux_hle PUBLIC hakux_native)
-target_link_libraries(nc_slirp PRIVATE hakux_native)   # nc_log
+target_link_libraries(xbased_hle PUBLIC xbased_native)
+target_link_libraries(nc_slirp PRIVATE xbased_native)   # nc_log
 
-# The hakuX app's native core library (native/app, cmake/app.cmake); on
-# Windows the hakuX executable (native/app/win_main.c, cmake/app_win.cmake).
+# The xbased app's native core library (native/app, cmake/app.cmake); on
+# Windows the xbased executable (native/app/win_main.c, cmake/app_win.cmake).
 if(WIN32 OR NC_LINUX_X64)
   include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/app_win.cmake")
 else()
@@ -191,10 +191,10 @@ else()
 endif()
 
 if(WIN32)
-  nc_win_compat(hakux_native hakux_hle hakux_apu nc_glib nc_slirp xboxrun)
-  if(TARGET hakux)
-    nc_win_compat(hakux)
+  nc_win_compat(xbased_native xbased_hle xbased_apu nc_glib nc_slirp xboxrun)
+  if(TARGET xbased)
+    nc_win_compat(xbased)
   endif()
 elseif(NC_LINUX_X64)
-  nc_linux_compat(hakux_native hakux_hle hakux_apu nc_glib nc_slirp xboxrun hakux)
+  nc_linux_compat(xbased_native xbased_hle xbased_apu nc_glib nc_slirp xboxrun xbased)
 endif()

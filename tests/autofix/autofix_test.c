@@ -33,7 +33,7 @@ int main(void)
     CHECK(af_apply("kernel-locks", NULL) && getenv("NC_NO_FAST"));
     af_clear_env(); CHECK(!getenv("NC_NO_FAST"));
     CHECK(af_apply("drive-timing", (NcOptions *)1) && !strcmp(g_opt[0], "devtime=2"));
-    CHECK(af_apply("no-audio-patch", NULL) && !strcmp(g_prop[0][0], "debug.hakux.apuspin") && !strcmp(g_prop[0][1], "0"));
+    CHECK(af_apply("no-audio-patch", NULL) && !strcmp(g_prop[0][0], "debug.xbased.apuspin") && !strcmp(g_prop[0][1], "0"));
     CHECK(!af_apply("zzz", NULL));
 
     /* classify */

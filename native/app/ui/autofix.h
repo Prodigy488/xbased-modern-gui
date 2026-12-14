@@ -1,5 +1,5 @@
 /*
- * hakuX front end — stalled games (autofix.c).
+ * xbased front end — stalled games (autofix.c).
  *
  * A catalog of fixes, each a switch the emulator already has (an option, an environment switch, a
  * debug property), the symptoms of a stalled game (every thread waiting, a thread spinning, the

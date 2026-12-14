@@ -23,7 +23,7 @@
   whose vertex arrays change between Begins (Thrillville's coaster track) still restarts, as before.
 - Jedi Knight: Jedi Academy's holes in the outdoor ground: fixed-function triangles that reach behind the eye or
   in front of the near plane are clipped by the decoder, as the NV2A does, before the GPU draws them
-  (HAKUX_HLE_NOCLIP=1 turns it off). Four-component (pre-transformed) positions are left alone.
+  (XBASED_HLE_NOCLIP=1 turns it off). Four-component (pre-transformed) positions are left alone.
 - Thrillville, Jedi Knight Academy and the "vertex explosions" they share with xemu (its issue #747): the vertex
   shaders' DP3, DP4, DPH and DST give zero for a zero factor against an infinite or NaN value, as the console does.
 - Thrillville's black pillars, tracks, missing objects and stretched black polygons: memory the game reused for
@@ -40,7 +40,7 @@
 - Movies (FMV) look much cleaner in every game. A movie is found by its pattern, then its picture goes through three
   steps before it is scaled up: an edge-preserving smoothing that removes blocky compression noise, a light blend
   with the previous frame that calms flicker, and a gentle edge-steepening with fine grain that keeps it from looking
-  plastic. Works with FSR, NIS and the sharpen setting. debug.hakux.vidfx=0 turns it off.
+  plastic. Works with FSR, NIS and the sharpen setting. debug.xbased.vidfx=0 turns it off.
 - 007: From Russia with Love: the fix now removes the whole glow effect (modes 1 and 6 together, new F6 mode 8), so
   the wedges and the lights through walls are both gone on a first play as well as after a resume.
 
@@ -92,7 +92,7 @@
 
 ## 1.0.76.36 (Modern GUI fork)
 
-- F10 cycles a graphics test mode (debug.hakux.fbdbg) for chasing the focus-mode picture in Jade Empire: 1 sends
+- F10 cycles a graphics test mode (debug.xbased.fbdbg) for chasing the focus-mode picture in Jade Empire: 1 sends
   the pixel-shader draws that read the target they render through a copy of it, sampled at their own texture
   coordinates; 2 skips those draws; 3 skips the draws that sample a depth buffer's words. A notice shows the
   mode and the log says it; 0 is the normal picture.
@@ -101,7 +101,7 @@
 
 - F9 takes a graphics capture while a game runs, for a bug report: the next frame's render targets go to
   hle_shadow/ and 800 draws, with their textures and sampler registers, to the log. It sets the same debug
-  properties as props.ini (debug.hakux.rtdump, debug.hakux.pbdraws), which only act on a value that changes
+  properties as props.ini (debug.xbased.rtdump, debug.xbased.pbdraws), which only act on a value that changes
   while the game runs and so were awkward to use from the file; each press is a new value.
 
 ## 1.0.76.34 (Modern GUI fork)
@@ -1271,7 +1271,7 @@ on a retail console (xemu pull request #3105):
 - Spikeout: Battle Street said its program was damaged and didn't start.
   Its executable has 398 sections and the loader took no more than 256; it
   now takes up to 512.
-- That error message said hakuX where it should say xbased.
+- That error message said xbased where it should say xbased.
 
 ## 1.0.33 (2026-11)
 
@@ -1483,7 +1483,7 @@ on a retail console (xemu pull request #3105):
 
 ### About
 - xbased is an original Xbox emulator for Windows and Linux, developed by
-  crazyriddler. Based on hakuX. The About screen, the executable's details
+  crazyriddler. Based on xbased. The About screen, the executable's details
   and the Linux menu entry say so.
 
 ## 1.0.17 (2026-11)
@@ -1697,7 +1697,7 @@ on a retail console (xemu pull request #3105):
 ## 1.0.5 (2026-11)
 
 ### Credits
-- xbased is crazyriddler's Windows and Linux edition of hakuX by rfandango,
+- xbased is crazyriddler's Windows and Linux edition of xbased by rfandango,
   and now says so everywhere: the About screen (in every language, with
   github.com/crazyriddler/xbased), the README, the program's version
   information on Windows and its desktop entry on Linux.
@@ -1764,10 +1764,10 @@ or closed at start.
 ## 1.0 (2026-11)
 
 The first release of xbased, crazyriddler's Windows and Linux edition of
-[hakuX](https://github.com/rfandango/hakuX) by rfandango.
+[xbased](https://github.com/rfandango/xbased) by rfandango.
 
 ### Emulation
-- hakuX's core on x86-64: the guest's code translated to native x86-64, its
+- xbased's core on x86-64: the guest's code translated to native x86-64, its
   return addresses predicted, interrupts delivered at block boundaries.
 - The Xbox kernel's thread priority boosts, so games that lean on them
   (NightFire and others) keep their frame rate.

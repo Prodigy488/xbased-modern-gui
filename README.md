@@ -4,7 +4,7 @@
 
 <p align="center">
   <b>xbased Modern GUI: the original Xbox on your PC, with a refreshed dashboard.</b><br>
-  A fork of <a href="https://github.com/crazyriddler/xbased">xbased</a> by <b>crazyriddler</b>, which is based on <a href="https://github.com/rfandango/hakuX">hakuX</a>.<br>
+  A fork of <a href="https://github.com/crazyriddler/xbased">xbased</a> by <b>crazyriddler</b>, which is based on <a href="https://github.com/rfandango/xbased">xbased</a>.<br>
   Free and open source.
 </p>
 
@@ -26,7 +26,7 @@
 </p>
 
 > **About this fork.** This is an unofficial fork of [xbased](https://github.com/crazyriddler/xbased)
-> by crazyriddler (itself based on [hakuX](https://github.com/rfandango/hakuX)), currently on
+> by crazyriddler (itself based on [xbased](https://github.com/rfandango/xbased)), currently on
 > upstream 1.0.76. It is not made or supported by the xbased project: please report problems with
 > this build [here](https://github.com/Prodigy488/xbased-modern-gui/issues), not upstream. What it adds: 11 dashboard styles in 3 themes (Original Blades by default),
 > an Insignia tab with the Setup Assistant, play time, Resume (auto-save when leaving a game),
@@ -148,7 +148,7 @@ xbased doesn't include any copyrighted Xbox software.
   delete.
 - **Import from xemu**: xemu's saves copied in and re-signed so games accept
   them (Memory, Y).
-- **Broad compatibility** with many games, inherited from hakuX.
+- **Broad compatibility** with many games, inherited from xbased.
 - **Autofix for stalled games**: a game that stops drawing for 25 seconds is
   run again with another setting (one of nine switches the emulator already
   has, picked by what the threads and the GPU are doing), and the one that
@@ -164,7 +164,7 @@ xbased doesn't include any copyrighted Xbox software.
 - **Internal resolution** up to 8x, aspect ratio, widescreen and video modes.
 - **Cleaner movies (FMV)**: cutscene video is detected in any game and goes through an edge-preserving smoothing,
   a light blend with the previous frame and a gentle edge sharpening before the upscaler. It is on by default and works
-  with FSR, NIS and sharpening; `debug.hakux.vidfx=0` turns it off.
+  with FSR, NIS and sharpening; `debug.xbased.vidfx=0` turns it off.
 - **FXAA**, **SMAA** (a sharper anti-aliasing for the higher render scales) and **anisotropic filtering** up to 16x.
 - **Frame interpolation** (Settings > Video, off): for a game slower than the display (30 fps on 60 Hz, 60 fps on
   120 Hz and up), a frame between each two, from the motion between them. It delays the picture by half a frame.
@@ -376,7 +376,7 @@ repository:
   build/       build trees
 ```
 
-The executable is built from the `hakux` target and named `xbased`.
+The executable is built from the `xbased` target and named `xbased`.
 
 ### Windows (x64)
 
@@ -396,7 +396,7 @@ The executable is built from the `hakux` target and named `xbased`.
    tools/fetch_deps.sh
    cmake -S native -B ../build/win -G Ninja -DCMAKE_BUILD_TYPE=Release \
      -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
-   cmake --build ../build/win --target hakux
+   cmake --build ../build/win --target xbased
    ```
 
 `../build/win/xbased.exe` runs from the build folder (its fonts and mods are
@@ -425,7 +425,7 @@ copied beside it). It imports only system DLLs, so it runs on any Windows
    tools/fetch_deps.sh
    cmake -S native -B ../build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release \
      -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
-   cmake --build ../build/linux --target hakux
+   cmake --build ../build/linux --target xbased
    ```
 
 `../build/linux/xbased` runs from the build folder. Settings, saves and states
@@ -453,8 +453,8 @@ More options (link-time optimization, the dependencies' location) are in
   BloodRayne 2, NFL Fever 2004, Panzer Dragoon Orta and more), internal
   resolution up to 8x, 5.1 audio, the automatic updates and every release
   ([CHANGELOG.md](CHANGELOG.md)).
-- Based on **[hakuX](https://github.com/rfandango/hakuX)**. Its README and
-  changelog are in [docs/hakuX](docs/hakuX/).
+- Based on **[xbased](https://github.com/rfandango/xbased)**. Its README and
+  changelog are in [docs/xbased](docs/xbased/).
 - Box art from the [libretro-thumbnails](https://github.com/libretro-thumbnails)
   project. Interface font: Play (SIL Open Font License).
 - SDL3, Zydis, libslirp, libchdr, xxHash, volk, Vulkan Memory Allocator, glslang,
@@ -492,7 +492,7 @@ it's here thanks to them:
 
 ## License
 
-xbased, like hakuX, is free software under the GNU General Public License,
+xbased, like xbased, is free software under the GNU General Public License,
 version 3 or later ([COPYING](COPYING)). The third-party components keep their
 own licenses ([LICENSE](LICENSE), [licenses/](licenses/)).
 

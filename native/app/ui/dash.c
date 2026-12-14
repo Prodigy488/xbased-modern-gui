@@ -1,5 +1,5 @@
 /*
- * hakuX front end — the dashboard (dash.h): its loop, input, lists, and
+ * xbased front end — the dashboard (dash.h): its loop, input, lists, and
  * the main, games and game screens. Settings, controls, memory and online
  * are in dash_settings.c, dash_memory.c.
  */
@@ -483,9 +483,9 @@ static void poll_input(void)
     }
 }
 
-/* Scripted input and pictures (tests): HAKUX_AUTO_CMD=<file>, a command a
+/* Scripted input and pictures (tests): XBASED_AUTO_CMD=<file>, a command a
  * line as it grows: UP DOWN LEFT RIGHT OK BACK X Y LB RB, "shot <name>" (a
- * BMP in HAKUX_AUTO_DIR), "quit"; real input events too: "KEY <name>",
+ * BMP in XBASED_AUTO_DIR), "quit"; real input events too: "KEY <name>",
  * "MOUSE x y" (720p units), CLICK, RCLICK, "WHEEL n". */
 static char g_shot_req[256];
 static long long g_auto_off = -1;   /* -1: from the file's end at the next look */
@@ -494,7 +494,7 @@ static void auto_poll(void)
 {
     long long off = g_auto_off;
     static double seen;
-    const char *path = getenv("HAKUX_AUTO_CMD");
+    const char *path = getenv("XBASED_AUTO_CMD");
     if (!path || ui_time() - seen < 0.1) {
         return;
     }
@@ -564,7 +564,7 @@ static void auto_poll(void)
                 }
             }
         } else if (!strncmp(line, "shot ", 5)) {
-            const char *dir = getenv("HAKUX_AUTO_DIR");
+            const char *dir = getenv("XBASED_AUTO_DIR");
             snprintf(g_shot_req, sizeof(g_shot_req), "%s/shot_%s.bmp", dir ? dir : ".", line + 5);
         } else if (!strncmp(line, "size ", 5)) {
             int w = 0, h = 0;
@@ -2286,7 +2286,7 @@ int dash_run(SDL_Window *win, const char *exe)
         }
     }
     const Uint64 t_start = SDL_GetTicks();
-    nc_log("hakuX-app", "start-up: dashboard begins %llu ms after SDL started", (unsigned long long)t_start);
+    nc_log("xbased-app", "start-up: dashboard begins %llu ms after SDL started", (unsigned long long)t_start);
     i18n_set(cfg_get(&D.global, "ui.lang"));
     cc_sync(&D.global);     /* the EEPROM changed by hand or by a title meanwhile */
     {
@@ -2298,7 +2298,7 @@ int dash_run(SDL_Window *win, const char *exe)
         }
     }
     const Uint64 t_tex = SDL_GetTicks();
-    nc_log("hakuX-app", "start-up: settings, hardware tuning and texture packs took %llu ms", (unsigned long long)(t_tex - t_start));
+    nc_log("xbased-app", "start-up: settings, hardware tuning and texture packs took %llu ms", (unsigned long long)(t_tex - t_start));
     upd_cleanup();
     if (cfg_bool(&D.global, "update.check", true)) {
         upd_check_start(XBASED_VERSION);
@@ -2314,9 +2314,9 @@ int dash_run(SDL_Window *win, const char *exe)
      * below), the game's process reads them */
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     const Uint64 t_ui = SDL_GetTicks();
-    nc_log("hakuX-app", "start-up: update check, window and fonts took %llu ms", (unsigned long long)(t_ui - t_tex));
+    nc_log("xbased-app", "start-up: update check, window and fonts took %llu ms", (unsigned long long)(t_ui - t_tex));
     snd_init();
-    nc_log("hakuX-app", "start-up: sounds took %llu ms", (unsigned long long)(SDL_GetTicks() - t_ui));
+    nc_log("xbased-app", "start-up: sounds took %llu ms", (unsigned long long)(SDL_GetTicks() - t_ui));
     const char **fv;
     int fn;
     folders(&fv, &fn);
@@ -2357,7 +2357,7 @@ int dash_run(SDL_Window *win, const char *exe)
         }
         if (first_frame) {
             first_frame = false;
-            nc_log("hakuX-app", "start-up: first frame at %llu ms", (unsigned long long)SDL_GetTicks());
+            nc_log("xbased-app", "start-up: first frame at %llu ms", (unsigned long long)SDL_GetTicks());
         }
         poll_input();
         auto_poll();

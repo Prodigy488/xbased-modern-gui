@@ -1,5 +1,5 @@
 /*
- * hakuX HLE GPU — fixed-function shader generators (spec §5.8 FF; pure).
+ * xbased HLE GPU — fixed-function shader generators (spec §5.8 FF; pure).
  * Keys are built by the back end from the draw state (render/texture-state
  * arrays + FVF); the generators emit GLSL 4.50 for glslang.
  *
@@ -332,7 +332,7 @@ static inline const char *hle_push_glsl(void)
  * it (other vertices) tilted against each other by up to 1/16 of the depth
  * slope per pixel, at a grazing angle more than the decal stands off, and it
  * flickered out as the camera moved (Burnout 3's road stains and manhole
- * covers, Dead or Alive 2's eaves shadows). debug.hakux.snap=trunc: the
+ * covers, Dead or Alive 2's eaves shadows). debug.xbased.snap=trunc: the
  * truncation (HLE_SNAP_TRUNC_FLAG), for A/B. */
 #define HLE_SNAP_TRUNC_FLAG 8192u
 #define HLE_SUBPIXEL_GLSL(v) \
