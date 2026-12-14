@@ -795,18 +795,6 @@ static bool tex_define(uint32_t id, const uint32_t h5[5], const HleResDesc *dp,
         return false;                           /* more than any arena */
     }
     const uint32_t total = (uint32_t)total64;
-#ifdef XBASED_DOZEN
-    /* HLE_QUIRK_COPY_ALIGN: the arena layout copy_pad gives, when the
-     * levels one after another won't do */
-    uint32_t lrow[6 * 16], lrows[6 * 16], nl = 0, padded = total;
-    const bool align = hle_quirk(HLE_QUIRK_COPY_ALIGN) && faces * levels <= ARRAY_SIZE(lrow);
-    for (uint32_t f = 0; align && f < faces; f++) {
-        for (uint32_t l = 0; l < levels; l++, nl++) {
-            const uint32_t n = level_bytes(ofi, MAX(d.w >> l, 1u), MAX(d.h >> l, 1u), &lrow[nl]) *
-                               MAX(depth >> l, 1u);
-            lrows[nl] = lrow[nl] ? n / lrow[nl] : 0;
-        }
-    }
     /* Texture packs: a plain texture (not a cube, a volume, a linear or a signed one, 16 texels a side or more:
      * an upscaler makes nothing of less) is known by a hash of its
      * largest level as the game holds it; the pack's picture goes up in its place, or the game's own is written
@@ -835,6 +823,18 @@ static bool tex_define(uint32_t id, const uint32_t h5[5], const HleResDesc *dp,
                 g_pack_pending = true;
                 g_pack_pending_hash = hash;
             }
+        }
+    }
+#ifdef XBASED_DOZEN
+    /* HLE_QUIRK_COPY_ALIGN: the arena layout copy_pad gives, when the
+     * levels one after another won't do */
+    uint32_t lrow[6 * 16], lrows[6 * 16], nl = 0, padded = total;
+    const bool align = hle_quirk(HLE_QUIRK_COPY_ALIGN) && faces * levels <= ARRAY_SIZE(lrow);
+    for (uint32_t f = 0; align && f < faces; f++) {
+        for (uint32_t l = 0; l < levels; l++, nl++) {
+            const uint32_t n = level_bytes(ofi, MAX(d.w >> l, 1u), MAX(d.h >> l, 1u), &lrow[nl]) *
+                               MAX(depth >> l, 1u);
+            lrows[nl] = lrow[nl] ? n / lrow[nl] : 0;
         }
     }
     const bool pad = align && copy_pad(lrow, lrows, nl, &padded);

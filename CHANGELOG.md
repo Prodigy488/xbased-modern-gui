@@ -1,5 +1,11 @@
 # xbased changelog
 
+## 1.3.6.2 (Modern GUI fork)
+
+- Automatic texture upscaling and texture packs work again: in 1.3.6.1 the fork's texture code sat in a part of
+  upstream's texture upload that desktop builds don't use, so no game's textures were written out, upscaled or
+  replaced. It now runs for every texture.
+
 ## 1.3.6.1 (Modern GUI fork)
 
 - The fork is now on upstream xbased 1.3.6 (it was on 1.0.76). The fork's game fixes, texture packs and
