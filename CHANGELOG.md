@@ -1,5 +1,15 @@
 # xbased changelog
 
+## 1.3.6.1 (Modern GUI fork)
+
+- The fork is now on upstream xbased 1.3.6 (it was on 1.0.76). The fork's game fixes, texture packs and
+  automatic upscaling, dashboard skins, Insignia and Homebrew screens, quick save and load, and autosave on
+  quit are kept. Where upstream has its own version of a feature (Steel Battalion controller, headset, mouse
+  as a stick, play time, CRT and OSD options, the presenter), upstream's replaces the fork's.
+- Not ported yet: SMAA, frame interpolation, NIS and sharpening, movie (FMV) cleanup rendering. Their
+  settings are still there but do nothing.
+- Untested with games when released: if something that worked in 1.0.76.46 breaks, send xbased.log.
+
 ## 1.0.76.46 (Modern GUI fork)
 
 - The frame rate setting (Mods screen, Frame rate) has more limits: Up to 30, 60, 90, 120, 144, 165 and 240 fps,
