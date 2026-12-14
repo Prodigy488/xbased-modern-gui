@@ -1,5 +1,18 @@
 # xbased changelog
 
+## 1.3.6.6 (Modern GUI fork)
+
+- Fixed Jedi Academy's characters coming out in shards again (missing wedges across faces and clothes). The game
+  pushes a new Begin in the middle of its triangle index lists, about every 1022 indices. This fork continues the
+  list; upstream 1.3.6 added a rule that draws what has been begun at any second Begin, and ahead of the fork's
+  rule it cut the lists apart, some inside a triangle. The fork's rule now goes first for a list primitive begun
+  again with nothing changed between; everything else keeps upstream's behaviour. (Checked on a saved state of
+  the Academy's opening scene: shards before, clean faces and clothes after.)
+- Skin and vertex programs: a dot product with a zero weight against an infinite or NaN value (a bone matrix row
+  nobody set) is zero, as in a multiply, in the vertex shader path upstream added as well; DST too.
+- New: hold F4 to skip a cutscene. While it is held, player 1's Start and A are pressed over and over (what most
+  movies and intros wait for); let go when the cutscene is over. Keyboard only; it does nothing in the dashboard.
+
 ## 1.3.6.5 (Modern GUI fork)
 
 - Fixed games being restarted by autofix after a minute or two of play. Autofix (the check that runs a stalled

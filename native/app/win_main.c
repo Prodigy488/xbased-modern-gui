@@ -17,7 +17,7 @@
  * comments): the command line's come after, and win.
  *
  * Keys: F11 or Alt+Enter full screen, F2 pause, F5 save the state, F8 load
- * it (slot 1; Shift: slot 2), Esc leaves full screen. Player 1 plays on the
+ * it (slot 1; Shift: slot 2), hold F4 to skip a cutscene, Esc leaves full screen. Player 1 plays on the
  * keyboard while no controller is plugged in (win_keys below).
  *
  * Loading a state, a title's relaunch (XLaunchNewImage) and its reboot
@@ -1574,6 +1574,25 @@ static void cabinet_tick(void)
     }
 }
 
+/* Skip a cutscene: while F4 is held, player 1's Start and A are pressed and let go over and over (what a
+ * movie or an intro waits for to end); letting go of the key stops it, so a menu after it is left alone. */
+static void skip_cutscene_pad(NcPadState *s, bool focused)
+{
+    static bool was;
+    const bool held = focused && SDL_GetKeyboardState(NULL)[SDL_SCANCODE_F4];
+    if (held != was) {
+        was = held;
+        if (held) {
+            notice("Skipping: hold F4 until the cutscene has ended", NULL);
+            nc_log("xbased-app", "skip cutscene: F4 held");
+        }
+    }
+    if (held && ((SDL_GetTicks() / 120) & 1)) {
+        s->buttons |= NC_PAD_START;
+        s->analog[0] = 255;                 /* A */
+    }
+}
+
 static void update_pads(bool focused)
 {
     replug_tick();
@@ -1650,6 +1669,9 @@ static void update_pads(bool focused)
             im_apply_modes(&g_map, (int)i, &m, SDL_GetTicks());
             s.buttons = m.buttons;
             memcpy(s.analog, m.analog, sizeof(s.analog));
+            if (i == 0) {
+                skip_cutscene_pad(&s, focused);
+            }
         }
         nc_pad_set(i, &s);
         uint16_t l = 0, r = 0;

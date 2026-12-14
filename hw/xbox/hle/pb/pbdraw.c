@@ -6883,7 +6883,11 @@ static void draw_arrays(void)
      * alignment (vb_realign), no strips joined, and not under the fog a
      * program finds left (vk/draw.c reads it by the vertex's place in the
      * run). */
-    bool gat = !joined && !xtra && !g_fogc.on && hi - lo + 1 > 4 * n + 256;
+    static int nogat = -1;                  /* (a test switch) */
+    if (nogat < 0) {
+        nogat = getenv("XBASED_NOGAT") != NULL;
+    }
+    bool gat = !nogat && !joined && !xtra && !g_fogc.on && hi - lo + 1 > 4 * n + 256;
     for (unsigned b = 0; b < d.nbind && gat; b++) {
 #ifdef XBASED_DOZEN
         const bool realign = hle_quirk(HLE_QUIRK_VB_ALIGN | HLE_QUIRK_VB_ALIGN4) && vb_misaligned(&d, b, base[b]);
@@ -7611,6 +7615,17 @@ void hle_pbd_method(uint32_t m, uint32_t v)
             g_pd.join_pending = false;
             g_pd.in_draw = true;
             g_pd.ndm = 0;
+        } else if (v && g_pd.in_draw && !g_pd.begin_dirty && v == g_pd.prim &&
+                   (v == 1 || v == 2 || v == 5 || v == 8) && !g_pd.join_n) {
+            /* The same list primitive begun again with nothing changed between: the draw goes on (Jedi Academy
+             * pushes Begin again in the middle of its element index lists; drawn apart at the split, a list cut
+             * inside a triangle came out in shards; xemu #2221). Ahead of the begin-with-no-end rule below,
+             * which would end the draw here. */
+            static unsigned rb_cont;
+            if (rb_cont++ < 8) {
+                hle_log("xbased-hle-pb", "repeated Begin: prim %u again, %u indices so far: the draw continues "
+                        "(first 8 logged)", v, g_pd.nidx);
+            }
         } else if (v) {
             /* A begin with no end since the last one: what was begun is
              * drawn first, as its end would. Evil Dead: A Fistful of

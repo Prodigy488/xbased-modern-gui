@@ -82,7 +82,7 @@ endif()
 set_target_properties(xbased PROPERTIES OUTPUT_NAME xbased)
 # xbased's version, set here alone: the app's (xbased_version.h, from
 # app/version.h.in) and the executable's version information (xbased.rc)
-set(XBASED_VERSION 1.3.6.5)
+set(XBASED_VERSION 1.3.6.6)
 string(REPLACE "." ";" XBASED_VERSION_PARTS "${XBASED_VERSION}")
 list(LENGTH XBASED_VERSION_PARTS XBASED_VERSION_N)
 if(XBASED_VERSION_N LESS 4)
