@@ -2,9 +2,10 @@
  * xbased native core — interrupt lines.
  *
  * Devices set line levels from any host thread (PCI lines are level
- * triggered). An asserted line rings the CPU's doorbell, so the guest leaves
- * at its next block for the kernel to deliver the interrupt, and wakes the
- * scheduler if the guest CPU is idle.
+ * triggered, a Latched interrupt's line takes its rises: nc_irq_edge). An
+ * asserted line rings the CPU's doorbell, so the guest leaves at its next
+ * block for the kernel to deliver the interrupt, and wakes the scheduler if
+ * the guest CPU is idle.
  */
 #ifndef NATIVE_CORE_IRQ_H
 #define NATIVE_CORE_IRQ_H
@@ -45,6 +46,11 @@ uint64_t nc_irq_rise_delay_ns(unsigned line);
 uint64_t nc_irq_delay_ns(void);
 /* Unmasks (on) or masks a line: KeConnectInterrupt / KeDisconnectInterrupt. */
 void nc_irq_enable(unsigned line, bool on);
+/* A line in edge mode (on: its interrupt is Latched) or level mode. In edge
+ * mode a rise is pending until nc_irq_take, as the PIC latches it; the
+ * line's level after that doesn't count. */
+void nc_irq_edge(unsigned line, bool on);
+void nc_irq_take(unsigned line);
 /* Blocks until a line is asserted, work is posted, or the host monotonic
  * time reaches deadline_ns (0: wait for a line only, up to max_ns). Returns
  * the lines. */
@@ -54,7 +60,7 @@ uint32_t nc_irq_idle_wait(uint64_t deadline_ns, uint64_t max_ns);
  * nc_irq_take_work says whether any was posted since it last asked. */
 void nc_irq_post_work(void);
 bool nc_irq_take_work(void);
-/* The emulation paused or resumed (the activity's onPause / onResume). The
+/* The emulation paused or resumed (the front end's pause). The
  * guest's CPU stops at its next kernel entry (nc_kernel_pause_point); a
  * device thread that runs on its own checks nc_paused and waits in
  * nc_pause_wait (until resumed). */

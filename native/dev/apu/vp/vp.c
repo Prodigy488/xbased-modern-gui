@@ -174,6 +174,9 @@ static void voice_reset_filters(MCPXAPUState *d, uint16_t v)
     memset(vf->lfo_wait, 0, sizeof(vf->lfo_wait));
     vf->lfo_armed = false;
     vf->hrtf.params_set = false;
+    vf->ear_level_set = false;
+    memset(vf->ear_hist, 0, sizeof(vf->ear_hist));
+    memset(vf->ear_acf, 0, sizeof(vf->ear_acf));
     hrtf_filter_clear_history(&vf->hrtf);
 }
 
@@ -546,9 +549,6 @@ static bool voice_spin_lock(MCPXAPUState *d, uint16_t v, bool may_retry)
         }
         const int64_t t0 = apu_host_us();
         for (unsigned i = 1;; i++) {
-#if defined(__aarch64__)
-            __asm__ __volatile__("yield" ::: "memory");
-#endif
             if (!__atomic_load_n(&d->vp.voice_spinlocks[v].v, __ATOMIC_RELAXED) &&
                 apu_spin_trylock(&d->vp.voice_spinlocks[v])) {
                 return true;
@@ -1193,9 +1193,8 @@ void mcpx_apu_vp_write(void *opaque, uint32_t addr, uint64_t val, unsigned int s
     }
 }
 
-/* xbased: VP addresses are guest controlled. With AHB guest RAM an
- * out-of-range read faults instead of reading adjacent heap (Phase 0
- * finding); clamp and count. */
+/* xbased: VP addresses are guest controlled: an out-of-range one is clamped
+ * to guest RAM and counted, never read past it. */
 uint32_t g_vp_oob_clamps;
 
 static inline uint64_t vp_ram_addr(MCPXAPUState *d, uint64_t addr, size_t n)
@@ -1439,8 +1438,6 @@ static int voice_get_samples(MCPXAPUState *d, uint8_t *c, uint32_t v,
     int count = 0;
     int seg_len = 0;
     int seg_cs = 0;
-    int seg_spb = 0;
-    int seg_s = 0;
     uint64_t segment_offset = 0;
     uint32_t segment_length = 0;
     size_t block_size;
@@ -1520,11 +1517,7 @@ static int voice_get_samples(MCPXAPUState *d, uint8_t *c, uint32_t v,
         assert(segment_length != 0);
         seg_len = (segment_length >> 0) & 0xffff;
         seg_cs = (segment_length >> 16) & 3;
-        seg_spb = (segment_length >> 18) & 0x1f;
-        seg_s = (segment_length >> 23) & 1;
         assert(seg_cs == container_size_index);
-        assert((seg_spb + 1) == samples_per_block);
-        assert(seg_s == stereo);
         container_size_index = seg_cs;
         if (seg_cs == NV_PAVS_VOICE_CFG_FMT_CONTAINER_SIZE_ADPCM) {
             sample_size = NV_PAVS_VOICE_CFG_FMT_SAMPLE_SIZE_S24;
@@ -1540,8 +1533,6 @@ static int voice_get_samples(MCPXAPUState *d, uint8_t *c, uint32_t v,
         DPRINTF("Segment length: %x\n", segment_length);
         DPRINTF("...len = 0x%x\n", seg_len);
         DPRINTF("...cs  = %d (%s)\n", seg_cs, container_size_str[seg_cs]);
-        DPRINTF("...spb = %d\n", seg_spb);
-        DPRINTF("...s   = %d (%s)\n", seg_s, seg_s ? "stereo" : "mono");
     } else {
         DPRINTF("**** BUFFER (%d) ****\n", v);
     }
@@ -2103,6 +2094,9 @@ static void voice_process(MCPXAPUState *d, uint8_t *c,
         memset(vf->peq, 0, sizeof(vf->peq));
         memset(vf->i3dl2, 0, sizeof(vf->i3dl2));
         hrtf_filter_clear_history(&vf->hrtf);
+        memset(vf->ear_hist, 0, sizeof(vf->ear_hist));
+        memset(vf->ear_acf, 0, sizeof(vf->ear_acf));
+        vf->ear_level_set = false;
         vf->muted_prev = false;
     }
 #endif
@@ -2243,11 +2237,60 @@ static void voice_process(MCPXAPUState *d, uint8_t *c,
      * frame. */
     float ears[NUM_SAMPLES_PER_FRAME][2];
     if (spatial) {
-        if (g_apu_config.hrtf && APU_CHECK(hrtf_handle < HRTF_ENTRY_COUNT)) {
+        const bool entry = APU_CHECK(hrtf_handle < HRTF_ENTRY_COUNT);
+        if (entry && __atomic_load_n(&g_apu_config.hrtf, __ATOMIC_RELAXED)) {
             hrtf_filter_set_target_params(&vf->hrtf,
                                           d->vp.hrtf.entries[hrtf_handle].hrir,
                                           d->vp.hrtf.entries[hrtf_handle].itd);
             hrtf_filter_process(&vf->hrtf, samples, ears);
+            vf->ear_level_set = false;
+        } else if (entry) {
+            /* HRTF filtering off (#374): the voice unfiltered and undelayed
+             * in each ear, at the level its HRIR gives that ear for this
+             * sound. Unfiltered at full scale, a 3D voice came out 7 to 8 dB
+             * louder than through its HRIR, beside 2D voices as they are:
+             * Max Payne's gunshots over its dialogue (#410). The level is
+             * the filter's power gain for the sound's own spectrum,
+             * sqrt(h' R h / R(0)) with R the voice's autocorrelation over
+             * the last frames (lags 0-30, the HRIR's length): the taps'
+             * energy alone, a white sound's gain, left gunshots 2 to 6 dB
+             * under the filter's. Moved from the last frame's level across
+             * the frame, as the filter's taps are. */
+            const float(*h)[HRTF_NUM_TAPS] = d->vp.hrtf.entries[hrtf_handle].hrir;
+            float x[HRTF_NUM_TAPS + NUM_SAMPLES_PER_FRAME];
+            memcpy(x, vf->ear_hist, sizeof(vf->ear_hist));
+            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+                x[HRTF_NUM_TAPS + i] = samples[i][0];
+            }
+            memcpy(vf->ear_hist, x + NUM_SAMPLES_PER_FRAME, sizeof(vf->ear_hist));
+            for (int m = 0; m < HRTF_NUM_TAPS; m++) {
+                float r = 0.0f;
+                for (int i = HRTF_NUM_TAPS; i < HRTF_NUM_TAPS + NUM_SAMPLES_PER_FRAME; i++) {
+                    r += x[i] * x[i - m];
+                }
+                /* (about 10 ms: 16 frames) */
+                vf->ear_acf[m] += (r - vf->ear_acf[m]) * (1.0f / 16.0f);
+            }
+            for (int ch = 0; ch < 2; ch++) {
+                float to = vf->ear_level_set ? vf->ear_level[ch] : 0.0f;
+                if (vf->ear_acf[0] > 1e-20f) {
+                    float p = 0.0f;
+                    for (int k = 0; k < HRTF_NUM_TAPS; k++) {
+                        float hr = 0.0f;
+                        for (int j = 0; j < HRTF_NUM_TAPS; j++) {
+                            hr += h[ch][j] * vf->ear_acf[k > j ? k - j : j - k];
+                        }
+                        p += h[ch][k] * hr;
+                    }
+                    to = sqrtf(fmaxf(p, 0.0f) / vf->ear_acf[0]);
+                }
+                const float from = vf->ear_level_set ? vf->ear_level[ch] : to;
+                vf->ear_level[ch] = to;
+                for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+                    ears[i][ch] = samples[i][0] * (from + (to - from) * (i / (float)NUM_SAMPLES_PER_FRAME));
+                }
+            }
+            vf->ear_level_set = true;
         } else {
             memcpy(ears, samples, sizeof(ears));
         }
@@ -2331,18 +2374,30 @@ static void voice_process(MCPXAPUState *d, uint8_t *c,
     }
 
     if (mon_vp) {
-        /* For VP mon, simply mix all voices together here, selecting the
-         * maximal gain of any of the voice's routes, sample by sample, as the
-         * overall gain for this voice; a 3D voice with an HRTF entry plays its
-         * two ears.
+        /* For VP mon, all voices mixed together here. Stereo: a voice's
+         * speaker mixbins (DirectSound's 0-5: FL FR C LFE BL BR) folded into
+         * the front pair as the console's own downmix does (the XDK's
+         * multichannel white paper: the LFE dropped, the centre and the
+         * surrounds into the front speakers at reduced volume), so a mono
+         * voice panned by its mixbin volumes stays where the title put it
+         * (one gain on both sides centred every panned DirectSound, XACT and
+         * DLS voice). The louder side is held at the voice's loudest route,
+         * as it was, so routes adding up never play louder than before.
+         * A 3D voice with an HRTF entry plays its two ears, and a voice in
+         * none of the speaker bins (a submix, an effect's send: the DSP's,
+         * not run here) its channels at its loudest route's gain.
          *
          * Routes into a bin a multipass voice reads are left out: they are
          * mixed into the bin instead, and that sub-mix is mixed in here when
          * the multipass voice is processed. MON_VP is not how the hardware
          * works anyway (the DSP mixes the bins), so DirectSound compatibility
          * is enough. */
+        static const float k_fold[6][2] = { { 1.0f, 0.0f }, { 0.0f, 1.0f }, { 0.70710678f, 0.70710678f },
+                                            { 0.0f, 0.0f }, { 0.70710678f, 0.0f }, { 0.0f, 0.70710678f } };
         float g[NUM_SAMPLES_PER_FRAME] = { 0 };
         float gb[NUM_SAMPLES_PER_FRAME];
+        float fg[NUM_SAMPLES_PER_FRAME][2] = { { 0 } }, fs[NUM_SAMPLES_PER_FRAME][2] = { { 0 } };
+        bool folded = false;
         for (int b = 0; b < 8; b++) {
             if (!live[b] || (mp_bins & (1u << bin[b]))) {
                 continue;
@@ -2351,12 +2406,32 @@ static void voice_process(MCPXAPUState *d, uint8_t *c,
             for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
                 g[i] = fmaxf(g[i], gb[i]);
             }
+            if (!spatial && bin[b] <= 5) {
+                const float wl = k_fold[bin[b]][0], wr = k_fold[bin[b]][1];
+                folded = true;
+                for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+                    const float a = gb[i] * src[b][i];
+                    fg[i][0] += wl * gb[i];
+                    fg[i][1] += wr * gb[i];
+                    fs[i][0] += wl * a;
+                    fs[i][1] += wr * a;
+                }
+            }
         }
         const float *left = spatial ? ear_buf[0] : channel_buf[0];
         const float *right = spatial ? ear_buf[1] : channel_buf[channels - 1];
-        for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
-            sample_buf[i][0] += g[i] * left[i];
-            sample_buf[i][1] += g[i] * right[i];
+        if (folded) {
+            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+                const float m = fmaxf(fg[i][0], fg[i][1]);
+                const float k = m > g[i] ? g[i] / m : 1.0f;
+                sample_buf[i][0] += k * fs[i][0];
+                sample_buf[i][1] += k * fs[i][1];
+            }
+        } else {
+            for (int i = 0; i < NUM_SAMPLES_PER_FRAME; i++) {
+                sample_buf[i][0] += g[i] * left[i];
+                sample_buf[i][1] += g[i] * right[i];
+            }
         }
         if (g_apu_out_channels == 6) {
             /* 5.1: each of the voice's speaker mixbins (DirectSound's 0-5:
@@ -2578,9 +2653,6 @@ static VoiceTake voice_take(MCPXAPUState *d, uint8_t *c, uint16_t v)
                     }
                     apu_spin_unlock(s);
                 } else if (us < HELD_SPIN_US) {
-#if defined(__aarch64__)
-                    __asm__ __volatile__("yield" ::: "memory");
-#endif
                 } else {
                     usleep(HELD_NAP_US);
                 }
@@ -2753,21 +2825,17 @@ static int mcpx_apu_default_vp_worker_count(void)
     int cpu_count = MAX(1, (int)sysconf(_SC_NPROCESSORS_ONLN));
 
     /*
-     * Two shares: the frame thread's and one helper's. A helper costs a
-     * wake, a wait and a mixbin merge per GP frame (1500 a second), and on
-     * big.LITTLE SoCs the third and fourth run on the little cores beside
-     * the JIT and the renderers: on the RP5 (Forza's race start, slot 3)
-     * four workers took 37% of a core where two took 27% and one 25%, when
-     * the frame thread only waited for them. NC_APU_WORKERS overrides
-     * (g_apu_config).
+     * Windows: two shares, the frame thread's and one helper's, with more
+     * than two cores. A helper costs a wake, a wait and a mixbin merge per
+     * GP frame (1500 a second). NC_APU_WORKERS overrides (g_apu_config).
      *
-     * Desktop Linux: one, the frame thread alone. The helper's wake and wait
+     * Linux: one, the frame thread alone. The helper's wake and wait
      * cost more there than its share of the voices: a race in Forza
      * Motorsport (5.1) kept the frame thread busy 19% of the time with two
      * and 7% with one (Windows on the same machine: 8% with two, 11% with
      * one), and on a slower laptop busy enough to run the output dry.
      */
-#if defined(NC_DESKTOP) && !defined(_WIN32)
+#ifndef _WIN32
     (void)cpu_count;
     return 1;
 #else
@@ -2809,21 +2877,21 @@ static void voice_work_init(MCPXAPUState *d)
     pthread_mutex_unlock(&vwd->lock);
 }
 
-static void voice_work_finalize(MCPXAPUState *d)
+/* Voice v on one of the SE's lists now (their links as the guest's methods
+ * left them) */
+static bool voice_listed(MCPXAPUState *d, uint16_t v)
 {
-    VoiceWorkDispatch *vwd = &d->vp.voice_work_dispatch;
-
-    pthread_mutex_lock(&vwd->lock);
-    vwd->workers_should_exit = true;
-    for (int i = 0; i < vwd->num_workers; i++) {
-        pthread_cond_signal(&vwd->workers[i].cond);
+    for (int l = 0; l < 3; l++) {
+        uint32_t h = d->regs[voice_list_regs[l].top];
+        for (int s = 0; s < MCPX_HW_MAX_VOICES && h < MCPX_HW_MAX_VOICES; s++) {
+            if (h == v) {
+                return true;
+            }
+            h = voice_get_mask(d, h, NV_PAVS_VOICE_TAR_PITCH_LINK,
+                               NV_PAVS_VOICE_TAR_PITCH_LINK_NEXT_VOICE_HANDLE);
+        }
     }
-    pthread_mutex_unlock(&vwd->lock);
-    for (int i = 1; i < vwd->num_workers; i++) {
-        pthread_join(vwd->workers[i].thread, NULL);
-    }
-    free(vwd->workers);
-    vwd->workers = NULL;
+    return false;
 }
 
 /* The SE reports the idle voices on its lists to the FE, one trap at a time:
@@ -2836,7 +2904,7 @@ static void voice_work_finalize(MCPXAPUState *d)
  * MechAssault stops a three-voice stream before a mission and waits for it
  * to stop playing; with its first voice reported every frame and ignored,
  * the group was never released and the game spun in GetStatus, loading,
- * where the guest turned the three off within one frame (the Odin 3). */
+ * where the guest turned the three off within one frame. */
 static void idle_report(MCPXAPUState *d, const uint16_t *idle, unsigned n)
 {
     unsigned k = 0;
@@ -2853,6 +2921,21 @@ static void idle_report(MCPXAPUState *d, const uint16_t *idle, unsigned n)
      * the guest's methods run on its CPU meanwhile); only tried: the walk
      * holds the voice locks of its batch, which a guest write may be waiting
      * on (a voice not reported now is in a later frame: it stays listed) */
+    /* (and only a voice still on a list and still idle: the walk read the
+     * lists earlier in the frame, and the guest's methods may have taken one
+     * off since, under this lock now. The hardware reports the voices it finds
+     * there. DirectSound's handler of a voice it has already released reads
+     * its voice from a slot now empty: TOCA Race Driver 3 died mid race, a
+     * read of 0x64 at 002ABCD3, #344) */
+    for (unsigned t = 0; t < n && (!voice_listed(d, idle[k]) ||
+                                   voice_get_mask(d, idle[k], NV_PAVS_VOICE_PAR_STATE,
+                                                  NV_PAVS_VOICE_PAR_STATE_ACTIVE_VOICE)); t++) {
+        k = k + 1 < n ? k + 1 : 0;
+        if (t + 1 == n) {
+            apu_spin_unlock(&d->vp.fe_spin);
+            return;
+        }
+    }
     if ((d->regs[NV_PAPU_FECTL] & NV_PAPU_FECTL_FEMETHMODE) != NV_PAPU_FECTL_FEMETHMODE_TRAPPED) {
         fe_method(d, SE2FE_IDLE_VOICE, idle[k]);
         off_notify_now(d, idle[k]);     /* its VOICE_OFF's, with the trap (voice_off) */
@@ -2981,14 +3064,6 @@ void mcpx_apu_vp_init(MCPXAPUState *d)
     d->vp.ssl_cache = NULL;
 
     voice_work_init(d);
-}
-
-void mcpx_apu_vp_finalize(MCPXAPUState *d)
-{
-    voice_work_finalize(d);
-
-    d->vp.voice_cache = NULL;
-    d->vp.ssl_cache = NULL;
 }
 
 void mcpx_apu_vp_reset(MCPXAPUState *d)

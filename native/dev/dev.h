@@ -17,10 +17,28 @@ void nc_dev_nv2a_set_ram(uint32_t bytes);
 uint64_t nc_dev_nv2a_vblanks(void);
 /* The video mode's refresh rate (50 or 60 Hz): the vblank clock's. */
 void nc_dev_nv2a_refresh(unsigned hz);
+/* A 50 Hz mode's vblank at 60 Hz from now on (native/kernel/ex.c: a PAL
+ * title kept off PAL-60's flag, run at 60 Hz all the same) */
+void nc_dev_nv2a_pal60_vblank(bool on);
 /* The video mode's frame buffer pitch and format (AvSetDisplayMode): the
  * push-buffer decoder's display size; fb, the frame buffer it shows (a title
  * drawing it with the CPU). */
 void nc_dev_nv2a_display_mode(uint32_t pitch, uint32_t xfmt, unsigned hz, uint32_t fb);
+/* The AV mode AvSetDisplayMode last set (0 none): its output kind, the WSS
+ * flag and the register table index (the picture's shape: app/present.c) */
+void nc_dev_nv2a_av_mode_set(uint32_t mode);
+uint32_t nc_dev_nv2a_av_mode(void);
+/* The title's own shape, from its D3DPRESENT_PARAMETERS.Flags as D3D set the
+ * mode (native/kernel/ex.c): 0 not known, 1 4:3, 2 16:9 (D3DPRESENTFLAG_WIDESCREEN) */
+void nc_dev_nv2a_av_title_set(uint32_t shape);
+uint32_t nc_dev_nv2a_av_title(void);
+/* ... as the title (its id) last had it, in this or an earlier run (0: never seen) */
+uint32_t nc_dev_nv2a_av_title_remembered(void);
+/* The titles that run at their own frame rate whatever the options say
+ * (uncapped, their threads race): 1 for one of them. _pace sets it for the
+ * title that boots, the vblank then never comes early for it. */
+int nc_dev_nv2a_title_pace_mode(uint32_t title_id, const char *name);
+void nc_dev_nv2a_title_pace(uint32_t title_id, const char *name);
 /* A mod's vblank: n times the video mode's rate (1-4; before the title boots). */
 void nc_dev_nv2a_vblank_multiply(unsigned n);
 /* A vsync of the panel the frames are shown on (host monotonic ns, the
@@ -29,9 +47,24 @@ void nc_dev_nv2a_display_vsync(uint64_t ns);
 /* The display's own refresh period (its mode's, ns; 0: unknown): the vblank
  * locks to the vsyncs seen only while they keep to it. */
 void nc_dev_nv2a_display_nominal(uint64_t period_ns);
+#ifdef XBASED_UWP
+/* The display's refresh period as its vsyncs have it (ns; 0: not yet), and
+ * when the last vblank came (the Xbox's vsync.c) */
+uint64_t nc_dev_nv2a_display_period(void);
+uint64_t nc_dev_nv2a_last_vblank(void);
+#endif
 /* True while the vblank is locked to the display's vsyncs (a fixed refresh
  * rate that a frame is a whole number of). */
 bool nc_dev_nv2a_vblank_locked(void);
+/* ... the display's refreshes a vblank then (1-4, up to 8 when asked;
+ * 0 not locked). */
+unsigned nc_dev_nv2a_vblank_refreshes(void);
+/* The most refreshes a vblank locks to: 4 (240 Hz at 60), or up to 8 (480
+ * Hz) while black frames ask for them (#697). */
+void nc_dev_nv2a_set_lock_max(unsigned k);
+/* ... and placed for a presenter that shows each frame a lead after its
+ * vblank (Windows' frame): frames are shown as they come, at their times. */
+bool nc_dev_nv2a_vblank_timed(void);
 /* The presenter looked for a new front image (host monotonic ns): the vblank
  * keeps half a panel period from its pickups. */
 void nc_dev_nv2a_display_pickup(uint64_t ns);

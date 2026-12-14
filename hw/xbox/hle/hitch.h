@@ -18,11 +18,18 @@
  * spans the decoder and the render thread mark at their rare transitions
  * (the flip, the guest's interrupt handler, the command ring, the arena,
  * the GPU, compiles, submits, sleeps; never per draw), GPU progress, disc
- * reads, JIT flushes and thread CPU time. Events go to logcat
+ * JIT flushes and thread CPU time. Events go to the log
  * (xbased-hle-hitch) and to the overlay.
  */
 #ifndef HW_XBOX_HLE_HITCH_H
 #define HW_XBOX_HLE_HITCH_H
+
+/* XBASED_DIAG: 1 in a build made to investigate (the run's statistics, traces
+ * and monitor compiled in), 0 in every other (the build system's
+ * definition; 0 where there is none). */
+#ifndef XBASED_DIAG
+#define XBASED_DIAG 0
+#endif
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -70,7 +77,7 @@ static inline void hitch_set(HleHitchThr *h, uint32_t act)
 static inline uint32_t hle_hitch_enter(uint32_t act)
 {
     int t = t_hitch;
-    if (t < 0 || !g_hitch_on) {
+    if (!XBASED_DIAG || t < 0 || !g_hitch_on) {  /* (the monitor: a build's made to investigate) */
         return HLE_ACT_N;
     }
     HleHitchThr *h = &g_hitch_thr[t];
@@ -86,7 +93,7 @@ static inline uint32_t hle_hitch_enter(uint32_t act)
 static inline void hle_hitch_leave(uint32_t prev)
 {
     int t = t_hitch;
-    if (prev < HLE_ACT_N && t >= 0) {
+    if (XBASED_DIAG && prev < HLE_ACT_N && t >= 0) {
         hitch_set(&g_hitch_thr[t], prev);
     }
 }
@@ -100,6 +107,10 @@ uint64_t hle_hitch_frames(void);
 int hle_hitch_render_act(void);
 
 void hle_hitch_thread(int slot);
+/* A monitored thread's CPU time so far (ns; false: none): another thread's
+ * look, the frame-rate counter's full level (the render and decode threads,
+ * always monitored; the vCPU once the monitor is on). */
+bool hle_hitch_cpu(int slot, uint64_t *ns);
 /* the decode thread: a flip or a display start of swap id (closes the
  * frame window) */
 void hle_hitch_pb_swap(uint32_t id);
@@ -114,17 +125,15 @@ enum { HLE_FR_SWAP, HLE_FR_WRITE, HLE_FR_READY, HLE_FR_FRONT, HLE_FR_SHOWN, HLE_
 void hle_hitch_frame(uint32_t id, int stage);
 /* the GPU timeline advanced (render / timeline thread) */
 void hle_hitch_gpu_done(void);
-/* overlay text (lines separated by '\n'); false = nothing to show */
-bool hle_hitch_overlay(char *buf, size_t n);
 
 /* The vCPU's PC for the samplers (stalls here, the perf capture in hle.c),
  * from a front end whose vCPU state is not first_cpu's env (the native core:
  * env only changes at hooks and kernel calls). True with *pc the guest EIP,
  * or HLE_PC_HOST | (host offset >> 4) while the vCPU runs host code, with
- * HLE_PC_SYSOP in a kernel call or hook (else FEX: the JIT compiler, the
- * dispatcher); false when no sample came. NULL: env. */
+ * HLE_PC_SYSOP in a kernel call or hook (else the translator: its compiler,
+ * the dispatcher); false when no sample came. NULL: env. */
 #define HLE_PC_HOST 0xF0000000u
-#define HLE_PC_SYSOP 0x08000000u    /* host code of a kernel call or hook (else FEX) */
+#define HLE_PC_SYSOP 0x08000000u    /* host code of a kernel call or hook (else the translator) */
 #define HLE_PC_IDLE 0xFFFFFFFFu     /* the vCPU waits for an interrupt (halted) */
 extern bool (*g_hle_pc_sampler)(uint32_t *pc);
 

@@ -1,5 +1,5 @@
 /*
- * xbased HLE GPU — front-end -> back-end commands (spec §5.3).
+ * xbased HLE GPU — front-end -> back-end commands.
  * Every record is { HleCmdHdr, payload } padded to 8 bytes.
  */
 #ifndef HW_XBOX_HLE_FRONT_CMD_H
@@ -50,19 +50,24 @@ typedef struct HleCmdZRead {
  * colour surface src (same size), which a pass wrote after dst's last
  * write. Each word a << 24 | r << 16 | g << 8 | b there is D24S8 depth << 8 |
  * stencil to the NV2A: dst's depth becomes the word's top 24 bits (the back
- * end skips it when dst is newer). */
+ * end skips it when dst is newer). stencil: the low byte alone, as the
+ * stencil, the depth as it is (pbdraw.c zalias). */
 typedef struct HleCmdZWrite {
     uint32_t dst, src;          /* object ids */
+    uint32_t stencil;
 } HleCmdZWrite;
 
 /* The video overlay (UpdateOverlay / EnableOverlay): on = 0 turns it off;
  * else w x h B8G8R8A8 texels at arena_off become the overlay image, its src
  * rectangle drawn over each presented frame at dst, in back-buffer pixels
- * of a fb_w x fb_h frame. */
+ * of a fb_w x fb_h frame. ckey: only over the frame's pixels of the colour
+ * key, each channel within tol of key (0 to 1, the frame's own precision). */
 typedef struct HleCmdOverlay {
     uint32_t on, arena_off, w, h;
     int32_t src[4], dst[4];     /* left, top, right, bottom */
     uint32_t fb_w, fb_h;
+    uint32_t ckey;
+    float key[3], tol[3];       /* r, g, b */
 } HleCmdOverlay;
 
 /* SetGammaRamp: D3DGAMMARAMP (red, green, blue [256] bytes); applied from
@@ -84,13 +89,12 @@ typedef struct HleCmdStatePart {
  * count goes to the report, not to an index. */
 #define HLE_VIS_NO_INDEX 0xFFFFFFFFu
 
-/* The time stamp HLE reports for a finished test (the P2 constant: the
- * native call returned it under xemu). */
+/* The time stamp HLE reports for a finished test (the constant the native
+ * call returned under xemu). */
 #define HLE_VIS_TIMESTAMP 0x0011223344556677ull
 
 typedef struct HleCmdVis {
     uint32_t index;             /* D3D visibility test index */
-    uint32_t div;               /* render-target samples per guest pixel (supersampling) */
     uint32_t report;            /* guest PA of the device's report for it, 0 none */
     uint32_t pad;
     uint64_t expect;            /* the value GetVisibilityTestResult waits for */
@@ -123,6 +127,9 @@ typedef struct HleSurfDesc {
     uint32_t parent;
     uint16_t levels, faces;
     uint16_t level, face;
+    /* 1: at guest resolution whatever the scale (a filter's taps read it,
+     * pb/pbdraw.c obj_native) */
+    uint16_t native, pad;
 } HleSurfDesc;
 
 typedef struct HleCmdDevice {
@@ -145,6 +152,8 @@ typedef struct HleCmdSetRt {
     uint32_t rt, ds;            /* object ids, 0 = none */
 } HleCmdSetRt;
 
+#define HLE_XCLIP_MAX 8
+
 typedef struct HleCmdViewport {
     uint32_t x, y, w, h;        /* render-target pixels */
     float minz, maxz;
@@ -155,6 +164,11 @@ typedef struct HleCmdViewport {
      * instead of the viewport (the NV2A surface clip); clip 0 = the viewport */
     uint32_t clip;
     int32_t cx1, cy1, cx2, cy2;
+    /* An exclusive one (drawn outside its rectangles): what the viewport
+     * keeps outside them, xn rectangles [x1, y1, x2, y2) in render-target
+     * pixels; xclip with xn 0: nothing */
+    uint32_t xclip, xn;
+    int32_t xr[HLE_XCLIP_MAX][4];
 } HleCmdViewport;
 
 typedef struct HleRect {
@@ -175,11 +189,17 @@ typedef struct HleCmdClear {
 typedef struct HleCmdCopy {
     uint32_t src, dst;          /* object ids */
     uint32_t resolve;           /* 1: the whole source filtered onto the whole
-                                   destination (a copy swap's downsample), no rects */
+                                   destination (a copy swap's downsample), no rects;
+                                   HLE_COPY_BYTES: the source's bytes into the
+                                   destination's, whole, whatever their formats (byte
+                                   views at guest resolution: pb/pbdraw.c byte_twin) */
+    uint32_t dst_level;         /* the destination's level, where it has levels of its
+                                   own (pb/pbdraw.c mips_of_targets) */
     uint32_t nrects;
     HleRect rect[HLE_CMD_MAX_RECTS];
     int32_t x[HLE_CMD_MAX_RECTS], y[HLE_CMD_MAX_RECTS];
 } HleCmdCopy;
+#define HLE_COPY_BYTES 2u
 
 /* Texels the CPU wrote (linear rows of pitch bytes at guest PA pa, the
  * destination's format): rectangle i goes to object dst's image with its
@@ -225,6 +245,12 @@ typedef struct HleCmdReadback {
      * reaches the value (hle_tl_land). */
     uint32_t arena_off, level, face, w, h;
     uint32_t fb, fb_len;            /* fb 0: none */
+    /* HLE_RB_DIRECT: the rows from the top that go to memory, the ones the
+     * GPU drew (0: all of them); the landing (fb_len) holds those */
+    uint32_t rows;
+    /* HLE_RB_DIRECT: the rows of a swizzled surface's image, its memory
+     * written through a linear view of it (pbdraw.c coh_land) */
+    uint32_t view;
 } HleCmdReadback;
 #define HLE_RB_DIRECT 0xFFFFFFFFu
 /* arena_off: the subresource packed as above into the landing buffer (the
@@ -232,7 +258,7 @@ typedef struct HleCmdReadback {
  * (hle_tl_land_swz) */
 #define HLE_RB_PACKED 0xFFFFFFFEu
 
-/* ---- P3 draws ------------------------------------------------------------- */
+/* ---- draws ------------------------------------------------------------------ */
 
 #define HLE_RS_COUNT   166      /* 5659 D3DRS_MAX */
 #define HLE_TSS_STAGES 4
@@ -264,7 +290,14 @@ typedef struct HleCmdTex {
     uint32_t xfmt;              /* X_D3DFORMAT code */
     uint32_t w, h, d, levels, faces;
     uint32_t arena_off, arena_len;
+#ifdef XBASED_DOZEN
+    /* 0: each level's rows one after another; 256: each level at a
+     * 512-byte boundary, its rows 256 bytes apart rounded up
+     * (HLE_QUIRK_COPY_ALIGN) */
+    uint32_t row_align;
+#else
     uint32_t pad;
+#endif
 } HleCmdTex;
 
 #define HLE_DRAW_MAX_BIND 16
@@ -285,19 +318,27 @@ typedef struct HleCmdDraw {
                                    against one HLE could not prepare */
     uint32_t tex_lin;           /* bit s: the stage's format is linear, sampled by texel
                                    coordinates (whatever the layout of a target there) */
+    uint32_t tex_zcol;          /* bit s: a linear D24S8 stage over a 32-bit colour
+                                   target's memory: the target's image, its texels the
+                                   depth words' bytes (as A8R8G8B8: the depth A, R, G
+                                   from high to low, the stencil B) */
     uint32_t tex_ord;           /* bits 2s..2s+1: the stage's 32-bit byte order where it
-                                   samples an A8R8G8B8 target of another (HLE_DRAW_ORD_*) */
+                                   samples an A8R8G8B8 target of another, or its 8-bit
+                                   format over an 8-bit target (HLE_DRAW_ORD_*); bit
+                                   8 + s: an X8R8G8B8 stage over an A8R8G8B8 target, its
+                                   alpha read as 1 (HLE_DRAW_ORD_XA) */
     uint32_t tex_rect[HLE_TSS_STAGES];  /* a linear stage's own size, its IMAGE_RECT
                                            (width 28:16, height 12:0); 0 for the others */
-    /* vertex programs and declarations (P4, pulled forward) */
+    /* vertex programs and declarations */
     uint64_t vsh;               /* program hash (HLE_OP_VSH); 0 = fixed function */
     uint32_t consts_off;        /* program draws: arena, 192 vec4 constants */
     float zscale;               /* 1 / depth-buffer maximum (programs, W-buffering);
                                    2^-n for the integer formats (HLE_ZNORM_GLSL) */
-    uint32_t guest_vb;          /* read in place from guest RAM (offset = PA): bindings
-                                   (bit i), the FVF stream (HLE_DRAW_GUEST_FVF) */
+    float zconst;               /* programs: every vertex's depth (0..1), a viewport of
+                                   MinZ = MaxZ (vsh.h zvp), the draw's depth range; < 0
+                                   none */
     uint32_t nbind;             /* > 0: the layout below replaces fvf/vb_off/stride */
-    uint32_t bind_off[HLE_DRAW_MAX_BIND];       /* arena, or PA (guest_vb) */
+    uint32_t bind_off[HLE_DRAW_MAX_BIND];       /* arena */
     uint32_t bind_stride[HLE_DRAW_MAX_BIND];
     uint32_t attr[HLE_DRAW_ATTRS];  /* by location: NV2A format byte | binding << 8 |
                                        offset << 16; format count 0 = unbound */
@@ -311,15 +352,35 @@ typedef struct HleCmdDraw {
                                    diffuse register's current value (float4), 0 = none */
     float wscale;               /* untransformed FF draws: 1 / the projection's W-buffer
                                    far w (W-buffering stores w / wfar); 0 = keep z */
+    uint32_t restart;           /* 1: strips joined in the indices, 0xFFFF between them
+                                   (drawn with primitive restart; pb/pbdraw.c joins
+                                   draws back to back) */
+    uint32_t fog_carry_on;      /* a program draw: fog_carry holds what its vertices find */
+    float fog_carry[6];         /* the fog (oFog.x) the draw's vertex i finds left for it, at
+                                   i mod 6 (the vertex 6 before it, pb/pbdraw.c g_fogc), for
+                                   a program writing no oFog; NaN: nothing left yet */
+    uint32_t flat2d;            /* 1: positions without perspective (w the same for every
+                                   vertex: pb/pbdraw.c flat2d), a 2D draw: its stages read
+                                   where the console reads at a resolution scale (ff.h) */
+    uint32_t taps;              /* bit s: the stage is one of a filter's taps, two or more
+                                   stages of one quad reading one colour target
+                                   (pb/pbdraw.c obj_native; vk/draw.c guest copies) */
+    uint32_t psize;             /* a program's point list without point parameters: the
+                                   size register (1/8 pixels) its points take where the
+                                   program writes no oPts; 0: one pixel (pb/pbdraw.c) */
 } HleCmdDraw;
 
-#define HLE_DRAW_GUEST_FVF (1u << 31)
 #define HLE_DRAW_NO_UBO   0xFFFFFFFFu
 #define HLE_DRAW_LIT_DATA (1u << 31)
 /* tex_ord: 32-bit texel byte orders other than A8R8G8B8's (names MSB first) */
 #define HLE_DRAW_ORD_ABGR 1u        /* A8B8G8R8: bytes R G B A */
 #define HLE_DRAW_ORD_BGRA 2u        /* B8G8R8A8: bytes A R G B */
 #define HLE_DRAW_ORD_RGBA 3u        /* R8G8B8A8: bytes A B G R */
+/* (an 8-bit target's: its byte as the texture's channels) */
+#define HLE_DRAW_ORD_A8   1u        /* A8: (1, 1, 1, byte) */
+#define HLE_DRAW_ORD_AL8  2u        /* AL8: the byte in all four */
+/* (stage s's format has no alpha, the target's has: the texel's alpha is 1) */
+#define HLE_DRAW_ORD_XA(s) (1u << (8 + (s)))
 
 /* Vertex program microcode: nslots 4-dword instructions follow. */
 typedef struct HleCmdVsh {

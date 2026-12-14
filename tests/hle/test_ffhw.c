@@ -26,7 +26,7 @@ static size_t gen(const HleFfhwKey *k, uint32_t in_mask)
     uint32_t tok[HLE_FFHW_SLOTS * 4];
     memcpy(tok, k, sizeof(*k));
     HleVshKey vk = { .in_mask = in_mask };
-    return hle_ffhw_glsl(tok, HLE_FFHW_SLOTS, &vk, buf, sizeof(buf));
+    return hle_ffhw_glsl(tok, HLE_FFHW_SLOTS, &vk, false, buf, sizeof(buf));
 }
 
 static void test_unlit(void)
@@ -37,8 +37,8 @@ static void test_unlit(void)
     HT_CHECK(n > 0 && n == strlen(buf));
     dump("ffhw_unlit");
     /* object space through the composite, over w, plus the viewport offset */
-    HT_CHECK(strstr(buf, "vec4 sp = XF(pos, 0);") != NULL);
-    HT_CHECK(strstr(buf, "oPos = vec4(sp.xyz / sw + c[68].xyz, sw);") != NULL);
+    HT_CHECK(strstr(buf, "vec4 sp = XFN(pos, 0);") != NULL);
+    HT_CHECK(strstr(buf, "oPos = vec4((mulz(sp.xyzz, rcc4(sp.w)) + c[68].xyzz).xyz, sw);") != NULL);
     HT_CHECK(strstr(buf, "oD0 = v3;") != NULL);
     HT_CHECK(strstr(buf, "oT0 = v9;") != NULL);
     HT_CHECK(strstr(buf, "vec4 v1 = vcur[1];") != NULL);   /* the program head's */
@@ -64,7 +64,7 @@ static void test_lit_skinned(void)
     HT_CHECK(strstr(buf, "wi = wn;\n    tPos += XF(pos, 12) * wi;") != NULL);
     HT_CHECK(strstr(buf, "tN += XF(n4, 28).xyz * wi;") != NULL);
     HT_CHECK(strstr(buf, "tN = normalize(tN);") != NULL);
-    HT_CHECK(strstr(buf, "vec4 sp = XF(tPos, 0);") != NULL);   /* skinned: eye space */
+    HT_CHECK(strstr(buf, "vec4 sp = XFN(tPos, 0);") != NULL);   /* skinned: eye space */
     /* ambient from the diffuse register, scaled by the emission register */
     HT_CHECK(strstr(buf, "oD0 = vec4(v3.rgb * c[72].rgb + c[71].rgb, v3.a);") != NULL);
     HT_CHECK(strstr(buf, "/* light 0 */") && strstr(buf, "/* light 1 */") &&
@@ -77,7 +77,8 @@ static void test_lit_skinned(void)
     HT_CHECK(strstr(buf, "oT1.x = r.x / (2.0 * length(r + vec3(0.0, 0.0, 1.0))) + 0.5;"));
     HT_CHECK(strstr(buf, "oT2.z = reflect(normalize(tPos.xyz), tN).z;") != NULL);
     HT_CHECK(strstr(buf, "oT1 = XF(oT1, 40);") != NULL);
-    HT_CHECK(strstr(buf, "oFog = vec4(dot(c[69].xyz, tPos.xyz) + c[69].w);") != NULL);
+    /* the fog distance from the eye position over its w (a homogeneous model view) */
+    HT_CHECK(strstr(buf, "oFog = vec4(dot(c[69].xyz, fE) + c[69].w);") != NULL);
     HT_CHECK(strstr(buf, "vFog = oFog.x;") != NULL);
 }
 
@@ -85,7 +86,7 @@ static void test_not_a_key(void)
 {
     uint32_t tok[12] = { 0 };
     HleVshKey vk = { 0 };
-    HT_CHECK(hle_ffhw_glsl(tok, 3, &vk, buf, sizeof(buf)) == 0);
+    HT_CHECK(hle_ffhw_glsl(tok, 3, &vk, false, buf, sizeof(buf)) == 0);
     HT_CHECK(!hle_ffhw_is(tok, 3));
     tok[0] = HLE_FFHW_MAGIC;
     HT_CHECK(!hle_ffhw_is(tok, 2));

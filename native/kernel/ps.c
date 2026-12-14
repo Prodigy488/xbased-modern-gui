@@ -58,6 +58,8 @@
 #define PCR_STACK_BASE     0x04
 #define PCR_STACK_LIMIT    0x08
 #define PCR_CURRENT_THREAD 0x28
+#define PCR_IRQL           0x24
+#define DISPATCH_LEVEL     2
 
 /* FX_SAVE_AREA (nboxkrnl ki.hpp): FLOATING_SAVE_AREA (an FXSAVE image, 512
  * bytes, then Cr0NpxState) and 12 bytes of alignment */
@@ -71,7 +73,25 @@
 #define STACK_GUARD    0x10000u
 #define DEFAULT_STACK  0x10000u
 #define KERNEL_STACK_SIZE 0x3000u       /* the least the kernel makes (nboxkrnl kernel.hpp) */
+#define STACK_OVER     0x4000u          /* zeroed pages over a thread's stack top (thread_create) */
 #define DEFAULT_PRIORITY 8
+
+/* STACK_OVER's pages over a stack's top, those not mapped yet, zeroed; how
+ * many were */
+static unsigned stack_over_map(NcVm *vm, uint32_t top)
+{
+    unsigned n = 0;
+    for (uint32_t p = top; p < top + STACK_OVER; p += NC_PAGE) {
+        if (!nc_vm_free_bytes(vm)) {
+            break;                      /* (none of what others have: nc_ps_over_give_back) */
+        }
+        if (nc_vm_phys(vm, p) == UINT32_MAX && nc_vm_alloc_at(vm, p, NC_PAGE, NULL)) {
+            memset(nc_vm_host(vm, p), 0, NC_PAGE);
+            n++;
+        }
+    }
+    return n;
+}
 
 static void list_init(NcVm *vm, uint32_t head)
 {
@@ -179,16 +199,17 @@ static NcThread *thread_create(NcKernel *k, uint32_t stack_size, uint32_t tls_si
     const uint32_t tib = top - FX_SAVE_AREA;
 
     NcVm *vm = k->vm;
-    /* A page over the top, zeroed (the slot's room past the stack, never
-     * anyone else's): on the console a title's thread starts under more of
-     * the kernel's and XAPI's frames, and a read a little past the top lands
-     * in memory there. Dave Mirra Freestyle BMX 2 indexes an array on its
-     * stack with a stray byte (0xFF) at its title screen, 0x80 bytes over
-     * the top here: a fault the title doesn't handle. It goes with the stack
-     * (the scheduler's free of a terminated thread). */
-    if (nc_vm_phys(vm, top) == UINT32_MAX && nc_vm_alloc_at(vm, top, NC_PAGE, NULL)) {
-        memset(nc_vm_host(vm, top), 0, NC_PAGE);
-    }
+    /* Pages over the top, zeroed (the slot's room past the stack, or the
+     * next slot's guard: never anyone else's): on the console a title's
+     * thread starts under more of the kernel's and XAPI's frames, and a read
+     * past the top lands in memory there. Dave Mirra Freestyle BMX 2 indexes
+     * an array on its stack with a stray byte (0xFF) at its title screen,
+     * 0x80 bytes over the top here; Shin Sangoku Musou 3 (Japan, Asia) walks
+     * a model's table from a copy of its header on its stack, the table's
+     * offset taken from the whole file, up to 0x3030 bytes over the top as a
+     * battle starts (#316): faults the titles don't handle. They go with the
+     * stack (the scheduler's free of a terminated thread). */
+    stack_over_map(vm, top);
     uint8_t *fx = nc_vm_host(vm, tib);         /* the top page's: a slot may come back used */
     memset(fx, 0, FX_SAVE_AREA);
     *(uint16_t *)(fx + FX_CONTROL_WORD) = 0x27F;
@@ -251,19 +272,68 @@ void nc_ps_old_stacks(NcKernel *k)
     unsigned n = 0;
     for (unsigned i = 0; i < NC_MAX_THREADS; i++) {
         const NcThread *t = &k->threads[i];
-        /* every thread now (thread_create's page): a state from before it too */
-        if (t->state == NC_T_FREE || t->stack_base >= NC_GPU_WINDOW ||
-            nc_vm_phys(k->vm, t->stack_base) != UINT32_MAX) {
+        /* every thread now (thread_create's pages): a state from before
+         * them too, or with the one page there was before #316 */
+        if (t->state == NC_T_FREE || t->stack_base >= NC_GPU_WINDOW) {
             continue;
         }
-        if (nc_vm_alloc_at(k->vm, t->stack_base, NC_PAGE, NULL)) {
-            memset(nc_vm_host(k->vm, t->stack_base), 0, NC_PAGE);
+        if (stack_over_map(k->vm, t->stack_base)) {
             n++;
         }
     }
     if (n) {
-        nc_log("xbased-native", "ps: %u threads from an older state: a page over each stack", n);
+        nc_log("xbased-native", "ps: %u threads from an older state: the pages over their stacks", n);
     }
+}
+
+/* RAM ran out (vm.c nc_vm_short_hook): the pages over the stacks' tops
+ * (thread_create) go back, the running thread's last, at least want bytes
+ * if there are; the console spends no RAM there. SSX on Tour sizes its heap
+ * by failures and leaves 1408 KiB for the rest, as the console does; with
+ * 16 KiB over each of its ten threads' stacks, the stack of its last loader
+ * thread (the .big archives' reader) found no page, and the loading screen
+ * stayed up with every thread waiting for it (#505). */
+/* the bytes nc_ps_over_give_back could give back */
+uint32_t nc_ps_over_bytes(NcKernel *k)
+{
+    uint32_t n = 0;
+    for (unsigned i = 0; i < NC_MAX_THREADS; i++) {
+        const NcThread *t = &k->threads[i];
+        if (t->state == NC_T_FREE || t->stack_base >= NC_GPU_WINDOW) {
+            continue;
+        }
+        for (uint32_t p = t->stack_base; p < t->stack_base + STACK_OVER; p += NC_PAGE) {
+            n += nc_vm_phys(k->vm, p) != UINT32_MAX ? NC_PAGE : 0;
+        }
+    }
+    return n;
+}
+
+uint32_t nc_ps_over_give_back(NcKernel *k, uint32_t want)
+{
+    uint32_t freed = 0;
+    for (unsigned pass = 0; pass < 2 && freed < want; pass++) {
+        for (unsigned i = 0; i < NC_MAX_THREADS && freed < want; i++) {
+            const NcThread *t = &k->threads[i];
+            if (t->state == NC_T_FREE || t->stack_base >= NC_GPU_WINDOW || (t == k->current) != (pass == 1)) {
+                continue;
+            }
+            for (uint32_t p = t->stack_base; p < t->stack_base + STACK_OVER; p += NC_PAGE) {
+                const uint32_t pa = nc_vm_phys(k->vm, p);
+                if (pa != UINT32_MAX) {
+                    nc_vm_unmap(k->vm, p, NC_PAGE);
+                    nc_vm_free_phys(k->vm, pa & ~(NC_PAGE - 1), NC_PAGE);
+                    freed += NC_PAGE;
+                }
+            }
+        }
+    }
+    static unsigned s_logged;
+    if (freed && s_logged++ < 8) {
+        nc_log("xbased-native", "ps: no page of RAM free: the %u KiB over the threads' stacks given back (first 8 "
+               "logged)", freed >> 10);
+    }
+    return freed;
 }
 
 /* KPCR fields that follow the running thread. */
@@ -359,8 +429,23 @@ void nc_ps_slice_end(NcKernel *k, uint64_t now)
     k->slice_due_ns = now + quantum_ns(k);
 }
 
-void nc_ps_yield(NcKernel *k)
+bool nc_ps_yield(NcKernel *k)
 {
+    /* With no other thread ready, NT's NtYieldExecution switches to none and
+     * returns STATUS_NO_YIELD_PERFORMED, the thread's quantum and boost as
+     * they were (SwitchToThread's FALSE). */
+    bool other = false;
+    for (unsigned i = 0; k->current && i < k->threads_hi; i++) {
+        const NcThread *t = &k->threads[i];
+        if (t != k->current && t->state == NC_T_READY && !t->suspend && t != k->isr_thread && t != k->dpc_thread) {
+            other = true;
+            break;
+        }
+    }
+    if (k->current && !other) {
+        k->resched = true;      /* the timers, I/O and interrupts looked at all the same */
+        return false;
+    }
     if (k->current) {
         k->current->slice_expired = true;   /* behind the threads it gives way to */
         /* and a step of its wait boost, as NT's NtYieldExecution takes it
@@ -403,6 +488,7 @@ void nc_ps_yield(NcKernel *k)
         }
     }
     k->resched = true;
+    return true;
 }
 
 uint64_t g_nc_thread_runs[NC_MAX_THREADS], g_nc_thread_run_ns[NC_MAX_THREADS], g_nc_thread_in_ns[NC_MAX_THREADS];
@@ -454,6 +540,26 @@ void nc_ps_schedule(NcKernel *k, NcFrame *f)
         cur->ready_seq = 0;
         if (cur == k->slice_thread) {
             k->slice_thread = NULL;
+        }
+        /* A wait at DISPATCH_LEVEL or above keeps its IRQL for the thread
+         * (NT's KTHREAD WaitIrql), not for the CPU: the other threads run at
+         * theirs and the idle loop runs the DPCs. Kept on the CPU, the DPC
+         * that ends the wait never ran: Virtua Cop 3 raises to DISPATCH_LEVEL,
+         * sends the base board a USB request and waits for the completion its
+         * OHCI DPC signals, and the boot stopped there. */
+        uint8_t *const irql = nc_vm_host(k->vm, k->kpcr_va + PCR_IRQL);
+        if (cur->state == NC_T_WAITING && cur != k->isr_thread && cur != k->dpc_thread && !k->in_dpc) {
+            if (!k->in_isr && *irql >= DISPATCH_LEVEL) {
+                cur->wait_irql = *irql;
+                *irql = 0;
+            } else if (k->in_isr && k->isr_interrupted == cur && k->isr_saved_irql >= DISPATCH_LEVEL) {
+                /* an interrupt taken as the wait began: its IRQL is the one
+                 * the ISR goes back to, which the next thread ran at, and
+                 * Virtua Cop 3's loader, there at DISPATCH_LEVEL, stopped
+                 * in its own IRQL check (KeBugCheck 0x0A) */
+                cur->wait_irql = k->isr_saved_irql;
+                k->isr_saved_irql = 0;
+            }
         }
     }
 
@@ -534,8 +640,9 @@ void nc_ps_schedule(NcKernel *k, NcFrame *f)
     if (cur && cur != next && cur->state == NC_T_TERMINATED) {
         /* Off its stack for good: the pages go back (titles start threads per
          * movie and load), the slot can hold a new thread. Its ETHREAD stays,
-         * signaled, for whoever still holds a handle. */
-        const uint32_t end = cur->stack_base + NC_PAGE;     /* the page over the top (thread_create, nc_ps_old_stacks) */
+         * signaled, for whoever still holds a handle, and goes with the last
+         * of them (now, if none is left: nc_ob_thread_gone). */
+        const uint32_t end = cur->stack_base + STACK_OVER;  /* the pages over the top (thread_create, nc_ps_old_stacks) */
         for (uint32_t p = cur->stack_limit; p < end; p += NC_PAGE) {
             const uint32_t pa = nc_vm_phys(k->vm, p);
             if (pa != UINT32_MAX) {
@@ -544,11 +651,17 @@ void nc_ps_schedule(NcKernel *k, NcFrame *f)
             }
         }
         nc_ps_stack_free(k, cur->stack_limit, cur->stack_base - cur->stack_limit);
+        nc_ob_thread_id_close(k, cur->ethread, nc_vm_rd32(k->vm, cur->ethread + ET_UNIQUE_THREAD));
         cur->state = NC_T_FREE;
+        nc_ob_thread_gone(k, cur->ethread);
     }
     nc_frame_load(f, &next->ctx);
     next->fresh = false;
     pcr_enter(k, next);
+    if (next->wait_irql) {
+        *(uint8_t *)nc_vm_host(k->vm, k->kpcr_va + PCR_IRQL) = next->wait_irql;    /* the IRQL it waited at */
+        next->wait_irql = 0;
+    }
     k->current = next;
     next->state = NC_T_RUNNING;
     g_nc_thread_runs[next - k->threads]++;
@@ -604,12 +717,17 @@ static uint64_t PsCreateSystemThreadEx(NcKernel *k, NcFrame *f, const uint32_t *
     }
     nc_context_init(k->cpu, &t->ctx, eip, esp);
 
+    /* its id first, a handle of the thread (ob.c), then the handle asked for */
+    const uint32_t id = nc_ob_thread_id(k, t->ethread);
+    if (id) {
+        nc_vm_wr32(k->vm, t->ethread + ET_UNIQUE_THREAD, id);
+    }
     uint32_t h = nc_ob_handle(k, t->ethread, NC_OB_THREAD);
     if (a[0]) {
         nc_vm_wr32(k->vm, a[0], h);
     }
     if (a[4]) {
-        nc_vm_wr32(k->vm, a[4], t->id);
+        nc_vm_wr32(k->vm, a[4], id ? id : t->id);
     }
     t->state = NC_T_READY;
     t->suspend = (a[7] & 0xff) ? 1 : 0;
@@ -644,6 +762,9 @@ static uint32_t resume(NcKernel *k, NcThread *t)
     uint32_t prev = t->suspend;
     if (t->suspend && !--t->suspend) {
         k->resched = true;
+        if (t->state == NC_T_WAITING) {
+            nc_ke_check_waits(k);           /* its wait, left while it was suspended */
+        }
     }
     return prev;
 }
@@ -760,7 +881,7 @@ void nc_kernel_dump_threads(NcKernel *k, int fd)
         const bool cur = t == k->current;
         const uint32_t eip = cur && k->frame ? nc_frame_eip(k->frame) : nc_context_eip(&t->ctx);
         const uint32_t esp = cur && k->frame ? nc_frame_gpr(k->frame, NC_ESP) : nc_context_gpr(&t->ctx, NC_ESP);
-        int n = snprintf(line, sizeof(line), "xbased-native-frontier:   thread t%u %s prio %d%s eip %08x esp %08x",
+        int n = snprintf(line, sizeof(line), "xbased-native:   thread t%u %s prio %d%s eip %08x esp %08x",
                          t->id, k_state[t->state], t->priority, t->suspend ? " suspended" : "", eip, esp);
         if (t->state == NC_T_WAITING) {
             n += snprintf(line + n, sizeof(line) - (size_t)n, " | wait%s%s", t->wait.wait_all ? " all" : "",

@@ -68,10 +68,13 @@ bool ui_init(SDL_Window *win, const char *font_dir);
 bool ui_init_overlay(const char *font_dir, void (*present)(void), void (*size)(int *w, int *h));
 bool ui_is_overlay(void);
 void ui_shutdown(void);
-SDL_Renderer *ui_renderer(void);
 /* The frame: its size (pixels) and scale (1 at 720 lines: sizes are given
  * in 720p units and scaled), then drawing, then ui_end presents. */
 void ui_begin(void);
+/* The interface in a centered 4:3 area of a wider window (the settings'
+ * "ui43"); ui_ox: that area's left edge in window pixels (0: the window). */
+void ui_set_frame43(bool on);
+int ui_ox(void);
 void ui_end(void);
 /* The overlay's frame drawn so far set as the presenter's, without
  * presenting (the window's loop presents); cover: it draws the whole
@@ -123,8 +126,10 @@ void ui_texture_size(const UiTex *t, float *w, float *h);
 void ui_case3d(UiTex *t, float x, float y, float w, float h, float yaw, float alpha);
 void ui_case3d_set(bool on);
 bool ui_case3d_enabled(void);
-/* A texture over the whole window, its colour modulated by c. */
+/* A texture over the whole window (the 4:3 area's sides too), its colour
+ * modulated by c; ui_fill_grad: a gradient over it. */
 void ui_fill(UiTex *t, UiColor c);
+void ui_fill_grad(UiColor top, UiColor bottom);
 /* The game's picture under the overlay, as the window would show it, or
  * that blurred (overlay only, while covering: NULL otherwise). */
 UiTex *ui_scene(bool blurred);

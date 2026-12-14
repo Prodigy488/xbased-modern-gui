@@ -12,6 +12,9 @@
 uint32_t hle_draw_arena_alloc(uint32_t len, uint8_t **ptr);
 /* The same, 16 bytes aligned instead of 256 (a draw's indices). */
 uint32_t hle_draw_arena_alloc16(uint32_t len, uint8_t **ptr);
+/* A draw's arena space from its first block to its command (on), then (off)
+ * that space tagged with the submission the draw went out in */
+void hle_draw_arena_hold(bool on);
 /* The texels of header words h5 (P8: palette pal, npal entries) defined as
  * object id's image (HLE_OP_TEX); id, or 0 if they can't be. *bytes: the
  * span of guest memory they came from. */
@@ -34,7 +37,17 @@ uint32_t hle_draw_overlay_upload(const uint32_t h5[5], uint32_t *w, uint32_t *h)
 /* NV2A / Xbox D3D primitive types (1 points .. 10 polygon): the Vulkan
  * topology they are drawn with, the index count after conversion, and the
  * converted indices (in NULL: 0..n-1; rebased by -base). */
+/* SET_BEGIN_END's primitives (1 points .. 10 polygon), and 11 / 12: a quad
+ * list's / strip's sides as lines (SET_FRONT_POLYGON_MODE GL_LINE: the NV2A
+ * draws a quad's outline, not the triangles' diagonals) */
+#define HLE_PT_QUADLIST_EDGES  11u
+#define HLE_PT_QUADSTRIP_EDGES 12u
 uint32_t hle_draw_prim_topology(uint32_t pt);
+#ifdef XBASED_DOZEN
+/* pt's indices are made anew (hle_draw_prim_indices): quads, line loops,
+ * outlines, and fans as lists under HLE_QUIRK_FAN_LISTS */
+bool hle_draw_prim_converted(uint32_t pt);
+#endif
 uint32_t hle_draw_prim_count(uint32_t pt, uint32_t n);
 void hle_draw_prim_indices(uint32_t pt, const uint16_t *in, uint32_t n, uint32_t base,
                            uint16_t *out);
@@ -48,16 +61,15 @@ void hle_res_upload(uint32_t id, uint32_t pa, uint32_t pitch, uint32_t n,
  * for the back end's copy (0: none needed, or no room: the readback is
  * skipped and guest memory stays), before the command (a full arena kicks
  * one); hle_res_rb_land, between the command's begin and commit, has the
- * copy land at rb->pa once the GPU reaches value. */
+ * copy land at rb->pa once the GPU reaches value (keep_hot: vk/back.h
+ * hle_tl_land). */
 uint32_t hle_res_rb_fb(uint32_t len);
-void hle_res_rb_land(HleCmdReadback *rb, uint32_t fb, uint32_t len, uint64_t value);
+void hle_res_rb_land(HleCmdReadback *rb, uint32_t fb, uint32_t len, uint64_t value, bool keep_hot,
+                     uint32_t need_pa, uint32_t need_len);
 /* len bytes of the landing buffer (the arena without one) for a packed
  * readback (HLE_RB_PACKED): its fb (offset + 1), 0 if there's no room;
  * reserved before the command's value is taken (hle_fe_next_value). */
 uint32_t hle_res_land_alloc(uint32_t len);
-/* Whether the GPU writes guest RAM in place (zero-copy): a direct readback
- * needs no hle_res_rb_fb then. */
-bool hle_res_ram_direct(void);
 /* The depth word's byte for each channel (HleCmdZRead.map) of a 32-bit
  * linear colour format read over a D24S8 buffer; false for other formats. */
 bool hle_res_zread_map(uint32_t xfmt, uint8_t map[4]);

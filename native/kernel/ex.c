@@ -7,6 +7,8 @@
  * call into guest code).
  */
 #include "native/kernel/kernel.h"
+#include "native/arcade/chihiro.h"
+#include "native/arcade/jvs.h"
 #include "native/core/xbe_load.h"
 #include "native/core/xdvdfs.h"
 #include "native/dev/dev.h"
@@ -17,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <time.h>
 #include <unistd.h>
 
 #define POOL_HDR 16u  /* our header before each Ex pool block: its size, then POOL_PAGES */
@@ -27,14 +30,19 @@
 /* A block of a page or more takes whole pages of its own and gives them back
  * when freed, as the kernel's pool does (MiAllocatePoolPages): in the pool,
  * a large temporary buffer grew it for good, and that memory never went
- * back to the title (JSRF's stage loads ran out of RAM). */
+ * back to the title (JSRF's stage loads ran out of RAM). Its pages fill a
+ * hole (nc_vm_alloc_phys_block), not the top of the highest free run. */
 static uint32_t pool_alloc(NcKernel *k, uint32_t size)
 {
+    if (size > k->vm->ram_size) {
+        return 0;                       /* more than there is (and near 4 GiB the sums below wrapped to a few bytes) */
+    }
     if (size + POOL_HDR > NC_PAGE) {
         const uint32_t len = nc_align_up(size + POOL_HDR, NC_PAGE);
-        const uint32_t pa = nc_vm_alloc_phys_high(k->vm, len);
+        const uint32_t pa = nc_vm_alloc_phys_block(k->vm, len);
         if (pa != UINT32_MAX) {
             const uint32_t p = NC_CONTIG_WINDOW | pa;
+            nc_vm_kpool(k->vm, pa, len);
             memset(nc_vm_host(k->vm, p), 0, len);
             nc_vm_wr32(k->vm, p, size);
             nc_vm_wr32(k->vm, p + 4, POOL_PAGES);
@@ -112,9 +120,14 @@ typedef struct NvSetting {
     uint16_t index, offset, size;
 } NvSetting;
 
+/* The time zone's settings where the chip has them (bias 0x64, standard and
+ * daylight names 0x68 / 0x6C, their dates 0x78 / 0x7C, their biases 0x88 /
+ * 0x8C), as the dashboard saves them (the user section whole, XC_MAX_OS) and
+ * XAPI reads them: XC_TZ_STD_DATE, STD_BIAS, DLT_NAME and DLT_DATE were at
+ * 0x6C, 0x78, 0x7C and 0x88, another setting's bytes. */
 static const NvSetting k_nv[] = {
-    {0x00, 0x64, 4}, {0x01, 0x68, 4},  {0x02, 0x6C, 4},  {0x03, 0x78, 4},  {0x04, 0x7C, 4},
-    {0x05, 0x88, 4}, {0x06, 0x8C, 4},  {0x07, 0x90, 4},  {0x08, 0x94, 4},  {0x09, 0x98, 4},
+    {0x00, 0x64, 4}, {0x01, 0x68, 4},  {0x02, 0x78, 4},  {0x03, 0x88, 4},  {0x04, 0x6C, 4},
+    {0x05, 0x7C, 4}, {0x06, 0x8C, 4},  {0x07, 0x90, 4},  {0x08, 0x94, 4},  {0x09, 0x98, 4},
     {0x0A, 0x9C, 4}, {0x0B, 0xA0, 4},  {0x0C, 0xA4, 4},  {0x0D, 0xA8, 4},  {0x0E, 0xAC, 4},
     {0x0F, 0xB0, 4}, {0x10, 0xB4, 4},  {0x11, 0xB8, 4},  {0x12, 0xBC, 4},
     {0x100, 0x34, 12}, {0x101, 0x40, 6}, {0x102, 0x48, 16}, {0x103, 0x58, 4}, {0x104, 0x2C, 4},
@@ -146,7 +159,7 @@ void nc_kernel_set_video(int64_t flags, int av_pack)
 }
 
 /* The app's language (nc_kernel_set_language); 0 keeps the stored one.
- * Fixed: the game's own setting, kept even on a disc that seems to lack it. */
+ * Fixed: the game's own setting, which a new EEPROM doesn't take. */
 static int g_language;
 static bool g_language_fixed;
 
@@ -174,12 +187,26 @@ void nc_kernel_set_audio(bool surround)
     g_audio_surround = surround;
 }
 
-/* The app's time zone (nc_kernel_set_time_zone): minutes east of UTC. */
+/* A time zone given (tz=, nc_kernel_set_time_zone): minutes east of UTC. */
 static int g_tz_minutes;
+static bool g_tz_given;
 
 void nc_kernel_set_time_zone(int minutes_east)
 {
     g_tz_minutes = minutes_east;
+    g_tz_given = true;
+}
+
+/* The computer's offset from UTC now (daylight saving in it), minutes east. */
+static int host_tz_minutes(void)
+{
+    const time_t now = time(NULL);
+    struct tm lt, gt;
+    if (!localtime_r(&now, &lt) || !gmtime_r(&now, &gt)) {
+        return 0;
+    }
+    const int days = lt.tm_year != gt.tm_year ? (lt.tm_year > gt.tm_year ? 1 : -1) : lt.tm_yday - gt.tm_yday;
+    return days * 1440 + (lt.tm_hour - gt.tm_hour) * 60 + (lt.tm_min - gt.tm_min);
 }
 
 /* The Xbox EEPROM section checksum: ones' complement of the carry-folded sum. */
@@ -211,25 +238,38 @@ static const uint32_t k_eeprom_keys[][2][5] = {
     {{0x85F9E51A, 0xE04613D2, 0x6D86A50C, 0x77C32E3C, 0x4BD717A4},     /* debug */
      {0x5D7A9C6B, 0xE1922BEB, 0xB82CCDBC, 0x3137AB34, 0x486B52B3}},
 };
+/* The certificate key of the retail BIOS, by its HMAC midstates as well: the
+ * same on every retail console (saves on a memory unit and system link go
+ * between all revisions, and both are keyed from it). */
+static const uint32_t k_cert_key[2][5] = {
+    {0x432B4992, 0x3BAB3F8D, 0x45A301C7, 0x256B055B, 0xAB7BAF97},
+    {0xF380693E, 0x98ED4F6E, 0x739B79F9, 0x4A5FFC10, 0xC443D3B3},
+};
 static void eeprom_store(void);
 static uint8_t g_sec[0x30];             /* the section decrypted */
 static bool g_sec_plain;                /* kept in the clear (an image from before) */
 static unsigned g_sec_key;              /* the k_eeprom_keys entry it's under */
 
-static void sec_hmac(unsigned key, const uint8_t *data, size_t len, uint8_t out[20])
+/* HMAC-SHA1 under a key known by its midstates (inner, outer). */
+static void mid_hmac(const uint32_t mid[2][5], const uint8_t *data, size_t len, uint8_t out[20])
 {
     NcSha1 s;
     nc_sha1_init(&s);
-    memcpy(s.h, k_eeprom_keys[key][0], sizeof(s.h));
+    memcpy(s.h, mid[0], sizeof(s.h));
     s.len = 64;                         /* the key's inner block, done */
     nc_sha1_update(&s, data, len);
     uint8_t inner[20];
     nc_sha1_final(&s, inner);
     nc_sha1_init(&s);
-    memcpy(s.h, k_eeprom_keys[key][1], sizeof(s.h));
+    memcpy(s.h, mid[1], sizeof(s.h));
     s.len = 64;
     nc_sha1_update(&s, inner, sizeof(inner));
     nc_sha1_final(&s, out);
+}
+
+static void sec_hmac(unsigned key, const uint8_t *data, size_t len, uint8_t out[20])
+{
+    mid_hmac(k_eeprom_keys[key], data, len, out);
 }
 
 /* g_sec into the image, encrypted (its hash made anew). */
@@ -331,6 +371,16 @@ static void eeprom_reidentify(void)
     eeprom_store();
 }
 
+/* The video standard of a console the running title is for (the EEPROM's word:
+ * XGetVideoStandard reads its second byte): PAL-I for a PAL disc, NTSC-J for a
+ * disc for Japan alone (a Japanese console's: NTSC-M there had a Japanese
+ * title on a console it never runs on, the XDK's XGetVideoStandard), NTSC-M
+ * else; 60 Hz but PAL. */
+static uint32_t video_standard(const NcKernel *k)
+{
+    return k->game_region == 4 ? 0x00800300u : k->game_region == 2 ? 0x00400200u : 0x00400100u;
+}
+
 /* A new console's EEPROM: English, stereo, no parental limits, the region
  * of the first title it runs, an identity of its own but the HD key all
  * have. */
@@ -340,7 +390,7 @@ static void eeprom_create(NcKernel *k)
     memset(g_eeprom, 0, sizeof(g_eeprom));
     memset(g_sec, 0, sizeof(g_sec));
     nc_wr32(g_sec + 0x2C, k->game_region ? k->game_region : 1);
-    nc_wr32(g_eeprom + 0x58, pal ? 0x00800300u : 0x00400100u); /* PAL-I / NTSC-M */
+    nc_wr32(g_eeprom + 0x58, video_standard(k)); /* PAL-I / NTSC-J / NTSC-M */
     nc_wr32(g_eeprom + 0x90, 1);                                 /* English */
     nc_wr32(g_eeprom + 0xBC, pal ? 2 : 1);                       /* DVD region */
     eeprom_identity(k_legacy_hd_key);
@@ -413,6 +463,40 @@ static void eeprom_sync_record(void)
     }
 }
 
+/* PAL titles that stay at 50 Hz on a console with PAL-60 on (they ask D3D
+ * for its default refresh, 50 Hz for PAL) yet pace their frames by the flag
+ * as if at 60: the console's PAL-60 is off for them, which changes nothing on
+ * screen but their pacing. Halo's PAL release with the flag times its frames
+ * by KeTickCount, sleeping 40 ms less 0.83 of the frame's ms, ~41 ms a frame
+ * against 40 ms of two vblanks: one frame in 12 to 15 was a vblank late (60
+ * ms, 24.2 fps; turning the camera, a judder). Without it, it waits for the
+ * vblanks: every frame 40.0 ms apart.
+ *
+ * With PAL-60 on, their 50 Hz mode's vblank comes at 60 Hz
+ * (nc_dev_nv2a_pal60_vblank), as PAL-60 runs the PAL titles that take it.
+ * 25 fps can't be shown evenly on a 60 Hz display, a frame two refreshes
+ * and the next three: on the Xbox Series X Halo juddered at Original, its
+ * input late, while Up to 30 was smooth. Halo's PAL release steps its game
+ * once a frame by NTSC's 1/30 s: at 25 fps it runs at five sixths of its
+ * speed (the assault rifle 12.5 rounds a second, 15 at 30 fps; every
+ * counter of the game's 25.7 a second against 30.7), at 30 fps at the
+ * speed of its NTSC release. PAL-60 off keeps the PAL console's 25 fps. */
+static bool title_pal50(uint32_t title_id)
+{
+    return title_id == 0x4D530004u;     /* Halo: Combat Evolved */
+}
+
+/* Titles whose own 16:9 mode shows less than their 4:3 one: the console's
+ * widescreen setting is off for them, and they draw their whole picture.
+ * Crash Tag Team Racing, told widescreen, draws everything 4/3 taller in
+ * the same 640 x 480 (the width kept): a sixth of the picture went off the
+ * top and the bottom, the menus' A and B prompts cut in half, the race
+ * zoomed in, nothing gained at the sides (#448). */
+static bool title_no_widescreen(uint32_t title_id)
+{
+    return title_id == 0x56550041u;     /* Crash Tag Team Racing */
+}
+
 static uint8_t *eeprom(NcKernel *k)
 {
     if (!g_eeprom_ready) {
@@ -457,7 +541,7 @@ static uint8_t *eeprom(NcKernel *k)
         if (g_sec_plain) {
             memcpy(g_eeprom + 0x2C, g_sec + 0x2C, 4);
         }
-        nc_wr32(g_eeprom + 0x58, pal ? 0x00800300u : 0x00400100u);
+        nc_wr32(g_eeprom + 0x58, video_standard(k));
         nc_wr32(g_eeprom + 0xBC, pal ? 2 : 1);
         /* So do the video settings: the app's (widescreen, 480p...). */
         if (g_video_flags >= 0) {
@@ -467,34 +551,31 @@ static uint8_t *eeprom(NcKernel *k)
          * (the app's default; 50 Hz the other choice): the flag the console's
          * dashboard sets, which the titles read to offer or take 60 Hz. */
         if (pal) {
+            const bool pal60 = g_pal60 && !title_pal50(k->title_id);
             const uint32_t v = nc_rd32(g_eeprom + 0x94);
-            nc_wr32(g_eeprom + 0x94, g_pal60 ? v | NC_VIDEO_PAL60 : v & ~NC_VIDEO_PAL60);
+            nc_wr32(g_eeprom + 0x94, pal60 ? v | NC_VIDEO_PAL60 : v & ~NC_VIDEO_PAL60);
+            if (g_pal60 && !pal60) {
+                nc_log("xbased-native", "ex: PAL-60's flag off for %08x (it paces itself by it), its 50 Hz "
+                       "mode's vblank at 60 Hz", k->title_id);
+                nc_dev_nv2a_pal60_vblank(true);
+            }
+        }
+        if (title_no_widescreen(k->title_id) && (nc_rd32(g_eeprom + 0x94) & NC_VIDEO_WIDESCREEN)) {
+            nc_wr32(g_eeprom + 0x94, nc_rd32(g_eeprom + 0x94) & ~NC_VIDEO_WIDESCREEN);
+            nc_log("xbased-native", "ex: widescreen off for %08x: its own 16:9 shows less of its picture",
+                   k->title_id);
         }
         if (g_language) {
             nc_wr32(g_eeprom + 0x90, (uint32_t)g_language);
         }
         /* The audio, the app's: stereo (0), or Dolby Digital on
-         * (XC_AUDIO_FLAGS_ENABLE_AC3), the games mixing six channels.
+         * (XC_AUDIO_FLAGS_ENABLE_AC3), the games mixing six channels, with
+         * the analog side at Dolby Surround (XC_AUDIO_FLAGS_SURROUND): the
+         * XDK's XGetAudioFlags has AC3 only with SURROUND, and a title that
+         * offers its 5.1 options on a SURROUND basic mode saw stereo.
          * Not what an EEPROM kept: one left at surround or mono by another
          * console played that way without a word in the settings. */
-        nc_wr32(g_eeprom + 0x98, g_audio_surround ? 0x00010000u : 0);
-        /* A disc without the console's language plays in English, as a
-         * console set to it would have the title choose. Its files in
-         * English under the language's name (io.c's fallback) weren't
-         * enough: Fable checked its Spanish folder, found none, and went
-         * on with half of a language loaded until it crashed. */
-        /* A language set for the game itself is kept: the folders are a
-         * guess, and a disc may keep its languages some other way. */
-        const uint32_t lang = nc_rd32(g_eeprom + 0x90);
-        if (lang >= 2 && nc_io_disc_lacks_language(k->disc, (int)lang)) {
-            if (g_language_fixed) {
-                nc_log("xbased-native", "ex: the disc seems to lack the console's language (%u), kept: the game's own setting", lang);
-            } else {
-                nc_wr32(g_eeprom + 0x90, 1);
-                nc_log("xbased-native", "ex: the disc hasn't the console's language (%u): English (set the language in the "
-                                       "game's settings to keep it)", lang);
-            }
-        }
+        nc_wr32(g_eeprom + 0x98, g_audio_surround ? 0x00010002u : 0);
         /* A disc for North America and Japan both plays as a Japanese
          * console's when the language is Japanese, Korean or Chinese (a
          * console of those markets): Capcom Fighting Evolution's World disc
@@ -509,17 +590,29 @@ static uint8_t *eeprom(NcKernel *k)
             }
             nc_log("xbased-native", "ex: a disc for several regions, the language %u's: Japan", lang_now);
         }
-        /* And the time zone, the phone's: its offset from UTC now as the
-         * bias (UTC = local time + bias, minutes), without daylight saving
-         * rules of its own (no names, dates or standard / daylight biases). */
-        nc_wr32(g_eeprom + 0x64, (uint32_t)-g_tz_minutes);
-        memset(g_eeprom + 0x68, 0, 8);
-        memset(g_eeprom + 0x78, 0, 8);
-        memset(g_eeprom + 0x88, 0, 8);
+        /* And the time zone: the one the dashboard set, kept with its
+         * daylight saving rules, as the console keeps it. None set (a new
+         * EEPROM's zeros), or one given (tz=): the computer's offset from UTC
+         * now as the bias (UTC = local time + bias, minutes), without rules
+         * of its own (no names, dates or standard / daylight biases). Every
+         * run had the given one, and on a computer none was given: the
+         * clocks ran at UTC, and the dashboard's zone and daylight saving
+         * were gone at the next start (#499). */
+        bool tz_set = false;
+        for (unsigned i = 0x64; i < 0x90; i++) {
+            tz_set |= g_eeprom[i] != 0;
+        }
+        if (!tz_set || g_tz_given) {
+            nc_wr32(g_eeprom + 0x64, (uint32_t)-(g_tz_given ? g_tz_minutes : host_tz_minutes()));
+            memset(g_eeprom + 0x68, 0, 8);
+            memset(g_eeprom + 0x78, 0, 8);
+            memset(g_eeprom + 0x88, 0, 8);
+        }
         eeprom_seal();
         g_eeprom_ready = true;
-        nc_log("xbased-native", "ex: video flags %08x, AV pack %d, language %u, time zone bias %d min",
-               nc_rd32(g_eeprom + 0x94), g_av_pack, nc_rd32(g_eeprom + 0x90), (int32_t)nc_rd32(g_eeprom + 0x64));
+        nc_log("xbased-native", "ex: video flags %08x, AV pack %d, language %u, time zone bias %d min (%s)",
+               nc_rd32(g_eeprom + 0x94), g_av_pack, nc_rd32(g_eeprom + 0x90), (int32_t)nc_rd32(g_eeprom + 0x64),
+               g_tz_given ? "given" : tz_set ? "the dashboard's" : "the computer's");
         nc_log("xbased-native", "ex: console serial %.12s, MAC %02x:%02x:%02x:%02x:%02x:%02x%s", g_eeprom + 0x34,
                g_eeprom[0x40], g_eeprom[0x41], g_eeprom[0x42], g_eeprom[0x43], g_eeprom[0x44], g_eeprom[0x45],
                g_sec_plain ? " (an image from before: its section in the clear)" : "");
@@ -700,6 +793,24 @@ static uint64_t ObfDereferenceObject(NcKernel *k, NcFrame *f, const uint32_t *a)
     return 0;
 }
 
+/* ObfReferenceObject(Object): a reference the title drops with
+ * ObfDereferenceObject (the object stays until then) */
+static uint64_t ObfReferenceObject(NcKernel *k, NcFrame *f, const uint32_t *a)
+{
+    nc_ob_reference(k, a[0]);
+    return 0;
+}
+
+/* ObReferenceObjectByPointer(Object, ObjectType) */
+static uint64_t ObReferenceObjectByPointer(NcKernel *k, NcFrame *f, const uint32_t *a)
+{
+    if (a[1] && nc_vm_rd32(k->vm, a[0] - 0x10 + 8) != a[1]) {
+        return NC_STATUS_OBJECT_TYPE_MISMATCH;
+    }
+    nc_ob_reference(k, a[0]);
+    return NC_STATUS_SUCCESS;
+}
+
 /* ------------------------------------------------------------------- Dbg */
 
 /* The guest's string at va in buf (at most len - 1 bytes), as far as its
@@ -809,11 +920,19 @@ static uint64_t AvSetSavedDataAddress(NcKernel *k, NcFrame *f, const uint32_t *a
 #define AV_STANDARD_MASK         0x00000F00u
 #define AV_REFRESH_MASK          0x00C00000u
 
+/* The AV pack: the app's, a Chihiro's VGA (its board has no other output:
+ * Virtua Cop 3's D3D found no mode of its own on component and created no
+ * device). */
+static int av_pack(void)
+{
+    return nc_chihiro_on() ? NC_AV_PACK_VGA : g_av_pack;
+}
+
 /* The AV pack as the TV encoder's capabilities (AV_PACK_*) and as the system
  * controller's AV pack register (SMC 0x04) report it. */
 static uint32_t av_pack_caps(void)
 {
-    switch (g_av_pack) {
+    switch (av_pack()) {
     case NC_AV_PACK_STANDARD: return 1;
     case NC_AV_PACK_SCART: return 3;
     case NC_AV_PACK_VGA: return 5;
@@ -824,7 +943,7 @@ static uint32_t av_pack_caps(void)
 
 static uint32_t av_pack_smc(void)
 {
-    switch (g_av_pack) {
+    switch (av_pack()) {
     case NC_AV_PACK_STANDARD: return 0x06;
     case NC_AV_PACK_SCART: return 0x00;
     case NC_AV_PACK_VGA: return 0x02;
@@ -856,15 +975,112 @@ static uint64_t AvSendTVEncoderOption(NcKernel *k, NcFrame *f, const uint32_t *a
     return 0;
 }
 
+/* The title's own shape, 16:9 or 4:3: D3DPRESENT_PARAMETERS.Flags'
+ * D3DPRESENTFLAG_WIDESCREEN (0x10), which a title that draws anamorphic 16:9
+ * sets (the XDK: "set this flag if the title is supporting widescreen mode").
+ * The AV mode tells it only on a standard-definition output (its WSS flag,
+ * which D3D sets from it); a 480p or HD mode is the same for both shapes (the
+ * XDK's mode table: AV_MODE_640x480_TO_480P with and without
+ * AV_FLAGS_WIDESCREEN), and D3D sets the mode from no frame that still holds
+ * the parameters. A title keeps them for its Reset (a global in its data, or
+ * on its heap): the structure is found in RAM by its shape, a display mode's
+ * size, a back buffer count of 0 - 3, Windowed and EnableAutoDepthStencil 0
+ * or 1, a format, no flag but D3D's own (0x3F1), a refresh of 0, 50 or 60.
+ * Of several, the one whose PROGRESSIVE and 10X11PIXELASPECTRATIO flags fit
+ * the AV mode (0: none). Hitman Blood Money at 480p (0x150: widescreen,
+ * progressive, 10x11), Hitman 2 on a standard-definition output (0x130, the
+ * mode's WSS set), Vice City (0x20, no WSS). */
+static bool present_params(const uint8_t *p)
+{
+    const uint32_t w = nc_rd32(p), h = nc_rd32(p + 4), fmt = nc_rd32(p + 8), count = nc_rd32(p + 12);
+    const uint32_t windowed = nc_rd32(p + 28), autods = nc_rd32(p + 32), flags = nc_rd32(p + 40);
+    const uint32_t hz = nc_rd32(p + 44);
+    return (w == 640 || w == 720 || w == 1280 || w == 1920) && (h == 480 || h == 576 || h == 720 || h == 1080) &&
+           fmt && fmt < 0x80 && count <= 3 && windowed <= 1 && autods <= 1 && !(flags & ~0x3F1u) &&
+           (hz == 0 || hz == 50 || hz == 60);
+}
+
+/* ... or on the frames above the call (their first 4 KiB: the structure, or a
+ * pointer to it), as D3D sets the mode from a title's CreateDevice or Reset
+ * with the parameters a local (XIII: 0x101) */
+static uint32_t stack_present_flags(NcKernel *k, NcFrame *f)
+{
+    const uint32_t esp = nc_frame_gpr(f, NC_ESP);
+    for (uint32_t i = 0; i < 1024; i++) {
+        const uint32_t s = esp + 4 * i;
+        if (nc_vm_phys(k->vm, s) == UINT32_MAX) {
+            break;
+        }
+        const uint32_t v = nc_vm_rd32(k->vm, s);
+        for (int j = 0; j < 2; j++) {
+            const uint32_t at = j ? s : v;
+            const uint32_t pa = (at & 3) ? UINT32_MAX : nc_vm_phys(k->vm, at);
+            if (pa != UINT32_MAX && nc_vm_phys(k->vm, at + 0x30) == pa + 0x30 && present_params(k->vm->ram + pa)) {
+                return nc_rd32(k->vm->ram + pa + 40);
+            }
+        }
+    }
+    return UINT32_MAX;
+}
+
+void nc_kernel_av_title_scan(NcKernel *k, NcFrame *f)
+{
+    const uint32_t sf = f ? stack_present_flags(k, f) : UINT32_MAX;
+    if (sf != UINT32_MAX) {
+        nc_dev_nv2a_av_title_set(sf & 0x10u ? 2 : 1);
+        nc_log("xbased-native", "av: the title's presentation flags %08x (its call): %s", sf,
+               sf & 0x10u ? "16:9" : "4:3");
+        return;
+    }
+    const uint8_t *ram = k->vm->ram;
+    const uint32_t m = nc_dev_nv2a_av_mode(), reg = (m >> 16) & 0xFFu;
+    const bool hd = (m & 0x80000000u) != 0, fpar = reg >= 0x0F && reg <= 0x12;
+    uint32_t best = UINT32_MAX;
+    int best_score = -1;
+    for (uint32_t pa = 0; pa + 0x34 <= k->vm->ram_size; pa += 4) {
+        const uint32_t w = nc_rd32(ram + pa);
+        if ((w != 640 && w != 720 && w != 1280 && w != 1920) || !present_params(ram + pa)) {
+            continue;
+        }
+        const uint32_t fl = nc_rd32(ram + pa + 40);
+        const int score = !m ? 0 : (hd == ((fl & 0x40u) != 0)) * 2 + (fpar == ((fl & 0x100u) != 0));
+        if (score > best_score) {
+            best_score = score;
+            best = fl;
+        }
+    }
+    if (best == UINT32_MAX) {
+        /* (the shape the title gave at an earlier mode stays: XIII and Conker
+         * set the mode again later with no parameters left in reach) */
+        nc_log("xbased-native", "av: the title's presentation parameters not found");
+    } else {
+        nc_dev_nv2a_av_title_set(best & 0x10u ? 2 : 1);
+        nc_log("xbased-native", "av: the title's presentation flags %08x: %s", best, best & 0x10u ? "16:9" : "4:3");
+    }
+}
+
 /* AvSetDisplayMode(RegisterBase, Step, Mode, Format, Pitch, FrameBuffer) */
 static uint64_t AvSetDisplayMode(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
     nc_log("xbased-native", "av: display mode %08x format %08x pitch %u fb %08x", a[2], a[3], a[4], a[5]);
     if (a[2]) {
         /* AV mode bit 30: the 50 Hz modes (PAL 576-line timings, as
-         * 0x58030314 is); the 480-line, 480p and HD modes are 60 Hz. */
-        nc_dev_nv2a_refresh(a[2] & 0x40000000u ? 50 : 60);
-        nc_dev_nv2a_display_mode(a[4], a[3], a[2] & 0x40000000u ? 50 : 60, a[5]);
+         * 0x58030314 is); the 480-line, 480p and HD modes are 60 Hz. A VGA
+         * pack's modes are 60 Hz with the bit set (one of the DACs its RGB
+         * takes: a Chihiro's 0xC0060601), the games ran at 50 fps. */
+        const unsigned hz = av_pack() != NC_AV_PACK_VGA && (a[2] & 0x40000000u) ? 50 : 60;
+        nc_dev_nv2a_refresh(hz);
+        nc_dev_nv2a_av_mode_set(a[2]);
+        nc_dev_nv2a_display_mode(a[4], a[3], hz, a[5]);
+        nc_kernel_av_title_scan(k, f);
+    } else if (a[5] && !nc_dev_nv2a_av_title()) {
+        /* No mode (the one the dashboard set stays): Dead or Alive 3's D3D
+         * passes 0 at every call, its parameters on the frames above it all
+         * the same (flags 0x50: 16:9). Unscanned, its shape was the console's
+         * setting from its disc, and a state made so (no shape in it) came
+         * back 4:3: the load's RAM scan (kstate.c) took another structure
+         * of that shape first. */
+        nc_kernel_av_title_scan(k, f);
     }
     return 0;
 }
@@ -967,6 +1183,38 @@ static bool dashboard_page(uint8_t *page, char *xbe, size_t n)
     return true;
 }
 
+/* Titles that read XGetLaunchInfo's launch type though the call didn't set
+ * it: with no launch data (a boot from the disc) it fails with
+ * ERROR_NOT_FOUND and leaves the variable as it was, so they go by whatever
+ * the stack held there. On the console that's what the kernel's own calls
+ * left; here the kernel doesn't run on the title's stack and it's a 0,
+ * LDT_TITLE. Midway Arcade Treasures 3 then takes the boot for its return
+ * from one of its games, reads Z:\mat3savesoft.dat (not there on a first
+ * boot) and copies from a null pointer: an unhandled access violation on its
+ * Loading screen (#476; xemu, on the console's kernel, hangs there now and
+ * then). For them a boot from the disc gets the dashboard's page
+ * (LDT_FROM_DASHBOARD, context 0), which they take as the plain boot it is. */
+#define LDT_FROM_DASHBOARD 2
+
+static bool title_disc_boot_page(uint32_t title_id)
+{
+    return title_id == 0x4D57002Du;     /* Midway Arcade Treasures 3 */
+}
+
+void nc_kernel_disc_boot_page(NcKernel *k)
+{
+    if (!title_disc_boot_page(k->title_id)) {
+        return;
+    }
+    static uint8_t page[NC_LAUNCH_PAGE];
+    memset(page, 0, sizeof(page));
+    nc_wr32(page, LDT_FROM_DASHBOARD);
+    nc_wr32(page + 4, k->title_id);
+    nc_kernel_launch_page_restore(k, page);
+    nc_log("xbased-native", "launch: the dashboard's launch data for title %08x (it reads the type unset)",
+           k->title_id);
+}
+
 void nc_kernel_launch_page_restore(NcKernel *k, const uint8_t page[NC_LAUNCH_PAGE])
 {
     const uint32_t slot = data_va(k, "LaunchDataPage");
@@ -979,10 +1227,68 @@ void nc_kernel_launch_page_restore(NcKernel *k, const uint8_t page[NC_LAUNCH_PAG
     nc_vm_wr32(k->vm, slot, va);
 }
 
+static const char *name_of(const char *path)
+{
+    const char *s = strrchr(path, '\\');
+    return s ? s + 1 : path;
+}
+
+/* A Chihiro game done (its operator's Test, a reboot after an error): what
+ * the Sega boot program would run next, without its menus. After Test the
+ * game's test program (its boot.id names it), the game again after
+ * anything else, and after the test mode (the test program, or one it
+ * chained to: Test pressed there moves its menus). A program chaining to
+ * another of the game's goes on as on the Xbox. True: the core stops for
+ * it. */
+/* the run is a Chihiro game's test mode: its test program, or one that
+ * chained to (nc_chihiro_test_run) */
+static bool chihiro_in_test(const NcKernel *k)
+{
+    const NcChihiroBootId *id = nc_chihiro_game();
+    return nc_chihiro_test_run() ||
+           (id && id->test[0] && !strcasecmp(name_of(k->image_path), name_of(id->test)));
+}
+
+static bool chihiro_next(NcKernel *k, NcFrame *f, uint32_t routine, uint32_t page)
+{
+    char xbe[LAUNCH_PATH_LEN] = "";
+    if (routine == 2 && page && nc_kernel_launch_xbe(nc_vm_host(k->vm, page), xbe, sizeof(xbe)) &&
+        strcasecmp(xbe, NC_DASHBOARD_PATH)) {
+        return false;
+    }
+    const NcChihiroBootId *id = nc_chihiro_game();
+    if (!id || !id->exe[0]) {
+        return false;
+    }
+    const bool in_test = chihiro_in_test(k);
+    const char *to = !in_test && id->test[0] && nc_jvs_test_pressed() ? id->test : id->exe;
+    static uint8_t pg[NC_LAUNCH_PAGE];
+    memset(pg, 0, sizeof(pg));
+    snprintf((char *)pg + LAUNCH_PATH_OFF, LAUNCH_PATH_LEN, "\\Device\\CdRom0%s%s", to[0] == '\\' ? "" : "\\", to);
+    char path[512];
+    nc_kernel_relaunch_file(path, sizeof(path));
+    FILE *fp = fopen(path, "wb");
+    const bool ok = fp && fwrite(pg, 1, NC_LAUNCH_PAGE, fp) == NC_LAUNCH_PAGE && fputc(to == id->test, fp) != EOF;
+    if (fp) {
+        fclose(fp);
+    }
+    if (!ok) {
+        nc_log("xbased-native", "relaunch: can't write %s", path);
+        return false;
+    }
+    k->relaunch = true;
+    if (page) {
+        nc_mm_keep_drop(page);
+    }
+    nc_mm_keep_save(k, g_av_saved);
+    nc_kernel_request_stop(k, f, "Chihiro: %s done, relaunch into %s", name_of(k->image_path), to);
+    return true;
+}
+
 /* HalReturnToFirmware(Routine): 2 (ReturnFirmwareQuickReboot) with a launch
  * data page is XLaunchNewImage. The core can't reboot in place (its state
- * lives for one run), so the page goes to a file and the app starts the core
- * again (NativeCoreActivity), which boots the XBE the page names: on the
+ * lives for one run), so the page goes to a file and the front end starts
+ * the core again, which boots the XBE the page names: on the
  * disc, on the hard disk (when it's there), or the dashboard a title asked
  * a page of (dashboard_page). */
 static uint64_t HalReturnToFirmware(NcKernel *k, NcFrame *f, const uint32_t *a)
@@ -991,6 +1297,9 @@ static uint64_t HalReturnToFirmware(NcKernel *k, NcFrame *f, const uint32_t *a)
     const uint32_t page = slot ? nc_vm_rd32(k->vm, slot) : 0;
     char xbe[LAUNCH_PATH_LEN] = "", host[512];
     bool go = false;
+    if (nc_chihiro_on() && chihiro_next(k, f, a[0], page)) {
+        return 0;
+    }
     if (a[0] == 2 && page) {
         uint8_t *pg = nc_vm_host(k->vm, page);
         const bool named = nc_kernel_launch_xbe(pg, xbe, sizeof(xbe));
@@ -1002,7 +1311,10 @@ static uint64_t HalReturnToFirmware(NcKernel *k, NcFrame *f, const uint32_t *a)
         char path[512];
         nc_kernel_relaunch_file(path, sizeof(path));
         FILE *fp = fopen(path, "wb");
-        const bool ok = fp && fwrite(nc_vm_host(k->vm, page), 1, NC_LAUNCH_PAGE, fp) == NC_LAUNCH_PAGE;
+        /* a Chihiro's test mode goes on in the program it chains to: a
+         * byte after the page says so (core.c) */
+        const bool ok = fp && fwrite(nc_vm_host(k->vm, page), 1, NC_LAUNCH_PAGE, fp) == NC_LAUNCH_PAGE &&
+                        (!nc_chihiro_on() || fputc(chihiro_in_test(k), fp) != EOF);
         if (fp) {
             fclose(fp);
         }
@@ -1060,6 +1372,21 @@ static uint64_t HalReadSMBusValue(NcKernel *k, NcFrame *f, const uint32_t *a)
     return NC_STATUS_SUCCESS;
 }
 
+/* HalWriteSMBusValue(Address, Command, WriteWord, DataValue): the SMC's
+ * reset register (command 2) powers the console off (0x80), resets it
+ * (0x01) or cycles its power (0x40); nxdk programs end that way. The game
+ * closes, as on HalInitiateShutdown. The LED, the fan and the TV encoder's
+ * writes go nowhere. */
+static uint64_t HalWriteSMBusValue(NcKernel *k, NcFrame *f, const uint32_t *a)
+{
+    if ((a[0] & 0xFE) == 0x20 && a[1] == 0x02 && (a[3] & 0xC1u)) {
+        k->quit = true;
+        nc_kernel_request_stop(k, f, "title %s the console through the SMC",
+                               a[3] & 0x80u ? "shut down" : "reset");
+    }
+    return NC_STATUS_SUCCESS;
+}
+
 /* HalReadSMCTrayState(TrayState, TrayStateChangeCount): the tray closed, a
  * disc in it or none (the dashboard booted alone); it never moves. */
 static uint64_t HalReadSMCTrayState(NcKernel *k, NcFrame *f, const uint32_t *a)
@@ -1073,14 +1400,55 @@ static uint64_t HalReadSMCTrayState(NcKernel *k, NcFrame *f, const uint32_t *a)
 
 /* ------------------------------------------------- caches, network PHY */
 
+/* The file cache's size in pages, as XSetFileCacheSize last set it (the
+ * XDK's default 64 KiB): read back by XGetFileCacheSize. The cache itself is
+ * the host's. */
+static uint32_t g_fsc_pages = 16;
+
 static uint64_t FscGetCacheSize(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
-    return 16;
+    return g_fsc_pages;
+}
+
+/* FscSetCacheSize(NumberOfCachePages) */
+static uint64_t FscSetCacheSize(NcKernel *k, NcFrame *f, const uint32_t *a)
+{
+    g_fsc_pages = a[0];
+    return NC_STATUS_SUCCESS;
 }
 
 static uint64_t KeBugCheck(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
     nc_kernel_request_stop(k, f, "KeBugCheck(%08x) from %08x", a[0], nc_vm_rd32(k->vm, nc_frame_gpr(f, NC_ESP)));
+    return 0;
+}
+
+/* KeStallExecutionProcessor(MicroSeconds): the processor spins that long, as
+ * the console's does, and nothing else of the title runs meanwhile. It
+ * returned at once: a driver's wait for its device (look, stall 10 us, a few
+ * hundred times) was over before a device that takes real time here could
+ * answer, and the time a title measures around a stall didn't pass. A tenth
+ * of a second at most (its callers ask for microseconds). */
+static uint64_t KeStallExecutionProcessor(NcKernel *k, NcFrame *f, const uint32_t *a)
+{
+    const uint64_t ns = (uint64_t)(a[0] < 100000u ? a[0] : 100000u) * 1000u;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const uint64_t until = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec + ns;
+    for (;;) {
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        const uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+        if (now >= until) {
+            break;
+        }
+        if (until - now > 500000u) {
+            const struct timespec nap = {0, (long)(until - now - 200000u)};
+            nanosleep(&nap, NULL);      /* the long ones mostly asleep: the host's other threads run */
+        } else {
+            __builtin_ia32_pause();
+        }
+    }
+    nc_ke_time_stale();                 /* the call's cached time is past */
     return 0;
 }
 
@@ -1129,9 +1497,29 @@ void nc_kernel_title_loaded(NcKernel *k, const NcDisc *disc, const NcDiscFile *x
 
     /* Certificate (header 0x118): GameRegion at 0xA0. */
     const uint32_t cert = nc_vm_rd32(k->vm, xbe_base + 0x118);
-    const uint32_t region = nc_vm_rd32(k->vm, cert + 0xA0);
+    /* in the headers that were loaded, or no region told (a damaged header's address faulted here) */
+    const bool cert_ok = nc_vm_phys(k->vm, cert + 0xA0) != UINT32_MAX && nc_vm_phys(k->vm, cert + 0xA3) != UINT32_MAX;
+    const uint32_t region = cert_ok ? nc_vm_rd32(k->vm, cert + 0xA0) : 0;
     k->game_regions = region;
     k->game_region = region & 1 ? 1 : region & 2 ? 2 : region & 4 ? 4 : 1;
+    k->title_id = cert_ok && nc_vm_phys(k->vm, cert + 0x0B) != UINT32_MAX ? nc_vm_rd32(k->vm, cert + 0x08) : 0;
+
+    /* XboxLANKey: HMAC-SHA1(the certificate key, the certificate's LAN key at
+     * 0xB0), its first 16 bytes, as the console's kernel sets it for each
+     * title it starts. System link's key exchange starts from it: left zero,
+     * only other xbased consoles answered a game's search, never xemu or a
+     * console over XLink Kai (#642). XboxSignatureKey stays as it was (the
+     * saves made so far are signed under it). */
+    const uint32_t lan_va = data_va(k, "XboxLANKey");
+    if (lan_va && cert_ok && nc_vm_phys(k->vm, cert + 0xBF) != UINT32_MAX) {
+        uint8_t lan[16], d[20];
+        for (unsigned i = 0; i < sizeof(lan); i += 4) {
+            const uint32_t w = nc_vm_rd32(k->vm, cert + 0xB0 + i);
+            memcpy(lan + i, &w, 4);
+        }
+        mid_hmac(k_cert_key, lan, sizeof(lan), d);
+        memcpy(nc_vm_host(k->vm, lan_va), d, 16);
+    }
 
     /* XeImageFileName: ANSI_STRING { Length, MaximumLength, Buffer }. */
     const char *path = k->image_path[0] ? k->image_path : "\\Device\\CdRom0\\default.xbe";
@@ -1174,6 +1562,30 @@ void nc_kernel_set_hd_key(NcKernel *k)
     if (vm) {
         nc_vm_wr32(k->vm, vm, av_pack_smc());
     }
+    /* The hard disk's model and serial number (STRINGs, as its IDENTIFY
+     * data has them: 40 and 20 characters, blank-padded), the serial made
+     * from the console's so it stays the same on every run. Left empty,
+     * their buffer was 0: Xbox Music Mixer copies the serial's 20 bytes as
+     * it starts and faulted at address 0. */
+    static const struct { const char *name; unsigned len; } k_disk[2] = {
+        {"HalDiskModelNumber", 40}, {"HalDiskSerialNumber", 20}};
+    for (unsigned i = 0; i < 2; i++) {
+        const uint32_t s = data_va(k, k_disk[i].name);
+        if (!s) {
+            continue;
+        }
+        char text[48];
+        if (i == 0) {
+            snprintf(text, sizeof(text), "%-40s", "XBASED HDD");
+        } else {
+            snprintf(text, sizeof(text), "XB%.12s      ", (const char *)eeprom(k) + 0x34);
+        }
+        uint8_t *p = nc_vm_host(k->vm, s);
+        nc_wr16(p, (uint16_t)k_disk[i].len);
+        nc_wr16(p + 2, (uint16_t)k_disk[i].len);
+        nc_wr32(p + 4, s + 8);
+        memcpy(p + 8, text, k_disk[i].len);
+    }
 }
 
 void nc_ex_register(NcKernel *k)
@@ -1188,6 +1600,8 @@ void nc_ex_register(NcKernel *k)
     nc_kernel_impl(k, "XeUnloadSection", XeUnloadSection);
     nc_kernel_impl(k, "ObReferenceObjectByHandle", ObReferenceObjectByHandle);
     nc_kernel_impl(k, "ObfDereferenceObject", ObfDereferenceObject);
+    nc_kernel_impl(k, "ObfReferenceObject", ObfReferenceObject);
+    nc_kernel_impl(k, "ObReferenceObjectByPointer", ObReferenceObjectByPointer);
     nc_kernel_impl(k, "DbgPrint", DbgPrint);
     nc_kernel_impl(k, "DbgBreakPoint", DbgBreakPoint);
     nc_kernel_impl(k, "AvGetSavedDataAddress", AvGetSavedDataAddress);
@@ -1200,15 +1614,15 @@ void nc_ex_register(NcKernel *k)
     nc_kernel_impl(k, "HalReturnToFirmware", HalReturnToFirmware);
     nc_kernel_impl(k, "HalInitiateShutdown", HalInitiateShutdown);
     nc_kernel_impl(k, "HalReadSMBusValue", HalReadSMBusValue);
-    nc_kernel_impl(k, "HalWriteSMBusValue", HalNothing);
+    nc_kernel_impl(k, "HalWriteSMBusValue", HalWriteSMBusValue);
     nc_kernel_impl(k, "HalReadSMCTrayState", HalReadSMCTrayState);
     nc_kernel_impl(k, "HalEnableSecureTrayEject", HalNothing);     /* the tray never opens */
     nc_kernel_impl(k, "FscGetCacheSize", FscGetCacheSize);
-    nc_kernel_impl(k, "FscSetCacheSize", HalNothing);
+    nc_kernel_impl(k, "FscSetCacheSize", FscSetCacheSize);
     nc_kernel_impl(k, "PhyGetLinkState", PhyGetLinkState);
     nc_kernel_impl(k, "PhyInitialize", PhyInitialize);
     nc_kernel_impl(k, "KeBugCheck", KeBugCheck);
-    nc_kernel_impl(k, "KeStallExecutionProcessor", HalNothing);
+    nc_kernel_impl(k, "KeStallExecutionProcessor", KeStallExecutionProcessor);
     nc_kernel_impl(k, "KeSaveFloatingPointState", KeFloatingPointState);
     nc_kernel_impl(k, "KeRestoreFloatingPointState", KeFloatingPointState);
     nc_kernel_impl(k, "KeInitializeDpc", KeInitializeDpc);

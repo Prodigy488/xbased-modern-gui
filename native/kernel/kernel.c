@@ -16,10 +16,8 @@
 #include <stdlib.h>
 #include <time.h>
 #include <unistd.h>
-#if defined(__ANDROID__) || defined(_WIN32) || defined(NC_DESKTOP)
-#include <sys/system_properties.h>
+#include "native/core/props.h"
 #include "hw/xbox/hle/prop.h"
-#endif
 
 static const NcKExport k_exports[] = {
 #define NC_KEXPORT(o, n, a, b) {o, n, a, b},
@@ -37,6 +35,9 @@ static const NcKExport *k_by_ordinal[NC_KORDINAL_MAX];
 #define K_DATA_BIG 0xA000u  /* data exports larger than a slot, past the last slot */
 #define K_KPCR     0x10000u
 #define K_IDT      0x11000u /* 256 gates of 8 bytes */
+#define K_GDT      0x11800u /* NC_GDT_LIMIT + 1 bytes */
+#define K_TSS      0x11900u /* 0x68 bytes, then the ring-3 state (TSS_RING3) */
+#define TSS_RING3  0x70u    /* CS, SS of the ring-3 code an IRETD went to; 0: in ring 0 */
 #define K_FAST     0x12000u /* exports run as guest code (install_fast_paths) */
 #define K_FAST_END 0x13000u
 /* The physical pages the kernel keeps of its area: what it uses, rounded up.
@@ -488,6 +489,7 @@ uint32_t nc_kernel_xbdm_stub(NcKernel *k, unsigned ordinal, const char **name)
 bool nc_kernel_init(NcKernel *k, NcVm *vm)
 {
     memset(k, 0, sizeof(*k));
+    nc_ob_more_reset(0);                /* the handle table: NcKernel's slots, all free */
     k->vm = vm;
     if (!nc_vm_claim_phys(vm, NC_KERNEL_PA, K_CLAIMED)) {
         nc_log("xbased-native", "kernel: physical 0x%x-0x%x taken", NC_KERNEL_PA,
@@ -495,12 +497,19 @@ bool nc_kernel_init(NcKernel *k, NcVm *vm)
         return false;
     }
     /* The top of RAM the console's kernel keeps from its boot on: the GPU's
-     * instance memory (D3D claims 20 KiB of it, MmClaimGpuInstanceMemory)
-     * under a 64 KiB pad. Left free until D3D started, a title's contiguous
-     * block asked for before took the last pages: Conflict: Desert Storm (and
-     * II) asks for 128 KiB first, got 0x83FE0000, and writes its heap's guard
-     * just past the end, at 0x84000000, where no RAM is (on the console the
-     * block ends 84 KiB lower and the guard lands in those kept pages). */
+     * instance memory, all 64 KiB of it until D3D claims its part (20 KiB,
+     * MmClaimGpuInstanceMemory), under a 64 KiB pad. Left free until D3D
+     * started, a title's contiguous block asked for before took the last
+     * pages: Conflict: Desert Storm (and II) asks for 128 KiB first, got
+     * 0x83FE0000, and writes its heap's guard just past the end, at
+     * 0x84000000, where no RAM is (on the console the block ends lower and
+     * the guard lands in those kept pages). Kept only as far as D3D's part,
+     * the blocks asked for before D3D started sat 44 KiB above the console's:
+     * 50 Cent: Bulletproof's 38 MiB heap began at 0x819E7000 instead of
+     * 0x819DC000, its scratch buffer's second half (the buffer's address
+     * ORed with 0x2000, its first half 16 KiB aligned on the console) fell on
+     * the first, where the shadows' silhouette links are, and the shadow
+     * volumes came out open (#434). */
     nc_vm_claim_phys(vm, vm->ram_size - NC_GPU_TOP, NC_GPU_TOP);
     /* A development kit's top 20 KiB stay out of every allocation: D3D's DMA
      * objects end below them (limit 0x07FFAFFF, its every build's, the GPU's
@@ -604,10 +613,36 @@ bool nc_kernel_init(NcKernel *k, NcVm *vm)
      * with SIDT and edit gates. Every gate is a 32-bit interrupt gate to the
      * trap stub, which reports an exception nothing handled. */
     k->idt_va = NC_KERNEL_VA + K_IDT;
+    /* The GDT (SGDT) and its TSS. Xbox Music Mixer runs code in ring 3:
+     * it reads the GDT, takes descriptor 18h's base as its TSS and puts
+     * its ring-0 stack in the TSS's ESP0, loads a copy of the GDT with
+     * its ring-3 descriptors added (LGDT), and its handlers load FS with
+     * 20h. With SGDT's base 0 it read the GDT at address 0 and faulted
+     * as it started (a black screen). The flat model's segments stay;
+     * the descriptors are what the title reads. 28h is the KPCR's too
+     * (the selector the CPU reports for FS). */
+    k->gdt_va = NC_KERNEL_VA + K_GDT;
+    k->tss_va = NC_KERNEL_VA + K_TSS;
+    {
+        struct { uint32_t base, limit; uint8_t access, flags; } d[6] = {
+            {0, 0, 0, 0},
+            {0, 0xFFFFFu, 0x9B, 0xC}, {0, 0xFFFFFu, 0x93, 0xC},
+            {k->tss_va, 0x67, 0x89, 0},
+            {k->kpcr_va, 0xFFFu, 0x93, 0x4}, {k->kpcr_va, 0xFFFu, 0x93, 0x4}};
+        for (unsigned i = 0; i < 6; i++) {
+            nc_wr32(km + K_GDT + 8 * i, (d[i].limit & 0xFFFFu) | (d[i].base & 0xFFFFu) << 16);
+            nc_wr32(km + K_GDT + 8 * i + 4, ((d[i].base >> 16) & 0xFFu) | (uint32_t)d[i].access << 8 |
+                                                 ((d[i].limit >> 16) & 0xFu) << 16 |
+                                                 (uint32_t)d[i].flags << 20 | (d[i].base & 0xFF000000u));
+        }
+        nc_wr32(km + K_TSS + 8, 0x10);      /* SS0 */
+        nc_wr32(km + K_TSS + 0x64, 0x68u << 16); /* the I/O map past the end: none */
+    }
     for (unsigned v = 0; v < 256; v++) {
         nc_wr32(km + K_IDT + 8 * v, (0x08u << 16) | (k->trap_va & 0xFFFFu));
         nc_wr32(km + K_IDT + 8 * v + 4, (k->trap_va & 0xFFFF0000u) | 0x8E00u);
     }
+    nc_paging_init(k);
 
     /* The pool's first range just above the kernel (POOL_BASE), or for a
      * state, where its boot made it, so that the objects made at boot are
@@ -740,14 +775,17 @@ void nc_kernel_frame_chain(NcKernel *k, NcFrame *f, char *buf, size_t len)
     }
 }
 
-/* Rates for the 5 s kernel statistics line (nc_kernel_stats_tick). */
+/* Rates for the 5 s kernel statistics line (nc_kernel_stats_tick): in a
+ * build made to investigate (XBASED_DIAG) only. */
+#if XBASED_DIAG
 static uint32_t g_kcount[NC_KORDINAL_MAX];
 static uint64_t g_kcalls, g_sysops, g_sysop_kind[32];
+static void dump_int_samples(NcKernel *k);
+#endif
 static uint64_t g_clock_ticks; /* the clock's interrupts for the time alone (clock_thread) */
 NcSchedStats g_nc_sched;
 
-static void dump_int_samples(NcKernel *k);
-
+#if XBASED_DIAG
 /* debug: NC_PEEK="va:len,*va:len" logs guest memory with the stats line:
  * xbased-native-peek, up to 256 bytes each (hex); *va reads the pointer at
  * va and dumps what it points to. */
@@ -865,7 +903,7 @@ static void stats_tick(NcKernel *k)
         nc_log("xbased-native-stats", "thread turns per s and CPU ms in the window:%s", rs);
     }
     {
-        static uint64_t cr, di, mm, ua;
+        static uint64_t di, mm;
         char ms[240];
         uint32_t fe[6], fn[6];
         const unsigned nf = nc_mmio_fault_top(fe, fn, 6);
@@ -883,17 +921,12 @@ static void stats_tick(NcKernel *k)
         for (unsigned i = 0; i < nd && od < (int)sizeof(ds) - 24; i++) {
             od += snprintf(ds + od, sizeof(ds) - (size_t)od, " %05x000:%u", dp[i], dn[i]);
         }
-        const uint64_t ncr = __atomic_load_n(&g_nc_faults_callret, __ATOMIC_RELAXED),
-                       ndi = __atomic_load_n(&g_nc_faults_dirty, __ATOMIC_RELAXED),
-                       nmm = __atomic_load_n(&g_nc_faults_mmio, __ATOMIC_RELAXED),
-                       nua = __atomic_load_n(&g_nc_faults_unaligned, __ATOMIC_RELAXED);
-        nc_log("xbased-native-stats", "host faults per s: call-return %.0f dirty pages %.0f (pages%s) mmio %.0f "
-               "(eips%s) unaligned atomics %.0f", (double)(ncr - cr) / s, (double)(ndi - di) / s, ds,
-               (double)(nmm - mm) / s, ms, (double)(nua - ua) / s);
-        cr = ncr;
+        const uint64_t ndi = __atomic_load_n(&g_nc_faults_dirty, __ATOMIC_RELAXED),
+                       nmm = __atomic_load_n(&g_nc_faults_mmio, __ATOMIC_RELAXED);
+        nc_log("xbased-native-stats", "host faults per s: dirty pages %.0f (pages%s) mmio %.0f (eips%s)",
+               (double)(ndi - di) / s, ds, (double)(nmm - mm) / s, ms);
         di = ndi;
         mm = nmm;
-        ua = nua;
     }
     commits_seen = k->vm_commits;
     decommits_seen = k->vm_decommits;
@@ -916,15 +949,14 @@ static void stats_tick(NcKernel *k)
     g_kcalls = g_sysops = 0;
     memset(g_sysop_kind, 0, sizeof(g_sysop_kind));
     memset(&g_nc_sched, 0, sizeof(g_nc_sched));
-#if defined(__ANDROID__) || defined(_WIN32) || defined(NC_DESKTOP)
     /* On demand (the app has no timeout report): a new value in the property
      * debug.xbased.ncdump logs the last kernel calls and the guest threads. */
     static bool dump_seen;
-    static char dump_last[PROP_VALUE_MAX];
-    char v[PROP_VALUE_MAX] = "";
+    static char dump_last[NC_PROP_VALUE_MAX];
+    char v[NC_PROP_VALUE_MAX] = "";
     hle_prop_get("debug.xbased.ncdump", v);
     if (dump_seen && strcmp(v, dump_last)) {
-        nc_log("xbased-native-frontier", "dump on demand (debug.xbased.ncdump=%s)", v);
+        nc_log("xbased-native", "dump on demand (debug.xbased.ncdump=%s)", v);
         nc_kernel_dump_recent(-1);
         nc_mmio_dump_stats(-1);
         dump_int_samples(k);
@@ -933,22 +965,24 @@ static void stats_tick(NcKernel *k)
     dump_seen = true;
     memcpy(dump_last, v, sizeof(dump_last));
     /* debug.xbased.ncresume=<id>[,salt], a new value: resume thread t<id> */
-    static char resume_last[PROP_VALUE_MAX];
+    static char resume_last[NC_PROP_VALUE_MAX];
     v[0] = 0;
     hle_prop_get("debug.xbased.ncresume", v);
     if (v[0] && strcmp(v, resume_last)) {
         nc_ps_debug_resume(k, (unsigned)atoi(v));
     }
     memcpy(resume_last, v, sizeof(resume_last));
-#endif
 }
+#endif
 
 static unsigned recent_add(const NcThread *t, unsigned ordinal, uint32_t ret, const uint32_t *args)
 {
+#if XBASED_DIAG
     g_kcalls++;
     if (ordinal < NC_KORDINAL_MAX) {
         g_kcount[ordinal]++;
     }
+#endif
     unsigned i = g_nrecent++ % RECENT;
     g_recent[i].ordinal = (uint16_t)ordinal;
     g_recent[i].thread = t ? t->id : 0;
@@ -989,7 +1023,7 @@ void nc_kernel_dump_recent(int fd)
         char result[16];
         snprintf(result, sizeof(result), g_recent[i].running ? "(running)" : "%08x", g_recent[i].result);
         int len = snprintf(line, sizeof(line),
-                           "xbased-native-frontier:   call t%u %s from %08x [%08x %08x %08x %08x %08x] -> %s\n",
+                           "xbased-native:   call t%u %s from %08x [%08x %08x %08x %08x %08x] -> %s\n",
                            g_recent[i].thread, e ? e->name : "?", g_recent[i].ret, g_recent[i].args[0],
                            g_recent[i].args[1], g_recent[i].args[2], g_recent[i].args[3], g_recent[i].args[4],
                            result);
@@ -1048,8 +1082,8 @@ static NcCpu *g_clock_cpu;
  * thread interrupts the guest for what is due (timers, wait timeouts, the
  * slice) and for the time alone when a period passed without a refresh: a
  * title polling KeTickCount without kernel calls sees it advance. Chaos
- * Theory waits ten ticks that way at boot; on the RP5 nothing else was due
- * and it spun for good. NC_CLOCK_TICK=0: the time only with what is due. */
+ * Theory waits ten ticks that way at boot; with nothing else due it spun
+ * for good. NC_CLOCK_TICK=0: the time only with what is due. */
 #define CLOCK_PERIOD_NS 1000000ull
 /* How far behind now the published time may be (its period, and the
  * thread's wake-up late): within this of a due time, an entry reads the
@@ -1222,11 +1256,6 @@ static uint32_t pf_handler(NcKernel *k)
     return (nc_rd32(gate + 4) & 0xFFFF0000u) | (nc_rd32(gate) & 0xFFFFu);
 }
 
-static bool nc_kernel_title_pages(NcKernel *k)
-{
-    return pf_handler(k) != k->trap_va;
-}
-
 static void nc_kernel_fault_scope(nc_jmp_buf *env)
 {
     g_scope_thread = pthread_self();
@@ -1241,7 +1270,7 @@ static void nc_kernel_fault_scope_end(void)
 void nc_kernel_call_fault(NcKernel *k, uint32_t va, bool write)
 {
     nc_jmp_buf *env = t_call_env;
-    if (!env || !pthread_equal(g_scope_thread, pthread_self()) || !nc_kernel_title_pages(k)) {
+    if (!env || !pthread_equal(g_scope_thread, pthread_self())) {
         return;
     }
     t_call_env = NULL;
@@ -1259,9 +1288,8 @@ void nc_kernel_call_fault(NcKernel *k, uint32_t va, bool write)
 
 /* A kernel call that held the guest's CPU for over 8 ms: nothing else ran
  * meanwhile, interrupts included (a vblank taken late presents its frame
- * late). Up to 10 a second are logged. HLE hooks aren't timed: a clock read
- * takes ~130 ns on the RP5 (the bare counter as well), two a hook at ~840k
- * hooks a second (Blinx); a hook that holds the CPU shows as a late
+ * late). Up to 10 a second are logged. HLE hooks aren't timed: two clock
+ * reads a hook at ~840k hooks a second (Blinx) cost too much; a hook that holds the CPU shows as a late
  * interrupt, the guest CPU's thread running. */
 static void slow_note(const char *what, uint32_t at, const uint32_t *args, uint64_t ns)
 {
@@ -1330,6 +1358,10 @@ static void kcall(NcKernel *k, NcFrame *f, unsigned ordinal)
         nc_kernel_apu_spin(k, f);
         return;
     }
+    if (ordinal == NC_KORDINAL_FRAME_START) {
+        nc_kernel_frame_start(k, f);
+        return;
+    }
     if (ordinal == NC_KORDINAL_TRAP) {
         /* A page fault the title's handler passed on (the only exception
          * delivered): error code, EIP, CS, EFLAGS on the stack. */
@@ -1367,7 +1399,7 @@ static void kcall(NcKernel *k, NcFrame *f, unsigned ordinal)
     k->calls++;
     if (!k->first_ordinal) {
         k->first_ordinal = ordinal;
-        nc_log("xbased-native-frontier", "stage S2 first kernel call: %s (%u) from %08x",
+        nc_log("xbased-native", "stage S2 first kernel call: %s (%u) from %08x",
                e->name, ordinal, ret);
     }
 
@@ -1395,25 +1427,30 @@ static void kcall(NcKernel *k, NcFrame *f, unsigned ordinal)
     NcThread *caller = k->current;
     const unsigned slot = recent_add(caller, ordinal, ret, args);
     nc_jmp_buf env;
-    const bool scoped = nc_kernel_title_pages(k);
-    if (scoped && nc_setjmp(env)) {
-        /* It touched a page the title pages in (nc_kernel_call_fault): it
-         * runs again from the trampoline once the title's handler has it. */
+    if (nc_setjmp(env)) {
+        /* It touched a page the guest doesn't have (nc_kernel_call_fault),
+         * as the code it stands for would have: the title's page-fault
+         * handler, or else (no such handler) an access violation to the
+         * thread's exception handlers, as the Xbox kernel's own access
+         * raises it. Rainbow Six: Lockdown commits its heap's pages from a
+         * handler around its allocations, and RtlInitializeCriticalSection
+         * of a lock in a page not yet in took the emulator down as it
+         * loaded after the intro (#275). The faulting instruction is the
+         * trampoline: the call runs again once the handler has the page. */
         k->in_call = false;
         g_recent[slot].running = false;
         static unsigned s_logged;
         if (s_logged++ < 64) {
-            nc_log("xbased-native", "kernel: %s from %08x touched %08x, paged out: it runs again", e->name, ret,
+            nc_log("xbased-native", "kernel: %s from %08x touched %08x, a page not in: it runs again", e->name, ret,
                    t_fault_va);
         }
-        if (!nc_kernel_page_fault(k, f, t_fault_va, t_fault_write)) {
+        if (!nc_kernel_page_fault(k, f, t_fault_va, t_fault_write) &&
+            !nc_seh_fault(k, f, NC_STATUS_ACCESS_VIOLATION, nc_frame_eip(f), 2, t_fault_write, t_fault_va)) {
             nc_kernel_request_stop(k, f, "%s touched %08x, a page the guest doesn't have", e->name, t_fault_va);
         }
         return;
     }
-    if (scoped) {
-        nc_kernel_fault_scope(&env);
-    }
+    nc_kernel_fault_scope(&env);
     k->in_call = true;
     const uint64_t t0 = nc_ke_now_ns();
     uint64_t r = k->impl[ordinal](k, f, args);
@@ -1515,8 +1552,10 @@ static void cpuid(NcFrame *f)
         d = 0x0383F9FF; /* FPU..CMOV, PAT, PSE36, MMX, FXSR, SSE */
         break;
     case 2:
+        /* the cache descriptors an Xbox reports: its L2 is 128 KiB (0x41), not a
+         * desktop Pentium III's 512 (0x43, what was here) */
         a = 0x03020101;
-        d = 0x0C040843;
+        d = 0x0C040841;
         break;
     default:
         break;
@@ -1552,20 +1591,71 @@ static void port_io(NcFrame *f, const uint8_t *insn, unsigned size, bool out)
     }
 }
 
+/* Where a trap's frame goes: below ESP in ring 0; from ring 3 (an IRETD
+ * went there) below the TSS's ESP0, the ring-3 SS and ESP pushed first, as
+ * a CPU's change of privilege does, and *cs the ring-3 CS to push. */
+static uint32_t ring0_stack(NcKernel *k, NcFrame *f, uint32_t need, uint32_t *cs)
+{
+    const uint32_t r3 = nc_vm_rd32(k->vm, k->tss_va + TSS_RING3);
+    *cs = nc_frame_cs(f);
+    if (!r3) {
+        return nc_frame_gpr(f, NC_ESP) - need;
+    }
+    const uint32_t esp0 = nc_vm_rd32(k->vm, k->tss_va + 4) - 8;
+    if (nc_vm_phys(k->vm, esp0) == UINT32_MAX || nc_vm_phys(k->vm, esp0 + 7) == UINT32_MAX) {
+        return nc_frame_gpr(f, NC_ESP) - need;
+    }
+    nc_vm_wr32(k->vm, esp0 + 4, r3 >> 16);
+    nc_vm_wr32(k->vm, esp0, nc_frame_gpr(f, NC_ESP));
+    nc_vm_wr32(k->vm, k->tss_va + TSS_RING3, 0);
+    *cs = r3 & 0xFFFFu;
+    return esp0 - need;
+}
+
+/* An exception without an error code, or a software interrupt, through a
+ * gate of the IDT the title put its own handler in (as Fable does for page
+ * faults, nc_kernel_page_fault): EFLAGS, CS and the EIP to return to pushed
+ * as a ring-0 interrupt gate does, IF cleared. False when the gate is still
+ * the kernel's, or the stack has no room. */
+bool nc_kernel_trap(NcKernel *k, NcFrame *f, unsigned vector, uint32_t ret_eip)
+{
+    const uint8_t *gate = nc_vm_host(k->vm, k->idt_va + 8 * (vector & 0xFF));
+    const uint32_t handler = (nc_rd32(gate + 4) & 0xFFFF0000u) | (nc_rd32(gate) & 0xFFFFu);
+    if (handler == k->trap_va) {
+        return false;
+    }
+    uint32_t cs;
+    const uint32_t esp = ring0_stack(k, f, 12, &cs);
+    if (nc_vm_phys(k->vm, esp) == UINT32_MAX || nc_vm_phys(k->vm, esp + 11) == UINT32_MAX) {
+        return false;
+    }
+    nc_vm_wr32(k->vm, esp + 8, nc_frame_eflags(f));
+    nc_vm_wr32(k->vm, esp + 4, cs);
+    nc_vm_wr32(k->vm, esp, ret_eip);
+    nc_frame_set_gpr(f, NC_ESP, esp);
+    nc_frame_set_if(f, false);
+    nc_frame_set_eip(f, handler);
+    return true;
+}
+
 bool nc_kernel_page_fault(NcKernel *k, NcFrame *f, uint32_t va, bool write)
 {
     const uint32_t handler = pf_handler(k);
-    const uint32_t esp = nc_frame_gpr(f, NC_ESP) - 16;
-    if (handler == k->trap_va || nc_vm_phys(k->vm, esp) == UINT32_MAX || nc_vm_phys(k->vm, esp + 15) == UINT32_MAX) {
+    if (handler == k->trap_va) {
+        return false;
+    }
+    uint32_t cs;
+    const uint32_t esp = ring0_stack(k, f, 16, &cs);
+    if (nc_vm_phys(k->vm, esp) == UINT32_MAX || nc_vm_phys(k->vm, esp + 15) == UINT32_MAX) {
         return false;
     }
     /* As a ring-0 interrupt gate: EFLAGS, CS, EIP (the faulting instruction,
-     * which runs again after IRET) and the error code (not present,
-     * supervisor, W for a write); IF clears. */
+     * which runs again after IRET) and the error code (P for a page there, a
+     * read-only one's store; supervisor; W for a write); IF clears. */
     nc_vm_wr32(k->vm, esp + 12, nc_frame_eflags(f));
-    nc_vm_wr32(k->vm, esp + 8, nc_frame_cs(f));
+    nc_vm_wr32(k->vm, esp + 8, cs);
     nc_vm_wr32(k->vm, esp + 4, nc_frame_eip(f));
-    nc_vm_wr32(k->vm, esp, write ? 2u : 0u);
+    nc_vm_wr32(k->vm, esp, (write ? 2u : 0u) | (nc_vm_phys(k->vm, va) != UINT32_MAX ? 1u : 0u));
     nc_frame_set_gpr(f, NC_ESP, esp);
     nc_frame_set_if(f, false);
     nc_frame_set_eip(f, handler);
@@ -1585,7 +1675,9 @@ bool nc_kernel_resident(NcKernel *k, uint32_t va, uint32_t len, bool write)
         if (nc_vm_phys(k->vm, p) != UINT32_MAX || nc_paging_fault(k, p)) {
             continue;
         }
-        if (k->in_call && k->frame && nc_kernel_page_fault(k, k->frame, p, write)) {
+        if (k->in_call && k->frame &&
+            (nc_kernel_page_fault(k, k->frame, p, write) ||
+             nc_seh_fault(k, k->frame, NC_STATUS_ACCESS_VIOLATION, nc_frame_eip(k->frame), 2, write, p))) {
             k->redirected = true;
             return false;
         }
@@ -1594,6 +1686,7 @@ bool nc_kernel_resident(NcKernel *k, uint32_t va, uint32_t len, bool write)
     return true;
 }
 
+#if XBASED_DIAG
 /* Guest EIPs at interrupt exits: a sample of where the guest runs (a
  * guest spin shows up as one block). */
 #define INT_SAMPLES 512u
@@ -1635,12 +1728,13 @@ static void dump_int_samples(NcKernel *k)
         for (unsigned b = 0; b < 32 && nc_vm_phys(k->vm, eip + b) != UINT32_MAX; b++) {
             n += snprintf(code + n, sizeof(code) - (size_t)n, "%02x", *(const uint8_t *)nc_vm_host(k->vm, eip + b));
         }
-        nc_log("xbased-native-frontier", "guest at %08x: %u of %u interrupt exits | %s", eip, g_int_eips[best].count,
+        nc_log("xbased-native", "guest at %08x: %u of %u interrupt exits | %s", eip, g_int_eips[best].count,
                total, code);
         g_int_eips[best].count = 0;
     }
     memset(g_int_eips, 0, sizeof(g_int_eips));
 }
+#endif
 
 static bool sysop(void *opaque, NcFrame *f, enum NcSysOp op, unsigned size);
 
@@ -1712,17 +1806,22 @@ static void slow_sysop(NcKernel *k, enum NcSysOp op, uint32_t eip, uint16_t ordi
 
 void nc_kernel_set_paused(NcKernel *k, bool on)
 {
-    nc_log("xbased-native", "%s requested (the activity: paused, or its menu open)", on ? "pause" : "resume");
+    nc_log("xbased-native", "%s requested (the front end: paused, or its menu open)", on ? "pause" : "resume");
     nc_pause_set(on);
 }
 
-/* The emulation pauses with the activity (the device suspends, another app
- * comes in front), where the guest's CPU enters the kernel: its threads stop
+/* The emulation pauses with the front end (its pause, its menu, the window
+ * minimized), where the guest's CPU enters the kernel: its threads stop
  * there, the devices that run on their own hold off (nc_paused), and the
  * guest's time stands still (the kernel's, RDTSC's) so that it goes on where
  * it stopped: no time jump, no timers due at once. It went on running, the
  * audio with it. */
 static uint64_t g_pause_c0;
+#ifdef XBASED_DEVCTL
+/* While paused in a kernel entry (not idle): the running thread's frame, its
+ * registers whole (the dev control's thread list reads it) */
+NcFrame *volatile g_nc_paused_frame;
+#endif
 
 uint64_t nc_kernel_pause_cycles(void)
 {
@@ -1739,9 +1838,12 @@ void nc_kernel_pause_point(NcKernel *k, NcFrame *f, bool idle)
     const uint64_t c0 = nc_cpu_host_cycles();
     g_pause_c0 = c0;
     nc_log("xbased-native", "paused: the guest's CPU waits");
-    /* Paused, the guest's CPU still takes a savestate (nc_state_save):
+    /* Paused, the guest's CPU still takes a savestate (nc_state_save_begin):
      * here its frame is whole (a kernel entry: nothing of the call done
      * yet; idle: every thread switched out). */
+#ifdef XBASED_DEVCTL
+    g_nc_paused_frame = idle ? NULL : f;
+#endif
     for (;;) {
         nc_pause_wait();
         if (!nc_paused()) {
@@ -1751,6 +1853,9 @@ void nc_kernel_pause_point(NcKernel *k, NcFrame *f, bool idle)
             nc_state_cpu_work(k, f, idle);
         }
     }
+#ifdef XBASED_DEVCTL
+    g_nc_paused_frame = NULL;
+#endif
     const uint64_t c1 = nc_cpu_host_cycles();
     if (k->cpu) {
         nc_cpu_cycle_offset_add(k->cpu, c1 - c0);
@@ -1759,7 +1864,7 @@ void nc_kernel_pause_point(NcKernel *k, NcFrame *f, bool idle)
     nc_log("xbased-native", "resumed after %.1f s: the guest's time leaves it out", ns / 1e9);
 }
 
-/* The samplers tell a kernel call or an HLE hook (set) from FEX itself. */
+/* The samplers tell a kernel call or an HLE hook (set) from the translator itself. */
 bool nc_kernel_sysop(void *opaque, NcFrame *f, enum NcSysOp op, unsigned size)
 {
     g_nc_in_sysop = 1;
@@ -1797,10 +1902,12 @@ bool nc_kernel_sysop(void *opaque, NcFrame *f, enum NcSysOp op, unsigned size)
 static bool sysop(void *opaque, NcFrame *f, enum NcSysOp op, unsigned size)
 {
     NcKernel *k = opaque;
+#if XBASED_DIAG
     g_sysop_kind[(unsigned)op & 31]++;
     if ((++g_sysops & 0xFFF) == 0) {
         stats_tick(k);
     }
+#endif
     const uint32_t eip = nc_frame_eip(f);
     const uint8_t *insn = nc_vm_host(k->vm, eip);
     nc_x86mmio_flush(k);
@@ -1814,6 +1921,9 @@ static bool sysop(void *opaque, NcFrame *f, enum NcSysOp op, unsigned size)
         if (insn[1] == 0x2D) {
             debug_service(k, f, eip);
             break;
+        }
+        if (nc_kernel_trap(k, f, insn[1], eip + size)) {
+            break; /* a vector the title took for itself */
         }
         nc_kernel_request_stop(k, f, "int %02xh at %08x", insn[1], eip);
         break;
@@ -1874,7 +1984,23 @@ static bool sysop(void *opaque, NcFrame *f, enum NcSysOp op, unsigned size)
         if (insn[0] == 0xCF) {
             const uint32_t esp = nc_frame_gpr(f, NC_ESP);
             const uint32_t to = nc_vm_rd32(k->vm, esp), fl = nc_vm_rd32(k->vm, esp + 8);
-            nc_frame_set_gpr(f, NC_ESP, esp + 12);
+            const uint32_t cs = nc_vm_rd32(k->vm, esp + 4) & 0xFFFFu;
+            if ((cs & 3) == 3) {
+                /* to ring 3 (a selector of RPL 3): its ESP and SS off the
+                 * stack too, the CPU's segments as flat as before; the next
+                 * interrupt or exception there comes in on the TSS's ESP0
+                 * (ring0_stack) */
+                nc_vm_wr32(k->vm, k->tss_va + TSS_RING3, cs | (nc_vm_rd32(k->vm, esp + 16) & 0xFFFFu) << 16);
+                nc_frame_set_gpr(f, NC_ESP, nc_vm_rd32(k->vm, esp + 12));
+                static bool s_logged;
+                if (!s_logged) {
+                    s_logged = true;
+                    nc_log("xbased-native", "ring 3: an IRETD to %04x:%08x, its stack %08x (first logged)", cs, to,
+                           nc_vm_rd32(k->vm, esp + 12));
+                }
+            } else {
+                nc_frame_set_gpr(f, NC_ESP, esp + 12);
+            }
             nc_frame_set_eflags(f, fl);
             nc_frame_set_eip(f, to);
             break;
@@ -1910,17 +2036,57 @@ static bool sysop(void *opaque, NcFrame *f, enum NcSysOp op, unsigned size)
             nc_frame_set_eip(f, eip + 2);
             break;
         }
+        /* what the CPU back end leaves here because a console raises an
+         * exception for it: BOUND past its bounds, AAM by zero */
+        if (insn[0] == 0x62 && (nc_kernel_trap(k, f, 5, eip) ||
+                                nc_seh_fault(k, f, NC_STATUS_ARRAY_BOUNDS_EXCEEDED, eip, 0, 0, 0))) {
+            break;
+        }
+        if (insn[0] == 0xD4 && insn[1] == 0 &&
+            (nc_kernel_trap(k, f, 0, eip) || nc_seh_fault(k, f, NC_STATUS_INTEGER_DIVIDE_BY_ZERO, eip, 0, 0, 0))) {
+            break;
+        }
         nc_kernel_request_stop(k, f, "system op %d at %08x (%02x %02x %02x)", (int)op, eip, insn[0], insn[1],
                                insn[2]);
+        break;
+    case NC_SYSOP_LGDT:
+        /* a title's own GDT (Xbox Music Mixer's, with its ring-3
+         * descriptors): the flat model's segments stay; SGDT goes on
+         * reporting the kernel's, which the title loads again after */
+        nc_frame_set_eip(f, eip + size);
+        break;
+    case NC_SYSOP_UD2:
+        /* an invalid opcode (UD2, or bytes that are no instruction): the
+         * title's handlers, as on a console; with none, the stop it was */
+        if (!nc_kernel_trap(k, f, 6, eip) && !nc_seh_fault(k, f, NC_STATUS_ILLEGAL_INSTRUCTION, eip, 0, 0, 0)) {
+            nc_kernel_request_stop(k, f, "invalid opcode at %08x (%02x %02x %02x)", eip, insn[0], insn[1], insn[2]);
+        }
+        break;
+    case NC_SYSOP_INT3:
+        /* a breakpoint: the context stays at it (a handler that continues steps over it) */
+        if (!nc_kernel_trap(k, f, 3, eip + size) &&
+            !nc_seh_fault(k, f, NC_STATUS_BREAKPOINT, eip, 3, 0, nc_frame_gpr(f, NC_ECX))) {
+            nc_kernel_request_stop(k, f, "breakpoint at %08x", eip);
+        }
+        break;
+    case NC_SYSOP_INTO:
+        /* with the overflow flag set (the CPU back end runs it otherwise): a
+         * trap, the context after it */
+        if (!nc_kernel_trap(k, f, 4, eip + size) && !nc_seh_fault(k, f, NC_STATUS_INTEGER_OVERFLOW, eip + size, 0, 0, 0)) {
+            nc_kernel_request_stop(k, f, "INTO with overflow at %08x", eip);
+        }
         break;
     case NC_SYSOP_INTERRUPT:
         /* The guest stopped at a block start for an asserted line or the
          * clock; EIP stays. Where it was, sampled, says where the time goes
          * (the on-demand dump lists the busiest). */
+#if XBASED_DIAG
         int_sample(eip);
+#endif
         nc_frame_clear_interrupt(f);
         nc_ke_update_time(k);
         clock_tick(k);
+        nc_ke_frame_take(k);    /* a frame latency hold asked for (hle_host_frame_wait) */
         break;
     case NC_SYSOP_HOOK:
         if (nc_x86mmio_hook(k, f, eip)) {
@@ -1941,12 +2107,14 @@ static bool sysop(void *opaque, NcFrame *f, enum NcSysOp op, unsigned size)
     if (k->hle_after_sysop) {
         k->hle_after_sysop(k);
     }
-    /* The first thread to select x87 single precision turns FEX's rounding
-     * to it on (a flush of the translations, once). */
-    if (k->cpu) {
-        nc_cpu_x87_single_check(k->cpu);
+    /* A frame latency hold asked for in this exit (DMA_PUT written: pbmode.c
+     * fl_hold) begins here, before the lines are delivered: the decoder,
+     * kicked first, raises the swap's trap meanwhile, and its ISR, entered
+     * first, had the hold's turn at the next block start (an ISR's code is
+     * never held), and the frame went on unheld. */
+    if (!k->stop) {
+        nc_ke_frame_take(k);
     }
-
     /* Disc reads done meanwhile complete, and asserted lines are delivered,
      * on the way back to the guest. Not while the thread has just begun a
      * wait: a read completing now would wake it through its saved context

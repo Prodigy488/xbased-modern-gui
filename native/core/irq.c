@@ -15,6 +15,11 @@
 
 static uint32_t g_lines;
 static uint32_t g_enabled;
+/* Lines in edge mode (the PIC's ELCR, a Latched interrupt): their rises,
+ * latched until the kernel takes them, are what is pending, not their level.
+ * A line still up after its ISR isn't delivered again. */
+static uint32_t g_edge;
+static uint32_t g_irr;
 static NcCpu *g_cpu;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cv;
@@ -230,6 +235,9 @@ void nc_irq_set(unsigned line, bool level)
     if (__atomic_fetch_or(&g_lines, 1u << line, __ATOMIC_ACQ_REL) & (1u << line)) {
         return; /* another device thread asserted it meanwhile */
     }
+    if (__atomic_load_n(&g_edge, __ATOMIC_ACQUIRE) & (1u << line)) {
+        __atomic_fetch_or(&g_irr, 1u << line, __ATOMIC_ACQ_REL);
+    }
     if (!(__atomic_load_n(&g_enabled, __ATOMIC_ACQUIRE) & (1u << line))) {
         return; /* masked */
     }
@@ -242,7 +250,34 @@ void nc_irq_set(unsigned line, bool level)
 
 uint32_t nc_irq_lines(void)
 {
-    return __atomic_load_n(&g_lines, __ATOMIC_ACQUIRE) & __atomic_load_n(&g_enabled, __ATOMIC_ACQUIRE);
+    const uint32_t edge = __atomic_load_n(&g_edge, __ATOMIC_ACQUIRE);
+    const uint32_t up = (__atomic_load_n(&g_lines, __ATOMIC_ACQUIRE) & ~edge) |
+                        (__atomic_load_n(&g_irr, __ATOMIC_ACQUIRE) & edge);
+    return up & __atomic_load_n(&g_enabled, __ATOMIC_ACQUIRE);
+}
+
+void nc_irq_edge(unsigned line, bool on)
+{
+    if (line >= NC_IRQ_LINES) {
+        return;
+    }
+    if (!on) {
+        __atomic_fetch_and(&g_edge, ~(1u << line), __ATOMIC_RELEASE);
+        __atomic_fetch_and(&g_irr, ~(1u << line), __ATOMIC_RELEASE);
+        return;
+    }
+    /* a line already up when its interrupt connects: one rise, taken once */
+    if (__atomic_load_n(&g_lines, __ATOMIC_ACQUIRE) & (1u << line)) {
+        __atomic_fetch_or(&g_irr, 1u << line, __ATOMIC_ACQ_REL);
+    }
+    __atomic_fetch_or(&g_edge, 1u << line, __ATOMIC_ACQ_REL);
+}
+
+void nc_irq_take(unsigned line)
+{
+    if (line < NC_IRQ_LINES) {
+        __atomic_fetch_and(&g_irr, ~(1u << line), __ATOMIC_ACQ_REL);
+    }
 }
 
 void nc_irq_enable(unsigned line, bool on)
@@ -278,8 +313,8 @@ void nc_irq_post_work(void)
     wake_idle();
 }
 
-/* The emulation paused (the activity paused: the device suspends, another
- * app in front): the guest's CPU stops at its next kernel entry
+/* The emulation paused (the front end's pause, the window minimized): the
+ * guest's CPU stops at its next kernel entry
  * (nc_kernel_pause_point), the devices that run on their own hold off. */
 static bool g_paused;
 /* g_pause_cv (above, on CLOCK_MONOTONIC: init_cv): nc_pause_quiesce's deadline is that clock's */
@@ -306,15 +341,13 @@ static int pause_slot(void)
     return -1;
 }
 
-#if defined(NC_DESKTOP) && !defined(_WIN32)
+#ifndef _WIN32
 void nc_win_thread_name(const char *name); /* compat/linux/linux.c */
 #endif
 
 void nc_pause_register(const char *name)
 {
-#ifdef NC_DESKTOP
     nc_win_thread_name(name);
-#endif
     pthread_once(&g_once, init_cv);
     pthread_mutex_lock(&g_mu);
     if (pause_slot() < 0 && g_npt < PAUSE_THREADS) {
@@ -382,14 +415,17 @@ bool nc_pause_cpu_work(void)
 
 void nc_irq_state(uint32_t *enabled, uint32_t *lines)
 {
-    *enabled = __atomic_load_n(&g_enabled, __ATOMIC_ACQUIRE);
-    *lines = __atomic_load_n(&g_lines, __ATOMIC_ACQUIRE);
+    /* the edge lines and their latched rises in the high halves */
+    *enabled = __atomic_load_n(&g_enabled, __ATOMIC_ACQUIRE) | __atomic_load_n(&g_edge, __ATOMIC_ACQUIRE) << 16;
+    *lines = __atomic_load_n(&g_lines, __ATOMIC_ACQUIRE) | __atomic_load_n(&g_irr, __ATOMIC_ACQUIRE) << 16;
 }
 
 void nc_irq_state_set(uint32_t enabled, uint32_t lines)
 {
-    __atomic_store_n(&g_enabled, enabled, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_lines, lines, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_edge, enabled >> 16, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_irr, lines >> 16, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_enabled, enabled & 0xFFFF, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_lines, lines & 0xFFFF, __ATOMIC_RELEASE);
 }
 
 void nc_pause_set(bool on)

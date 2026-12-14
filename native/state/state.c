@@ -160,6 +160,14 @@ void nc_rec_get(NcRd *r, const NcRecord *rec, void *obj, unsigned v)
             nc_recs_get(r, f->rec, o + f->offset, f->esize, f->count, v);
         } else {
             nc_rd_get(r, o + f->offset, (size_t)f->esize * f->count);
+            if (f->type == NC_FT_BOOL) {
+                /* a bool holds 0 or 1: any other byte of a damaged file is
+                 * true, not a value the compiled code never expects in one */
+                uint8_t *b = o + f->offset;
+                for (size_t n = 0; n < (size_t)f->esize * f->count; n++) {
+                    b[n] = b[n] != 0;
+                }
+            }
         }
     }
 }
@@ -242,19 +250,36 @@ static bool write_all(int fd, const void *p, size_t n)
     return true;
 }
 
-const char *nc_state_write(const char *path, const NcStateInfo *info, const NcStateSection *secs,
-                           unsigned nsecs)
+struct NcStateImage {
+    NcBuf head;
+    NcBuf *body;
+    unsigned nsecs;
+};
+
+NcStateImage *nc_state_build(const NcStateInfo *info, const NcStateSection *secs, unsigned nsecs,
+                             const char **err_out)
 {
     static char why[256];
+    NcStateImage *img = calloc(1, sizeof(*img));
     NcBuf *body = calloc(nsecs, sizeof(NcBuf));
     SecEntry *tab = calloc(nsecs, sizeof(SecEntry));
-    if (!body || !tab) {
+    bool *put = calloc(nsecs, sizeof(bool));
+    if (!img || !body || !tab || !put) {
+        free(img);
         free(body);
         free(tab);
-        return "out of memory";
+        free(put);
+        *err_out = "out of memory";
+        return NULL;
     }
     const char *err = NULL;
+    unsigned nput = 0;
     for (unsigned i = 0; i < nsecs && !err; i++) {
+        put[i] = !secs[i].wanted || secs[i].wanted();
+        if (!put[i]) {
+            continue;                   /* left out: its body stays empty, no entry */
+        }
+        nput++;
         if (!secs[i].save(&body[i])) {
             snprintf(why, sizeof(why), "the %s state could not be saved", secs[i].name);
             err = why;
@@ -268,22 +293,62 @@ const char *nc_state_write(const char *path, const NcStateInfo *info, const NcSt
         nc_buf_u32(&head, NC_STATE_MAGIC);
         nc_buf_u32(&head, NC_STATE_CONTAINER);
         put_info(&head, info);
-        nc_buf_u32(&head, nsecs);
-        uint64_t off = head.len + (uint64_t)nsecs * sizeof(SecEntry);
+        nc_buf_u32(&head, nput);
+        uint64_t off = head.len + (uint64_t)nput * sizeof(SecEntry);
+        unsigned e = 0;
         for (unsigned i = 0; i < nsecs; i++) {
-            tab[i].tag = secs[i].tag;
-            tab[i].version = secs[i].version;
-            tab[i].off = off;
-            tab[i].len = body[i].len;
-            tab[i].crc = (uint32_t)crc32(0, body[i].p, (uInt)body[i].len);
+            if (!put[i]) {
+                continue;
+            }
+            tab[e].tag = secs[i].tag;
+            tab[e].version = secs[i].version;
+            tab[e].off = off;
+            tab[e].len = body[i].len;
+            tab[e].crc = (uint32_t)crc32(0, body[i].p, (uInt)body[i].len);
             off += body[i].len;
+            e++;
         }
-        nc_buf_put(&head, tab, (size_t)nsecs * sizeof(SecEntry));
+        nc_buf_put(&head, tab, (size_t)nput * sizeof(SecEntry));
         if (head.fail) {
             err = "out of memory";
         }
     }
-    if (!err) {
+    free(tab);
+    free(put);
+    if (err) {
+        nc_buf_free(&head);
+        for (unsigned i = 0; i < nsecs; i++) {
+            nc_buf_free(&body[i]);
+        }
+        free(body);
+        free(img);
+        *err_out = err;
+        return NULL;
+    }
+    img->head = head;
+    img->body = body;
+    img->nsecs = nsecs;
+    *err_out = NULL;
+    return img;
+}
+
+size_t nc_state_image_size(const NcStateImage *img)
+{
+    size_t n = img ? img->head.len : 0;
+    for (unsigned i = 0; img && i < img->nsecs; i++) {
+        n += img->body[i].len;
+    }
+    return n;
+}
+
+const char *nc_state_image_write(NcStateImage *img, const char *path)
+{
+    static char why[256];
+    const char *err = NULL;
+    const NcBuf head = img->head;
+    NcBuf *body = img->body;
+    const unsigned nsecs = img->nsecs;
+    {
         char tmp[600];
         snprintf(tmp, sizeof(tmp), "%s.tmp", path);
         const int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
@@ -301,13 +366,21 @@ const char *nc_state_write(const char *path, const NcStateInfo *info, const NcSt
             unlink(tmp);
         }
     }
-    nc_buf_free(&head);
+    nc_buf_free(&img->head);
     for (unsigned i = 0; i < nsecs; i++) {
         nc_buf_free(&body[i]);
     }
     free(body);
-    free(tab);
+    free(img);
     return err;
+}
+
+const char *nc_state_write(const char *path, const NcStateInfo *info, const NcStateSection *secs,
+                           unsigned nsecs)
+{
+    const char *err = NULL;
+    NcStateImage *img = nc_state_build(info, secs, nsecs, &err);
+    return img ? nc_state_image_write(img, path) : err;
 }
 
 /* The file mapped whole (NULL: can't). */

@@ -1,33 +1,36 @@
 /*
- * xbased HLE GPU — render-target / depth surfaces (spec §5.5: HLE-owned
- * images; identity by front-end object id).
+ * xbased HLE GPU — render-target / depth surfaces (HLE-owned images;
+ * identity by front-end object id).
  */
 #include "hw/xbox/hle/base.h"
 
 #include "hw/xbox/hle/hle.h"
 #include "hw/xbox/hle/tex/xdk.h"
 #include "hw/xbox/hle/vk/back_int.h"
+#include "hw/xbox/hle/vk/idhint.h"
+#include "hw/xbox/hle/vk/retire.h"
 
 #define T (g_hvk.t)
-#define HLE_MAX_VK_SURF 256
+/* The decoder's objects (pb/pbdraw.c: MAX_OBJS targets, and the cubes' and
+ * mipmaps' on top) and the ones parked until the recording that used them
+ * is submitted. The loops go as far as the highest slot used so far
+ * (g_surf_top), so a game that never needs more pays for none of it. */
+#define HLE_MAX_VK_SURF 1024
 
 #define HLE_MAX_VIEW_RETIRE 128
 
 static HleVkSurf g_surf[HLE_MAX_VK_SURF];
+static unsigned g_surf_top;         /* one past the highest slot used */
 
-/* Lookup by id (several per draw): a per-id hint, set only while that
- * surface is live (unhint takes it away when it is parked or destroyed, so
- * a hit needs no check), and misses remembered until a surface is created
- * (g_surf_gen). */
-#define SURF_IDS 8193
-static uint16_t g_surf_hint[SURF_IDS];
-static uint32_t g_surf_miss[SURF_IDS], g_surf_gen = 1;
+/* Lookup by id (several per draw): a hint by id (vk/idhint.h), set only
+ * while that surface is live (unhint takes it away when it is parked or
+ * destroyed, so a hit needs no check), and misses remembered until a surface
+ * is created. */
+static HleIdHint g_surf_hint = HLE_IDHINT_INIT;
 
 static void unhint(const HleVkSurf *s)
 {
-    if (s->id < SURF_IDS && g_surf_hint[s->id] == s - g_surf + 1) {
-        g_surf_hint[s->id] = 0;
-    }
+    hle_idhint_forget(&g_surf_hint, s->id, (unsigned)(s - g_surf) + 1);
 }
 
 static uint32_t g_rec_gen;          /* render thread only */
@@ -74,12 +77,40 @@ static bool owner_kind(const HleSurfDesc *d)
  * positions (texel corners, half-texel offsets). */
 #define SURF_UNSCALED_MAX 128
 
+/* Both rules take depth buffers as well: a pass draws its target and its
+ * depth buffer at one scale, and the NV2A pairs them by size and kind (one
+ * surface type, linear or swizzled, for both). Hitman: Blood Money draws
+ * Hitman's depth for his shadow with a 256 x 256 linear target over the same
+ * memory, colour writes off: its depth buffer at 4x took the depth in its
+ * first quarter, the shadow-map pass read Hitman a quarter of his size in a
+ * corner of it, and the shadow on the floor was the map's square. */
 static uint32_t surf_scale(const HleSurfDesc *d, VkImageAspectFlags aspect)
 {
-    bool small = !d->role && !d->pitch && !d->parent && d->levels <= 1 && d->faces <= 1 &&
-                 (aspect & VK_IMAGE_ASPECT_COLOR_BIT) &&
+    (void)aspect;
+    /* (a mipmapped texture's image over its levels' targets too, pb/pbdraw.c
+     * mips_of_targets: its levels are copies of those targets, at their scale.
+     * Scaled, each of Fable's 128 x 128 ripple map's texels took a 4 x 4 block
+     * of the image, its pond a grid of squares) */
+    bool small = !d->role && !d->pitch && !d->parent && d->faces <= 1 &&
                  MAX(d->w, d->h) <= SURF_UNSCALED_MAX;
-    if (small) {
+    if (small || d->native) {
+        return 1;
+    }
+    /* A linear colour target of half a frame or less (a glow or blur
+     * chain's): at guest resolution too. Its passes tap at texel corners and
+     * half-texel offsets, which blend two texels at 1x; scaled, each tap
+     * read inside one texel's image, the blur came out sharper and shifted,
+     * and added back over the scene it drew a bright outline around what
+     * stands against a lit background (Prince of Persia: The Sands of Time's
+     * Prince, 640 -> 320 -> 160 -> ... -> 16, #151). debug:
+     * XBASED_HLE_HALFSCALE=0, scaled as before (A/B). */
+    static int half = -1;
+    if (half < 0) {
+        const char *e = getenv("XBASED_HLE_HALFSCALE");
+        half = !e || strcmp(e, "0");
+    }
+    if (half && d->pitch && !d->role && !d->parent && d->w <= 360 &&
+        d->h <= 288) {
         return 1;
     }
     /* The largest whole scale the device's images take: at 7x and 8x a
@@ -106,15 +137,6 @@ void hle_surf_rec_end(void)
     g_rec_open = false;
 }
 
-static bool attach_ok(VkFormat f, bool depth)
-{
-    VkFormatProperties fp;
-    vkGetPhysicalDeviceFormatProperties(g_hvk.phys, f, &fp);
-    VkFormatFeatureFlags need = depth ? VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT
-                                      : VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
-    return (fp.optimalTilingFeatures & need) == need;
-}
-
 static VkFormat surf_format(uint32_t xfmt, VkImageAspectFlags *aspect, uint32_t *bytes)
 {
     *aspect = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -136,13 +158,13 @@ static VkFormat surf_format(uint32_t xfmt, VkImageAspectFlags *aspect, uint32_t 
     case HLE_XFMT_G8B8: case HLE_XFMT_LIN_G8B8: /* B in the low byte (R), G the high */
         *bytes = 2;
         return VK_FORMAT_R8G8_UNORM;
-    case HLE_XFMT_L16: case HLE_XFMT_LIN_L16:   /* a depth buffer's halves (zread) */
+    case HLE_XFMT_L16: case HLE_XFMT_LIN_L16:   /* a depth buffer's halves (zread): low byte R */
         *bytes = 2;
-        return attach_ok(VK_FORMAT_R16_UNORM, false) ? VK_FORMAT_R16_UNORM : VK_FORMAT_UNDEFINED;
+        return VK_FORMAT_R8G8_UNORM;
     case HLE_XFMT_D24S8: case HLE_XFMT_LIN_D24S8:
         *aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
         *bytes = 4;
-        /* D32S8 where D24S8 is no attachment (Xclipse) or can't be filtered (vkdev.c) */
+        /* D32S8 where D24S8 is no attachment (AMD) or can't be filtered (vkdev.c) */
         return g_hvk.caps.d24s8 ? VK_FORMAT_D24_UNORM_S8_UINT : VK_FORMAT_D32_SFLOAT_S8_UINT;
     case HLE_XFMT_F24S8: case HLE_XFMT_LIN_F24S8:
         *aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
@@ -194,7 +216,7 @@ static void destroy_now(HleVkSurf *s)
     if (s->cube_view) {
         T.vkDestroyImageView(g_hvk.dev, s->cube_view, NULL);
     }
-    for (unsigned i = 0; s->img && s->general && i < HLE_MAX_VK_SURF; i++) {
+    for (unsigned i = 0; s->img && s->general && i < g_surf_top; i++) {
         HleVkSurf *v = &g_surf[i];
         if (v->alive && v->d.parent == s->id && v->owner_img == s->img) {
             if (v->view) {                      /* last used before the owner was parked */
@@ -224,35 +246,31 @@ HleVkSurf *hle_surf_get(uint32_t id)
     if (!id) {
         return NULL;
     }
-    if (id < SURF_IDS) {
-        unsigned h = g_surf_hint[id];
-        if (h) {
-            return &g_surf[h - 1];
-        }
-        if (g_surf_miss[id] == g_surf_gen) {
-            return NULL;
-        }
+    const unsigned h = hle_idhint_get(&g_surf_hint, id);
+    if (h) {
+        return &g_surf[h - 1];
     }
-    for (unsigned i = 0; i < HLE_MAX_VK_SURF; i++) {
+    if (hle_idhint_missed(&g_surf_hint, id)) {
+        return NULL;
+    }
+    for (unsigned i = 0; i < g_surf_top; i++) {
         if (surf_live(&g_surf[i], id)) {
-            if (id < SURF_IDS) {
-                g_surf_hint[id] = i + 1;
-            }
+            hle_idhint_set(&g_surf_hint, id, i + 1);
             return &g_surf[i];
         }
     }
-    if (id < SURF_IDS) {
-        g_surf_miss[id] = g_surf_gen;
-    }
+    hle_idhint_miss(&g_surf_hint, id);
     return NULL;
 }
+
+static HleVkSurf *surf_new(const HleSurfDesc *d, uint32_t scale);
 
 HleVkSurf *hle_surf_define(const HleSurfDesc *d)
 {
     HleVkSurf *s = hle_surf_get(d->id);
     if (s && s->d.xfmt == d->xfmt && s->d.w == d->w && s->d.h == d->h &&
         s->d.parent == d->parent && s->d.levels == d->levels && s->d.faces == d->faces &&
-        s->d.level == d->level && s->d.face == d->face) {
+        s->d.level == d->level && s->d.face == d->face && s->d.native == d->native) {
         /* Same image identity. pa/pitch are READBACK metadata (Swap's Data
          * rotation and header re-resolution change them every frame), and the
          * role set by DEVICE_CREATE survives an OBJ_CREATE with role 0. */
@@ -269,16 +287,54 @@ HleVkSurf *hle_surf_define(const HleSurfDesc *d)
         s->destroy_after = HLE_SURF_PARKED;
         unhint(s);
     }
+    return surf_new(d, 0);
+}
+
+/* A depth buffer drawn with a view of a texture made at the render scale (a
+ * cube's face, a mipmapped texture's level) takes that view's scale. The view
+ * is at its texture's scale while a small depth buffer is at guest resolution
+ * (surf_scale), and a pass is only as large as the smaller of the two, so it
+ * covered a 1x corner of each face. Burnout Revenge draws its car's
+ * reflection cube each frame with a 128 x 128 depth buffer. At 6x only that
+ * corner of each 768 x 768 face took the race, and the car went on
+ * reflecting the garage the faces held from the car select screen, on any
+ * road (#388). The old image is parked as a redefinition's is. The new one
+ * starts empty, and its first pass reads it as cleared. */
+HleVkSurf *hle_surf_rescaled(HleVkSurf *s, uint32_t scale)
+{
+    if (!s || s->scale >= scale) {
+        return s;
+    }
+    const HleSurfDesc d = s->d;
+    HleVkSurf *n = surf_new(&d, scale);
+    if (!n) {
+        return s;
+    }
+    s->destroy_after = HLE_SURF_PARKED;
+    unhint(s);
+    static unsigned s_logged;
+    if (s_logged++ < 16) {
+        hle_log("xbased-hle-back", "surface %u: %ux%u fmt 0x%x at %ux, as the view it is drawn with (first 16 logged)",
+                d.id, d.w, d.h, d.xfmt, scale);
+    }
+    return n;
+}
+
+/* A new surface for d in a free slot, at scale (0: surf_scale's) */
+static HleVkSurf *surf_new(const HleSurfDesc *d, uint32_t scale)
+{
+    HleVkSurf *s;
     for (unsigned i = 0; i < HLE_MAX_VK_SURF; i++) {
         if (!g_surf[i].alive) {
             s = &g_surf[i];
+            g_surf_top = MAX(g_surf_top, i + 1);
             memset(s, 0, sizeof(*s));
             s->alive = true;
             s->id = d->id;
-            g_surf_gen++;                       /* remembered misses may now hit */
+            hle_idhint_made(&g_surf_hint);      /* remembered misses may now hit */
             s->d = *d;
             s->fmt = surf_format(d->xfmt, &s->aspect, &s->texel_bytes);
-            s->scale = surf_scale(d, s->aspect);
+            s->scale = scale ? scale : surf_scale(d, s->aspect);
             s->w = d->w * s->scale;
             s->h = d->h * s->scale;
             s->layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -319,7 +375,7 @@ HleVkSurf *hle_surf_define(const HleSurfDesc *d)
         /* what holds the table: live surfaces by size / format / kind */
         struct { uint32_t w, h, f, k, n; } hist[24];
         unsigned nh = 0, parked = 0;
-        for (unsigned i = 0; i < HLE_MAX_VK_SURF; i++) {
+        for (unsigned i = 0; i < g_surf_top; i++) {
             const HleVkSurf *q = &g_surf[i];
             parked += q->destroy_after != 0;
             uint32_t k = q->d.parent ? 2 : q->general ? 1 : 0;
@@ -393,6 +449,10 @@ bool hle_surf_ensure(HleVkSurf *s)
     if (s->fmt == VK_FORMAT_UNDEFINED || !s->d.w || !s->d.h) {
         return false;
     }
+    /* no image the device has no size for (a surface is up to 8192 a side, some devices' images 4096) */
+    if (s->w > g_hvk.props.limits.maxImageDimension2D || s->h > g_hvk.props.limits.maxImageDimension2D) {
+        return false;
+    }
     bool depth = !(s->aspect & VK_IMAGE_ASPECT_COLOR_BIT);
     VkImageCreateInfo ici = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
@@ -400,11 +460,12 @@ bool hle_surf_ensure(HleVkSurf *s)
         .format = s->fmt, .extent = { s->w, s->h, 1 }, .mipLevels = s->nlevels,
         .arrayLayers = s->nfaces, .samples = VK_SAMPLE_COUNT_1_BIT,
         .tiling = VK_IMAGE_TILING_OPTIMAL,
-        /* input attachments: colour for fbfetch, depth for EQUAL passes
-         * (vk/draw.c hle_draw_zeq) */
+        /* colour targets as input attachments too, for fbfetch, and in
+         * feedback loops (their own draws sample them: vk/draw.c) */
         .usage = (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
                         : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) |
-                 (g_hvk.caps.fbfetch ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0) |
+                 (g_hvk.caps.fbfetch && !depth ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0) |
+                 (g_hvk.caps.fbloop && !depth ? VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT : 0) |
                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                  VK_IMAGE_USAGE_SAMPLED_BIT,
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
@@ -456,9 +517,12 @@ void hle_surf_destroy_after(uint32_t id, uint64_t value)
     }
 }
 
+static HleRetireTab g_down_retire;      /* the scratch images let go (down_image) */
+static void down_gone(const HleRetired *e, void *ctx);
+
 void hle_surf_stamp_parked(uint64_t value)
 {
-    for (unsigned i = 0; i < HLE_MAX_VK_SURF; i++) {
+    for (unsigned i = 0; i < g_surf_top; i++) {
         if (g_surf[i].alive && g_surf[i].destroy_after == HLE_SURF_PARKED) {
             g_surf[i].destroy_after = value;
         }
@@ -468,11 +532,12 @@ void hle_surf_stamp_parked(uint64_t value)
             g_vretire[i].after = value;
         }
     }
+    hle_retire_stamp(&g_down_retire, value);
 }
 
 void hle_surf_reap(uint64_t completed)
 {
-    for (unsigned i = 0; i < HLE_MAX_VK_SURF; i++) {
+    for (unsigned i = 0; i < g_surf_top; i++) {
         HleVkSurf *s = &g_surf[i];
         if (s->alive && s->destroy_after && s->destroy_after != HLE_SURF_PARKED &&
             s->destroy_after <= completed) {
@@ -486,28 +551,64 @@ void hle_surf_reap(uint64_t completed)
             g_vretire[i].v = VK_NULL_HANDLE;
         }
     }
+    hle_retire_reap(&g_down_retire, completed, down_gone, NULL);
 }
 
 /* Guest-size scratch images that readbacks of scaled surfaces are blitted
- * down into: one per format and size, kept until the surfaces go. */
+ * down into, and uploads into a surface go through: one per format and
+ * size, the eight used last. A ninth takes the place of the one used
+ * longest ago, which goes once the timeline passes the work recorded with it
+ * (vk/retire.h). The first eight were kept until the surfaces went and a
+ * ninth format or size got none: every upload and scaled readback of that
+ * size was skipped from then on. A game uses a few; a program that walks
+ * through sizes and formats runs out (nxdk_pgraph_tests: its blend tests'
+ * targets never got the memory behind them). */
 #define HLE_MAX_DOWN 8
 static struct {
     VkImage img;
     VkDeviceMemory mem;
     VkFormat fmt;
     uint32_t w, h;
+    uint32_t used;                      /* g_down_tick when last asked for */
 } g_down[HLE_MAX_DOWN];
+static uint32_t g_down_tick;
+static HleRetireTab g_down_retire = { .max = 64 };
+
+static void down_gone(const HleRetired *e, void *ctx)
+{
+    (void)ctx;
+    T.vkDestroyImage(g_hvk.dev, (VkImage)(uintptr_t)e->h[0], NULL);
+    T.vkFreeMemory(g_hvk.dev, (VkDeviceMemory)(uintptr_t)e->h[1], NULL);
+}
+
+static void down_retire_full(HleRetireTab *t, void *ctx)
+{
+    (void)ctx;
+    hle_tl_wait(hle_tl_submitted());
+    hle_retire_reap(t, hle_tl_completed(), down_gone, NULL);
+}
 
 static VkImage down_image(VkFormat fmt, uint32_t w, uint32_t h)
 {
-    unsigned i = 0;
+    unsigned i = 0, old = 0;
     for (; i < HLE_MAX_DOWN && g_down[i].img; i++) {
         if (g_down[i].fmt == fmt && g_down[i].w == w && g_down[i].h == h) {
+            g_down[i].used = ++g_down_tick;
             return g_down[i].img;
+        }
+        if ((int32_t)(g_down[i].used - g_down[old].used) < 0) {
+            old = i;
         }
     }
     if (i == HLE_MAX_DOWN) {
-        return VK_NULL_HANDLE;
+        const HleRetired r = { .h = { (uint64_t)(uintptr_t)g_down[old].img,
+                                      (uint64_t)(uintptr_t)g_down[old].mem },
+                               .after = HLE_RETIRE_PARKED };
+        if (!hle_retire_put(&g_down_retire, &r, down_retire_full, NULL)) {
+            return VK_NULL_HANDLE;      /* (no memory for its entry: the eight stay) */
+        }
+        memset(&g_down[old], 0, sizeof(g_down[old]));
+        i = old;
     }
     VkImageCreateInfo ici = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
@@ -536,6 +637,7 @@ static VkImage down_image(VkFormat fmt, uint32_t w, uint32_t h)
     g_down[i].fmt = fmt;
     g_down[i].w = w;
     g_down[i].h = h;
+    g_down[i].used = ++g_down_tick;
     return img;
 }
 
@@ -592,11 +694,14 @@ void hle_surf_destroy_all(void)
         }
     }
     memset(g_down, 0, sizeof(g_down));
-    for (unsigned i = 0; i < HLE_MAX_VK_SURF; i++) {
+    hle_retire_stamp(&g_down_retire, 0);            /* (the device is idle: all of them) */
+    hle_retire_reap(&g_down_retire, HLE_RETIRE_PARKED - 1, down_gone, NULL);
+    for (unsigned i = 0; i < g_surf_top; i++) {
         if (g_surf[i].alive) {
             destroy_now(&g_surf[i]);
         }
     }
+    g_surf_top = 0;
     for (unsigned i = 0; i < HLE_MAX_VIEW_RETIRE; i++) {
         if (g_vretire[i].v) {
             T.vkDestroyImageView(g_hvk.dev, g_vretire[i].v, NULL);
@@ -647,9 +752,16 @@ static void general_use(VkCommandBuffer cb, HleVkSurf *s, VkImageLayout to)
         return;
     }
     o->rec_gen = g_rec_gen;
-    s->layout = VK_IMAGE_LAYOUT_GENERAL;
     if (o->layout == VK_IMAGE_LAYOUT_UNDEFINED) {
-        /* levels and faces never rendered read as zero, not stale memory */
+        /* levels and faces never rendered read as zero, not stale memory.
+         * Looked at before s is marked: s is the owner itself when its own
+         * levels are copied into (mips_of_targets) or it is sampled before
+         * any view drew, and marked first it never left UNDEFINED; its
+         * copies and samples went on in GENERAL over an image the GPU had
+         * never set up, whose texels a driver may read as anything (the
+         * validation layer's VUID-vkCmdDraw-None-09600). NBA Inside Drive
+         * 2004's crowd, mip levels the game draws of its spectators, came
+         * and went on an AMD card (#712). */
         barrier_range(cb, o->img, o->aspect, VK_IMAGE_LAYOUT_UNDEFINED,
                       VK_IMAGE_LAYOUT_GENERAL, 0, o->nlevels, 0, o->nfaces);
         VkImageSubresourceRange all = { o->aspect, 0, o->nlevels, 0, o->nfaces };
@@ -663,6 +775,7 @@ static void general_use(VkCommandBuffer cb, HleVkSurf *s, VkImageLayout to)
         o->layout = VK_IMAGE_LAYOUT_GENERAL;
         o->dirty = ~0ull;
     }
+    s->layout = VK_IMAGE_LAYOUT_GENERAL;
     uint32_t level = s->d.parent ? s->d.level : 0, face = s->d.parent ? s->d.face : 0;
     if (to == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
         to == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ||
@@ -676,6 +789,18 @@ static void general_use(VkCommandBuffer cb, HleVkSurf *s, VkImageLayout to)
                       VK_IMAGE_LAYOUT_GENERAL, 0, o->nlevels, 0, o->nfaces);
         o->dirty = 0;
     }
+}
+
+void hle_surf_level_dst(VkCommandBuffer cb, HleVkSurf *s, uint32_t level)
+{
+    hle_surf_transition(cb, s, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    if (!s->general || s->d.parent || !level || level >= s->nlevels) {
+        return;
+    }
+    /* (general_use took it as level 0's write) */
+    barrier_range(cb, s->img, s->aspect, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, level, 1, 0, 1);
+    s->dirty |= 1ull << sub_bit(s, level, 0);
+    s->rendered_levels = MAX(s->rendered_levels, level + 1);
 }
 
 void hle_surf_written(HleVkSurf *s)
@@ -694,6 +819,34 @@ void hle_surf_transition(VkCommandBuffer cb, HleVkSurf *s, VkImageLayout to)
     if (s->layout != to) {
         hle_img_barrier(cb, s->img, s->aspect, s->layout, to);
         s->layout = to;
+    } else if (to == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
+        /* a transfer after a transfer into it (a blit, then a copy over
+         * it): the second one's writes after the first one's. The layout
+         * stays, which made no barrier, and the two ran in either order
+         * (the synchronization validation's write after write). */
+        hle_img_barrier(cb, s->img, s->aspect, to, to);
+    } else if (to == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT) {
+        /* A pass whose draw samples the target it renders, after the last
+         * pass's draws and clears into it (in the layout all along, so only
+         * those wrote it): their writes seen by the stages' reads wherever
+         * they read (a barrier inside the pass orders a pixel's own only),
+         * the vertex work of the next pass not held back for them. */
+        VkImageMemoryBarrier2 b = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                             VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .oldLayout = to, .newLayout = to,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = s->img, .subresourceRange = { s->aspect, 0, 1, 0, 1 } };
+        VkDependencyInfo di = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b };
+        T.vkCmdPipelineBarrier2(cb, &di);
     }
 }
 
@@ -708,6 +861,11 @@ bool hle_surf_read_pending(HleVkSurf *s, uint32_t rt_id)
                                rt->d.parent ? rt->d.face : 0));
     }
     return d != 0;
+}
+
+bool hle_surf_l16(const HleVkSurf *s)
+{
+    return s->d.xfmt == HLE_XFMT_L16 || s->d.xfmt == HLE_XFMT_LIN_L16;
 }
 
 bool hle_surf_x_alpha(const HleVkSurf *s)
@@ -736,9 +894,20 @@ void hle_surf_sample_views(HleVkSurf *s, VkImageView *view, VkImageView *cube)
             .subresourceRange = { s->aspect & VK_IMAGE_ASPECT_COLOR_BIT ?
                                   VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_DEPTH_BIT,
                                   0, n, 0, 1 } };
-        if (s->fmt == VK_FORMAT_R8_UNORM || s->fmt == VK_FORMAT_R16_UNORM) {    /* L8, L16: (l, l, l, 1) */
+        if (s->fmt == VK_FORMAT_R8_UNORM) {    /* L8: (l, l, l, 1) */
             vci.components = (VkComponentMapping){
                 VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R,
+                VK_COMPONENT_SWIZZLE_ONE };
+        } else if (hle_surf_l16(s)) {
+            /* L16 (the NV2A's Y16), as its textures (draw.c tex_format): its
+             * two bytes as green (the high one) and blue, red and alpha 1.
+             * Midtown Madness 3's night lights read their depth from a
+             * buffer's halves so, the high byte through green and the low
+             * through blue, weighted 1 and 1/256: read as (l, l, l) the lights
+             * sat at the wrong depth, a car's headlight pool off to its side
+             * (#561) */
+            vci.components = (VkComponentMapping){
+                VK_COMPONENT_SWIZZLE_ONE, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_R,
                 VK_COMPONENT_SWIZZLE_ONE };
         } else if (s->fmt == VK_FORMAT_R8G8_UNORM) {    /* G8B8: (b, g, b, g), its texture map */
             vci.components = (VkComponentMapping){
@@ -769,7 +938,8 @@ void hle_surf_sample_views(HleVkSurf *s, VkImageView *view, VkImageView *cube)
  * Mercenaries copies its scene depth into a colour target and looks its sky
  * dome's fade up by that copy's bytes, sampled as A8B8G8R8 (DPNDNT_GB); read
  * in the target's own order, the lookup took the stencil byte for the
- * depth's and the sky stayed black. */
+ * depth's and the sky stayed black. An 8-bit target (B8) read as A8 gives its
+ * byte as alpha, white otherwise, and as AL8 in all four channels. */
 VkImageView hle_surf_order_view(HleVkSurf *s, uint32_t ord)
 {
     static const uint8_t k_byte[4][4] = {       /* ord: the texture's channel -> byte */
@@ -777,8 +947,11 @@ VkImageView hle_surf_order_view(HleVkSurf *s, uint32_t ord)
     static const VkComponentSwizzle k_chan[4] = {   /* byte -> the image's channel */
         VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_R,
         VK_COMPONENT_SWIZZLE_A };
-    if (!ord || ord > HLE_DRAW_ORD_RGBA || s->d.parent || !s->img || s->fmt != VK_FORMAT_B8G8R8A8_UNORM ||
-        !(s->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) {
+    const bool b8 = s->fmt == VK_FORMAT_R8_UNORM;   /* an 8-bit target: A8's or AL8's channels */
+    const bool xa = (ord & HLE_SURF_ORD_XA) && !b8; /* (its alpha 1) */
+    const uint32_t o = ord & ~HLE_SURF_ORD_XA;
+    if ((!o && !xa) || o > (b8 ? HLE_DRAW_ORD_AL8 : HLE_DRAW_ORD_RGBA) || s->d.parent || !s->img ||
+        (s->fmt != VK_FORMAT_B8G8R8A8_UNORM && !b8) || !(s->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) {
         return VK_NULL_HANDLE;
     }
     const uint32_t n = MAX(MIN(MAX(s->rendered_levels, 1u), s->nlevels), 1u);
@@ -789,9 +962,15 @@ VkImageView hle_surf_order_view(HleVkSurf *s, uint32_t ord)
     s->oview = VK_NULL_HANDLE;
     VkComponentSwizzle c[4];
     for (unsigned i = 0; i < 4; i++) {
-        c[i] = k_chan[k_byte[ord][i]];
+        c[i] = k_chan[k_byte[o][i]];
         if (c[i] == VK_COMPONENT_SWIZZLE_A && hle_surf_x_alpha(s)) {
             c[i] = VK_COMPONENT_SWIZZLE_ONE;    /* X8R8G8B8: alpha 1, as its own view */
+        }
+        if (xa && i == 3) {
+            c[i] = VK_COMPONENT_SWIZZLE_ONE;    /* the texture's format has none */
+        }
+        if (b8) {
+            c[i] = o == HLE_DRAW_ORD_A8 && i < 3 ? VK_COMPONENT_SWIZZLE_ONE : VK_COMPONENT_SWIZZLE_R;
         }
     }
     VkImageViewCreateInfo vci = {
@@ -806,6 +985,12 @@ VkImageView hle_surf_order_view(HleVkSurf *s, uint32_t ord)
     s->oview_ord = ord;
     s->oview_levels = n;
     s->oview_gen = ++g_view_gen;
+    static unsigned s_b8;
+    if (b8 && s_b8 < 8) {
+        s_b8++;
+        hle_log("xbased-hle-back", "surface %u: %ux%u 8-bit target read as %s (first 8 logged)", s->id, s->d.w,
+                s->d.h, o == HLE_DRAW_ORD_A8 ? "A8" : "AL8");
+    }
     return s->oview;
 }
 

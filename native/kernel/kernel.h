@@ -7,8 +7,7 @@
  * which reaches the core as a system op; the kernel reads the arguments for
  * the export's calling convention, runs the implementation and returns to the
  * caller as `ret` would. Data exports are variables in the same area. Until
- * a function is implemented, a call to it stops the guest and reports it
- * (the frontier).
+ * a function is implemented, a call to it stops the guest and reports it.
  */
 #ifndef NATIVE_KERNEL_KERNEL_H
 #define NATIVE_KERNEL_KERNEL_H
@@ -24,12 +23,15 @@ extern "C" {
 #endif
 
 #define NC_KERNEL_VA     0x80010000u
+#define NC_GDT_LIMIT     0x2Fu  /* the kernel's GDT: null, code 08, data 10, TSS 18, KPCR 20 and 28 */
 #define NC_KERNEL_PA     0x00010000u
 #define NC_KERNEL_SIZE   0x00040000u
-/* The top of RAM kept from boot: the GPU's instance memory (D3D's 20 KiB)
- * and the 64 KiB pad above it (kernel.c, MmClaimGpuInstanceMemory) */
+/* The top of RAM kept from boot: the GPU's instance memory (its 16 pages,
+ * as the console's kernel maps them; D3D's claim gives back the ones it
+ * leaves) and the 64 KiB pad above it (kernel.c, MmClaimGpuInstanceMemory) */
 #define NC_GPU_PAD       0x00010000u
-#define NC_GPU_TOP       (0x00005000u + NC_GPU_PAD)
+#define NC_GPU_INSTANCE  0x00010000u
+#define NC_GPU_TOP       (NC_GPU_INSTANCE + NC_GPU_PAD)
 #define NC_KCALL_VECTOR  0x3Fu
 /* In the KPCR's page, past its fields (guest code reads it at fs:): 1 while
  * DPCs are queued (timer.c), for the guest-code KfLowerIrql (kernel.c). */
@@ -45,6 +47,7 @@ extern "C" {
 #define NC_KORDINAL_SEH_NESTED    0x3F8u  /* the kernel's handler around a handler call */
 #define NC_KORDINAL_SEH_COLLIDED  0x3F7u  /* the same, during an unwind */
 #define NC_KORDINAL_APU_SPIN      0x3F5u  /* DirectSound waits on the GP DSP's mailbox (fixups.c) */
+#define NC_KORDINAL_FRAME_START   0x3F4u  /* Serious Sam begins a frame (fixups.c) */
 
 enum NcKAbi { NC_KABI_STDCALL, NC_KABI_FASTCALL, NC_KABI_CDECL, NC_KABI_DATA };
 
@@ -78,11 +81,17 @@ enum NcObType { NC_OB_THREAD, NC_OB_EVENT, NC_OB_SEMAPHORE, NC_OB_MUTANT, NC_OB_
                 NC_OB_DEVICE, NC_OB_SYMLINK, NC_OB_DIRECTORY, NC_OB_IOCOMPLETION, NC_OB_TYPES };
 
 #define NC_MAX_THREADS 128
-/* The Xbox kernel's handle table grows as it fills. Super Monkey Ball
- * Deluxe opens its disc's ~4100 files as it boots, most of them twice, and
- * keeps them open: at 4096 the rest failed, and a thread it created
- * suspended got no handle to be resumed by (its title movie never played). */
-#define NC_MAX_HANDLES 16384
+/* The Xbox kernel's handle table grows as it fills, and so does this one.
+ * Its first NC_HANDLES_FIXED slots are NcKernel's own (KERN keeps them);
+ * past them it grows a block at a time (ob.c, HNDL keeps those), up to
+ * NC_HANDLES_MAX. Super Monkey Ball Deluxe opens its disc's ~4100 files as
+ * it boots, most of them twice, and keeps them open: at 4096 the rest
+ * failed, and a thread it created suspended got no handle to be resumed by
+ * (its title movie never played). Battlestar Galactica makes an event each
+ * time it sets a pad's rumble and never closes it: some 1500 an hour of
+ * play, and at 16384 its rumble's wait failed and the game crashed (#717). */
+#define NC_HANDLES_FIXED 16384
+#define NC_HANDLES_MAX (1u << 20)       /* handles 4 to 0x3FFFFC; a block's 32 KiB as it's needed */
 #define NC_HANDLES_V1 4096              /* the table a KERN v1 state holds */
 #define NC_POOL_RANGES 8192
 
@@ -99,6 +108,10 @@ typedef struct NcWait {
     uint64_t deadline_ns;    /* host monotonic; 0: no timeout */
     uint32_t cs;             /* RTL_CRITICAL_SECTION the thread takes when woken, or 0 */
     bool alertable;          /* an APC ends it (STATUS_USER_APC) */
+    /* a frame latency hold (nc_ke_frame_take): not a kernel call's wait, so
+     * it ends without a status in EAX; a flip past flip_seq ends it */
+    bool hold;
+    uint32_t flip_seq;
 } NcWait;
 
 /* A queued APC (apc.c): a KAPC, or a bare normal routine with its arguments. */
@@ -179,6 +192,12 @@ typedef struct NcThread {
      * ends, a step a quantum. no_boost: KeSetDisableBoostThread's. */
     int boost;
     bool no_boost;
+    int8_t saturation;              /* KeSetBasePriorityThread's +-16: +1, -1, else 0 */
+    /* The IRQL a thread waits at when it waited at DISPATCH_LEVEL or above
+     * (KTHREAD WaitIrql): the KPCR's while it waits is the other threads'
+     * and the idle loop's, which runs the DPCs, and it gets this one back
+     * when it runs again. 0: a wait at PASSIVE or APC level. */
+    uint8_t wait_irql;
     NcCpuContext ctx;
 } NcThread;
 
@@ -208,6 +227,7 @@ struct NcKernel {
     uint32_t xbe_size;                    /* SizeOfImage */
     uint32_t game_region;                 /* from the XBE certificate: 1 NA, 2 JP, 4 elsewhere */
     uint32_t game_regions;                /* the certificate's: every region the disc plays in */
+    uint32_t title_id;                    /* the certificate's */
     uint32_t kprocess;                    /* the one KPROCESS, every thread's ApcState.Process */
     uint32_t tramp_va[NC_KORDINAL_MAX];
     uint32_t data_va[NC_KORDINAL_MAX];
@@ -218,6 +238,7 @@ struct NcKernel {
     uint32_t callout_return_va; /* return address of callout routines */
     uint32_t apc_return_va;    /* return address of APC routines */
     uint32_t idt_va;           /* the IDT SIDT reports: 256 interrupt gates */
+    uint32_t gdt_va, tss_va;   /* the GDT SGDT reports (NC_GDT_LIMIT) and its TSS */
     uint32_t trap_va;          /* every gate's handler until a title replaces it */
     uint32_t seh_return_va;    /* return address of exception handlers */
     uint32_t code_next;        /* kernel-area code allocator (nc_kernel_code_alloc) */
@@ -241,13 +262,14 @@ struct NcKernel {
     uint32_t pool_ex, pool_ob, pool_lost;   /* live ExAllocatePool bytes, object bytes,
                                                bytes a full free list dropped */
 
-    /* the handle table, stored as its first NC_HANDLES_V1 slots (handles)
-     * and, since KERN v2, the rest */
+    /* the handle table's first NC_HANDLES_FIXED slots, stored as its first
+     * NC_HANDLES_V1 (handles) and, since KERN v2, the rest; the slots past
+     * them are ob.c's (nc_ob_more_slot) */
     union {
-        NcHandle handle_table[NC_MAX_HANDLES];
+        NcHandle handle_table[NC_HANDLES_FIXED];
         struct {
             NcHandle handles[NC_HANDLES_V1];
-            NcHandle handles_more[NC_MAX_HANDLES - NC_HANDLES_V1];
+            NcHandle handles_more[NC_HANDLES_FIXED - NC_HANDLES_V1];
         };
     };
 
@@ -331,6 +353,9 @@ void nc_kernel_impl(NcKernel *k, const char *name, NcKFn fn);
 void nc_pool_init(NcKernel *k, uint32_t va, uint32_t len);
 uint32_t nc_pool_alloc(NcKernel *k, uint32_t size);
 void nc_pool_free(NcKernel *k, uint32_t va, uint32_t size);
+/* pool.c: the pool's pages with nothing in them back to RAM; bytes given. */
+uint32_t nc_pool_give_back(NcKernel *k);
+uint32_t nc_pool_spare_bytes(NcKernel *k);
 /* mm.c: physical memory held by contiguous allocations and by committed
  * virtual memory (bytes), and the number of contiguous blocks. */
 void nc_mm_usage(NcKernel *k, uint32_t *contig_bytes, uint32_t *virtual_bytes, unsigned *contig_blocks);
@@ -344,17 +369,37 @@ void nc_paging_flush(NcKernel *k);
 /* A guest access to va faulted (from the host fault handler): true if the
  * title's page tables map it (now applied; the access can run again). */
 bool nc_paging_fault(NcKernel *k, uint32_t va);
+/* The page tables' self-map at 0xC0000000, read from the guest mapping (at start). */
+void nc_paging_init(NcKernel *k);
 /* " ret ret ...": up to six return addresses up the guest's EBP frames. */
 void nc_kernel_frame_chain(NcKernel *k, NcFrame *f, char *buf, size_t len);
 
 /* Allocates an object (OBJECT_HEADER + zeroed body) and returns the body VA. */
 /* ObfDereferenceObject: an object no one holds any more is freed (ob.c). */
 void nc_ob_dereference(NcKernel *k, uint32_t object);
+void nc_ob_reference(NcKernel *k, uint32_t object);
+/* A thread's slot freed (ps.c): its object goes if nothing holds it. */
+void nc_ob_thread_gone(NcKernel *k, uint32_t ethread);
+/* A mutant got an owner (ke.c). */
+void nc_ob_mutant_owned(uint32_t mutant);
+/* A savestate loaded: the objects made before it aren't known. */
+void nc_ob_forget(void);
 uint32_t nc_ob_create(NcKernel *k, enum NcObType type, uint32_t body_size);
 uint32_t nc_ob_handle(NcKernel *k, uint32_t object, enum NcObType type);
+/* A thread's id (its ETHREAD's UniqueThread), a handle of the thread as the
+ * Xbox kernel's are, and its close as the thread ends (ob.c) */
+uint32_t nc_ob_thread_id(NcKernel *k, uint32_t ethread);
+void nc_ob_thread_id_close(NcKernel *k, uint32_t ethread, uint32_t id);
 uint32_t nc_ob_lookup(NcKernel *k, uint32_t handle, enum NcObType *type);
 bool nc_ob_close(NcKernel *k, uint32_t handle);
 void nc_ob_register(NcKernel *k);
+/* The handle table's slots past NcKernel's (ob.c), for its state (HNDL):
+ * how many there are, slot NC_HANDLES_FIXED + j (NULL past them), and the
+ * table set back to NcKernel's slots and `slots` more, all free (false: no
+ * memory for them, or more than NC_HANDLES_MAX in all; none past then). */
+uint32_t nc_ob_more_slots(void);
+NcHandle *nc_ob_more_slot(uint32_t j);
+bool nc_ob_more_reset(uint32_t slots);
 /* Named objects (ob.c): an OBJECT_ATTRIBUTES' name (its length; "" none),
  * a new object's name kept, and a create of a name that exists: true with
  * the status (OBJ_OPENIF: a handle to it, STATUS_OBJECT_NAME_EXISTS). */
@@ -365,6 +410,22 @@ void nc_ob_unname(NcKernel *k, uint32_t object);
 bool nc_ob_create_named(NcKernel *k, uint32_t attrs, const char *name, enum NcObType type, uint32_t handle_out,
                         uint32_t *status);
 
+/* Frame latency (hle_host_frame_wait): the vCPU thread asks for the
+ * running thread to wait until the next flip, taken at the next interrupt
+ * system op (nc_ke_frame_take); a flip (nc_ke_frame_flipped, any thread)
+ * ends the wait at the next look at the waits. */
+void nc_ke_frame_wait_request(NcKernel *k);
+void nc_ke_frame_take(NcKernel *k);
+void nc_ke_frame_flipped(void);
+/* the flips so far, the last one's time and now (the same clock) */
+uint32_t nc_ke_frame_flips(uint64_t *last_ns, uint64_t *now_ns);
+/* The running thread (its own code) waits as a frame latency hold does, for
+ * a flip past seq or max_ns, its registers kept: false if it can't wait */
+bool nc_ke_flip_hold(NcKernel *k, uint32_t seq, uint64_t max_ns);
+/* the holds so far that ended at their deadline, the flip they waited for
+ * not come (any thread) */
+uint32_t nc_ke_frame_holds_timed_out(void);
+
 void nc_ps_register(NcKernel *k);
 NcThread *nc_ps_thread_of(NcKernel *k, uint32_t ethread);
 /* Saves the running thread and loads the next ready one into the frame. */
@@ -374,7 +435,7 @@ void nc_ps_schedule(NcKernel *k, NcFrame *f);
 void nc_ps_slice_end(NcKernel *k, uint64_t now);
 /* The running thread gives way (Sleep(0), polling) to a ready thread of its
  * priority or above: rescheduled at the back of its priority's queue. */
-void nc_ps_yield(NcKernel *k);
+bool nc_ps_yield(NcKernel *k);   /* false: no other thread ready, no yield */
 /* debug (debug.xbased.ncresume=<id>): NtResumeThread on thread t<id> */
 void nc_ps_debug_resume(NcKernel *k, unsigned id);
 void nc_ps_terminate_current(NcKernel *k, uint32_t status);
@@ -388,6 +449,9 @@ NcThread *nc_ps_kernel_thread(NcKernel *k, uint32_t stack_size, int priority);
 /* After a state's load: a page over the stacks of threads from a state saved
  * before the FX save area (their frames sit nearer the top). */
 void nc_ps_old_stacks(NcKernel *k);
+/* RAM ran out: the pages over the stacks' tops given back (at least want bytes); what was freed */
+uint32_t nc_ps_over_give_back(NcKernel *k, uint32_t want);
+uint32_t nc_ps_over_bytes(NcKernel *k);
 
 /* Where a thread's frames begin: under its FX save area and TLS (its stack's
  * top in a state saved before the save area). */
@@ -441,8 +505,7 @@ void nc_kernel_set_video(int64_t flags, int av_pack);
  * 7 Korean, 8 Chinese (traditional), 9 Portuguese. Before the title starts;
  * any other value keeps the stored one. */
 void nc_kernel_set_language(int language);
-/* ... set for the game itself: kept on a disc whose folders seem to lack it
- * (otherwise such a disc plays in English) */
+/* ... set for the game itself (a console EEPROM made new doesn't take it) */
 void nc_kernel_set_language_fixed(bool fixed);
 /* ex.c: the console's audio setting (XC_AUDIO_FLAGS): stereo, or Dolby
  * Digital on (the games mix six channels). Before the title starts. */
@@ -452,18 +515,29 @@ void nc_kernel_set_audio(bool surround);
 void nc_kernel_set_pal60(bool on);
 
 /* The console's clock and time zone, before the title starts. ke.c: its
- * time at boot is the phone's (CLOCK_REALTIME) moved by offset_ms, the
- * distance the settings set it from the phone's (0: the phone's time); it
+ * time at boot is the computer's (CLOCK_REALTIME) moved by offset_ms, the
+ * distance the settings set it from the computer's (0: the computer's time); it
  * runs with the guest's time from there, and a savestate goes on from its
  * own. ex.c: the EEPROM's time zone, which XAPI's local time comes from: the
- * phone's offset from UTC, minutes east. */
+ * computer's offset from UTC, minutes east. */
 void nc_kernel_set_clock(int64_t offset_ms);
 void nc_kernel_set_time_zone(int minutes_east);
 void nc_kernel_apu_spin(NcKernel *k, NcFrame *f);
+void nc_kernel_frame_start(NcKernel *k, NcFrame *f);
 
 /* seh.c: RtlRaiseException and RtlUnwind, and their stubs. */
 void nc_seh_register(NcKernel *k);
 void nc_seh_stub(NcKernel *k, NcFrame *f, unsigned ordinal);
+/* An exception the processor raises in the title's code, to the thread's
+ * handlers (seh.c); false when there is none to take it. */
+bool nc_seh_fault(NcKernel *k, NcFrame *f, uint32_t code, uint32_t next_eip, unsigned nparams, uint32_t p0,
+                  uint32_t p1);
+#define NC_STATUS_ACCESS_VIOLATION        0xC0000005u
+#define NC_STATUS_ILLEGAL_INSTRUCTION     0xC000001Du
+#define NC_STATUS_ARRAY_BOUNDS_EXCEEDED   0xC000008Cu
+#define NC_STATUS_INTEGER_DIVIDE_BY_ZERO  0xC0000094u
+#define NC_STATUS_INTEGER_OVERFLOW        0xC0000095u
+#define NC_STATUS_BREAKPOINT              0x80000003u
 /* After the XBE is loaded: what the kernel exposes about the title. xbe_fd:
  * the XBE's host file when it isn't on the disc (else -1). */
 void nc_kernel_title_loaded(NcKernel *k, const struct NcDisc *disc, const struct NcDiscFile *xbe, int xbe_fd,
@@ -498,6 +572,8 @@ bool nc_kernel_launch_xbe(const uint8_t page[NC_LAUNCH_PAGE], char *out, size_t 
 /* After title_loaded on a relaunch: a contiguous page with page's contents
  * becomes LaunchDataPage. */
 void nc_kernel_launch_page_restore(NcKernel *k, const uint8_t page[NC_LAUNCH_PAGE]);
+/* a boot from the disc: the launch data page the titles that need one get (ex.c) */
+void nc_kernel_disc_boot_page(NcKernel *k);
 uint32_t nc_mm_contig_alloc(NcKernel *k, uint32_t size);
 
 /* ke.c: time, dispatcher objects and waits. */
@@ -515,6 +591,12 @@ void nc_ke_init_event(NcKernel *k, uint32_t event, unsigned type, bool signaled)
  * timeout); nc_ke_wake ends it with the call's status. */
 void nc_ke_block(NcKernel *k);
 void nc_ke_wake(NcKernel *k, NcThread *t, uint32_t status);
+/* Whether a waiting thread waits on object (an object freed meanwhile:
+ * ob.c release). */
+bool nc_ke_object_waited(NcKernel *k, uint32_t object);
+uint32_t nc_ke_mutant_owner(NcKernel *k, uint32_t mutant);
+/* A timer object out of the timer queue before its memory goes (ob.c). */
+void nc_timer_forget(NcKernel *k, uint32_t timer);
 
 /* FILE_OBJECT.Event (a KEVENT): what a wait on a file handle waits for, set
  * when an I/O on the file issued without an event of its own completes. */
@@ -545,8 +627,14 @@ unsigned nc_ke_held(uint64_t *out_ns, uint64_t *max_ns);
  * wait's deadline): later by the time the emulation was paused or held;
  * while the time stands still, as if it went on now. */
 uint64_t nc_ke_host_ns(uint64_t guest_ns);
-/* The activity paused or resumed (NativeCoreActivity): see nc_pause_set. */
+/* The front end paused or resumed the emulation: see nc_pause_set. */
 void nc_kernel_set_paused(NcKernel *k, bool on);
+#ifdef XBASED_DEVCTL
+/* (dev builds) the running thread's frame while the guest's CPU waits paused
+ * in a kernel entry (NULL: running, or paused idle with every thread switched
+ * out). */
+extern NcFrame *volatile g_nc_paused_frame;
+#endif
 /* The guest's CPU in a kernel entry: blocks while the emulation is paused,
  * its time (kernel and RDTSC) and the hitch monitor stopped meanwhile. */
 void nc_kernel_pause_point(NcKernel *k, NcFrame *f, bool idle);
@@ -594,6 +682,9 @@ unsigned nc_io_cache_partitions(void);
  * context the guest CPU starts from. */
 void nc_kstate_capture_frame(NcKernel *k, const NcFrame *f, bool idle);
 const NcCpuContext *nc_kstate_start_context(NcKernel *k);
+/* The title's own shape (16:9 or 4:3) from its presentation parameters in RAM
+ * (ex.c): at each display mode, and once a state has loaded */
+void nc_kernel_av_title_scan(NcKernel *k, NcFrame *f);
 /* Refreshes KeTickCount, KeInterruptTime and KeSystemTime. */
 void nc_ke_update_time(NcKernel *k);
 /* The same at a kernel entry, from the published time (no clock read) when
@@ -635,15 +726,17 @@ bool nc_xc_security_sector(NcKernel *k, uint8_t *d, uint32_t n);
 /* Where the hard disk's partitions live on the host (PartitionN under it). */
 void nc_io_set_hdd_root(const char *path);
 const char *nc_io_hdd_root(void);
+#ifdef XBASED_UWP
+/* the raw sectors' files (<hdd>/raw-partitionN.bin), kept open for the run,
+ * closed: before something else rewrites or removes them (a state's) */
+void nc_io_raw_forget(void);
+#endif
 /* A file on a hard disk partition ("\Device\Harddisk0\Partition2\xboxdash.xbe",
  * names matched as FATX does): its host path in out; false when the path
  * isn't on a partition or names no file. */
 bool nc_io_host_file(const char *xbox_path, char *out, size_t n);
 /* \??\D:, the directory the title was launched from (its XBE's). */
 void nc_io_set_launch_dir(const char *dir);
-/* Whether the disc has language folders, English's among them, and none for
- * XC_LANGUAGE lang next to it (Fable's Data\lang\English without Spanish). */
-bool nc_io_disc_lacks_language(const struct NcDisc *disc, int lang);
 /* Console timing: reads take the console's drives' time, their thread waiting
  * (io.c): mode 0 off, 1 a quarter of it, 2 all of it (devtime=). */
 void nc_io_set_device_time(int mode);
@@ -652,6 +745,8 @@ void nc_io_set_device_time(int mode);
 void nc_io_title_device_time(uint32_t title_id, const char *name);
 /* ... the mode a title gets by default (0: none of its own); name may be NULL */
 int nc_io_title_device_mode(uint32_t title_id, const char *name);
+/* Whether the title's disc is fast unless its own settings choose (io.c) */
+bool nc_io_title_disc_fast(uint32_t title_id);
 /* A file object's handle closed (ob.c). */
 void nc_io_close(NcKernel *k, uint32_t object);
 /* Completes the overlapped disc reads the reader thread finished (cheap when
@@ -713,21 +808,26 @@ void nc_kernel_stall_facts(const NcKernel *k, NcStallFacts *out);
  * title's in the IDT (Fable's pager), #PF goes to it as the CPU raises it
  * and true returns; otherwise the fault is the guest's crash. */
 bool nc_kernel_page_fault(NcKernel *k, NcFrame *f, uint32_t va, bool write);
+/* An exception (no error code) or software interrupt through an IDT gate the
+ * title hooked; false when the gate is the kernel's. */
+bool nc_kernel_trap(NcKernel *k, NcFrame *f, unsigned vector, uint32_t ret_eip);
 /* In a kernel call, before the kernel reads (or, write, fills) the guest
  * buffer [va, va+len) with host I/O, which fails rather than faults on a
  * page the guest doesn't have: such a page is paged in as for the kernel's
  * own access on the Xbox. The title's tables are walked; failing that, #PF
- * goes to the title's handler with the call's trampoline as the faulting
+ * goes to the title's handler (or, with none, an access violation to its
+ * exception handlers) with the call's trampoline as the faulting
  * instruction, so the call runs again once the page is in. False then: the
  * call returns at once, before any effect. */
 bool nc_kernel_resident(NcKernel *k, uint32_t va, uint32_t len, bool write);
-/* A kernel call can touch a page the title pages in itself, as the code it
- * stands for would have, faulting into the title's handler. When the title
- * has a page-fault handler of its own, the call runs in a fault scope: on
- * that fault, nc_kernel_call_fault (from the host fault handler) jumps out
- * of the call, which raises #PF at the guest instruction that entered it,
- * so it runs again once the page is in, as QEMU restarts a helper's guest
- * instruction. Otherwise nc_kernel_call_fault returns. */
+/* A kernel call can touch a page the title pages in or commits itself, as
+ * the code it stands for would have, faulting into the title's handler. The
+ * call runs in a fault scope: on that fault, nc_kernel_call_fault (from the
+ * host fault handler) jumps out of the call, which raises #PF (the title's
+ * page-fault handler) or else an access violation (its exception handlers)
+ * at the guest instruction that entered it, so it runs again once the page
+ * is in, as QEMU restarts a helper's guest instruction. Outside a call
+ * nc_kernel_call_fault returns. */
 void nc_kernel_call_fault(NcKernel *k, uint32_t va, bool write);
 
 /* x86mmio.c: device accesses from translated code without host faults. The

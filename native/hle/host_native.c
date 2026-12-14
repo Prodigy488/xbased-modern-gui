@@ -8,8 +8,10 @@
 #include "native/dev/dev.h"
 
 #include "hw/xbox/hle/host.h"
+#ifdef XBASED_UWP
+#include "native/compat/uwp/uwp.h"
+#endif
 
-#include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -17,6 +19,7 @@
 
 HleCpu nc_hle_regs;
 
+static NcKernel *g_k;
 static NcVm *g_vm;
 static NcCpu *g_cpu;
 static NcKernel *g_kernel;
@@ -25,6 +28,7 @@ static unsigned g_flushes;
 
 void nc_hle_host_init(NcKernel *k, NcVm *vm, NcCpu *cpu)
 {
+    g_k = k;
     g_vm = vm;
     g_cpu = cpu;
     g_kernel = k;
@@ -83,6 +87,23 @@ void hle_host_guest_hold(bool on)
     }
 }
 
+void hle_host_frame_wait(void)
+{
+    if (g_k && nc_irq_cpu_thread()) {
+        nc_ke_frame_wait_request(g_k);
+    }
+}
+
+void hle_host_frame_flipped(void)
+{
+    nc_ke_frame_flipped();
+}
+
+uint32_t hle_host_frame_holds_timed_out(void)
+{
+    return nc_ke_frame_holds_timed_out();
+}
+
 void hle_host_code_changed(void)
 {
     g_flush = true;
@@ -126,7 +147,7 @@ int hle_va_rw(uint32_t va, void *buf, size_t len, bool write)
         if (pa == UINT32_MAX || va >= 0xFD000000u) {
             return -1; /* unmapped, or a device window */
         }
-        if (pa < g_vm->ram_size) {
+        if (pa < g_vm->phys_end) {
             /* The RAM view, never protected; a write is a guest write. */
             if (write) {
                 memcpy(g_vm->phys + pa, b, n);
@@ -161,6 +182,15 @@ const char *hle_host_base_path(void)
     return path;
 }
 
+unsigned long long hle_host_mem_limit(void)
+{
+#ifdef XBASED_UWP
+    return uwp_mem_limit();
+#else
+    return 0;
+#endif
+}
+
 static int g_render_scale = 1;
 
 void nc_hle_set_render_scale(int scale)
@@ -185,6 +215,10 @@ int hle_host_anisotropy(void)
     return g_anisotropy;
 }
 
+#ifdef XBASED_UWP
+#include <windows.h>
+WINBASEAPI HMODULE WINAPI LoadPackagedLibrary(LPCWSTR lpwLibFileName, DWORD Reserved);
+#endif
 static int g_texpack = 8;       /* bit 3 (the upscaler beside the game, with bit 2) on unless texlive=0 */
 
 void nc_hle_set_texpack(int bits, bool on)
@@ -242,19 +276,33 @@ void nc_hle_set_vk_loader(void *gipa)
     g_custom_gipa = (PFN_vkGetInstanceProcAddr)gipa;
 }
 
+/* The system driver's entry point. */
 void *hle_host_vk_loader(void)
 {
     static PFN_vkGetInstanceProcAddr gipa;
-    if (g_custom_gipa) {
-        return (void *)g_custom_gipa;
-    }
-    if (!gipa) {
-        void *lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
-        gipa = lib ? (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr") : NULL;
-        if (!gipa) {
-            nc_log("xbased-native-hle", "no Vulkan loader: %s", dlerror());
+#ifdef XBASED_UWP
+    /* the Xbox: no Vulkan loader, the package's own driver (Mesa's Dozen,
+     * Vulkan on Direct3D 12) called as the loader would, through its ICD
+     * entry points */
+    static bool tried;
+    if (!tried) {
+        tried = true;
+        HMODULE m = LoadPackagedLibrary(L"vulkan_dzn.dll", 0);
+        if (!m) {
+            nc_log("xbased-native", "vk: vulkan_dzn.dll didn't load: %lu", GetLastError());
+            return NULL;
         }
+        typedef VkResult(VKAPI_PTR * NegotiateFn)(uint32_t *);
+        NegotiateFn neg = (NegotiateFn)(void *)GetProcAddress(m, "vk_icdNegotiateLoaderICDInterfaceVersion");
+        uint32_t ver = 5;
+        if (neg) {
+            neg(&ver);
+        }
+        gipa = (PFN_vkGetInstanceProcAddr)(void *)GetProcAddress(m, "vk_icdGetInstanceProcAddr");
+        nc_log("xbased-native", "vk: Dozen (vulkan_dzn.dll), ICD interface %u", ver);
     }
+#endif
+    /* (desktop: none here, volk finds the system's loader, vulkan-1.dll or libvulkan.so.1) */
     return (void *)gipa;
 }
 
@@ -264,8 +312,3 @@ void hle_host_gpu_lost(const char *why)
     nc_hle_set_fatal(NC_FATAL_GPU_LOST, why);
 }
 
-/* Disc reads aren't counted here. */
-bool hle_host_disc_stats(uint64_t *ops, uint64_t *bytes, uint64_t *ns)
-{
-    return false;
-}

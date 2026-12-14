@@ -27,6 +27,12 @@
 #define PAGE_NOACCESS  0x01u
 #define PAGE_READWRITE 0x04u
 
+/* PAGE_READONLY or PAGE_EXECUTE_READ, the cache bits aside: a store faults. */
+static bool prot_read_only(uint32_t protect)
+{
+    return (protect & 0xFFu) == 0x02u || (protect & 0xFFu) == 0x20u;
+}
+
 #define USER_LO   0x00010000u
 #define USER_HI   0x7FFE0000u
 #define VA_GRAIN  0x10000u
@@ -205,6 +211,41 @@ static uint32_t find_free(uint32_t size, bool top_down)
 
 static void decommit(NcKernel *k, uint32_t va, uint32_t size);
 
+/* The pages over the aligned blocks they took (their slack, contig_alloc)
+ * are free RAM on the console: the gaps alignment leaves between blocks,
+ * which its virtual memory takes when it has nothing else. They go back
+ * when RAM runs out (commit, ram_short, contig_alloc), the blocks last
+ * made first, and count as available (MmQueryStatistics). The Warriors at
+ * 720p makes some 200 blocks of 9 and 18 KiB, 16 KiB aligned, as a level
+ * loads: their slack held 250 KiB more than the console had in use, and
+ * its heap ran out with the level half loaded, a write to 0 (#622). */
+static uint32_t contig_slack_bytes(void)
+{
+    uint32_t n = 0;
+    for (unsigned i = 0; i < g_ncontig; i++) {
+        n += g_contig[i].slack;
+    }
+    return n;
+}
+
+static uint32_t contig_slack_give_back(NcKernel *k, uint32_t want)
+{
+    uint32_t given = 0;
+    for (unsigned i = g_ncontig; i-- > 0 && given < want;) {
+        Contig *c = &g_contig[i];
+        if (c->slack) {
+            nc_vm_free_phys(k->vm, (c->va & ~NC_CONTIG_WINDOW) + c->size, c->slack);
+            given += c->slack;
+            c->slack = 0;
+        }
+    }
+    static unsigned s_logged;
+    if (given && s_logged++ < 4) {
+        nc_log("xbased-native", "mm: RAM ran out: the %u KiB over aligned blocks given back", given >> 10);
+    }
+    return given;
+}
+
 /* All of it or none: a commit that runs out of physical memory gives back the
  * pages it got. BloodRayne 2 asks for 64 MiB, then half of it, and so on until
  * one fits: the first one's 54 MiB stayed committed, every smaller one failed
@@ -216,7 +257,31 @@ static bool commit(NcKernel *k, uint32_t va, uint32_t size, bool zero)
         want += nc_vm_phys(k->vm, p) == UINT32_MAX ? NC_PAGE : 0;
     }
     if (want > nc_vm_free_bytes(k->vm)) {
-        return false;
+        /* the pages only the emulation spends, when they make up what's
+         * missing: the pool's empty chunks, the slack over aligned blocks
+         * (contig_slack_give_back), then the pages over the threads' stacks
+         * (ps.c nc_ps_over_give_back). Crimson Skies commits 20 KiB
+         * after a mission's review with 12 free (more over its threads'
+         * stacks): refused, its allocator wrote to 0 and the game stopped on
+         * that screen (#578). Only then: a title sizing its heap by failures
+         * (64 MiB, then half...) would take them for commits refused anyway,
+         * the pool's to its heap and the reads past a stack's top they're
+         * there for (#316) faulting. */
+        const uint32_t free0 = nc_vm_free_bytes(k->vm);
+        if ((uint64_t)free0 + nc_pool_spare_bytes(k) + contig_slack_bytes() + nc_ps_over_bytes(k) < want) {
+            return false;
+        }
+        nc_pool_give_back(k);
+        if (want > nc_vm_free_bytes(k->vm)) {
+            contig_slack_give_back(k, want - nc_vm_free_bytes(k->vm));
+        }
+        const uint32_t free1 = nc_vm_free_bytes(k->vm);
+        if (want > free1) {
+            nc_ps_over_give_back(k, want - free1);
+        }
+        if (want > nc_vm_free_bytes(k->vm)) {
+            return false;
+        }
     }
     struct { uint32_t va, len; } *got = NULL;
     unsigned ngot = 0, cap = 0;
@@ -269,6 +334,17 @@ static bool commit(NcKernel *k, uint32_t va, uint32_t size, bool zero)
     return ok;
 }
 
+/* Memory given back held code that ran, perhaps (a module a title loaded
+ * itself): its translations go with it, or the next code put at the same
+ * address ran as the old one. The translator finds a range without code at
+ * a word per 64 pages. */
+static void code_gone(NcKernel *k, uint32_t va, uint32_t size)
+{
+    if (k->cpu && size) {
+        nc_cpu_invalidate(k->cpu, va, size);
+    }
+}
+
 /* One unmap (a syscall) per run of committed pages, then their physical
  * pages: Riddick decommits ~20k pages in a second or two while it loads, and
  * a syscall a page made 80-180 ms frames. */
@@ -286,6 +362,7 @@ static void decommit(NcKernel *k, uint32_t va, uint32_t size)
             continue;
         }
         nc_vm_unmap(k->vm, p, n * NC_PAGE);
+        code_gone(k, p, n * NC_PAGE);
         for (unsigned i = 0; i < n; i++) {
             nc_vm_free_phys(k->vm, pas[i] & ~(NC_PAGE - 1), NC_PAGE);
         }
@@ -302,6 +379,11 @@ static uint64_t NtAllocateVirtualMemory(NcKernel *k, NcFrame *f, const uint32_t 
     const uint32_t type = a[3];
     if (!size || !(type & (MEM_COMMIT | MEM_RESERVE))) {
         return NC_STATUS_INVALID_PARAMETER;
+    }
+    if (size > USER_HI - USER_LO || (base && (uint64_t)base + size > USER_HI)) {
+        /* past the space there is: the sums below wrapped to a region of
+         * no pages and the call "succeeded" */
+        return base ? 0xC0000018u : NC_STATUS_NO_MEMORY;
     }
 
     /* A commit at no address reserves the range too (VirtualAlloc(NULL, n, MEM_COMMIT)). */
@@ -343,6 +425,13 @@ static uint64_t NtAllocateVirtualMemory(NcKernel *k, NcFrame *f, const uint32_t 
             g_nregions--;   /* the reservation this call made goes with it */
         }
         return NC_STATUS_NO_MEMORY;
+    }
+    if (type & MEM_COMMIT) {
+        /* the pages get the protection asked for, those committed already as
+         * well: Rainbow Six: Lockdown commits a page of its swapped memory
+         * read-only, and again read-write as the title's store faults (the
+         * page written) */
+        nc_vm_guest_ro(k->vm, base, size, prot_read_only(a[4]));
     }
     nc_vm_wr32(k->vm, a[0], base);
     nc_vm_wr32(k->vm, a[2], size);
@@ -405,10 +494,12 @@ static uint64_t NtFreeVirtualMemory(NcKernel *k, NcFrame *f, const uint32_t *a)
     return NC_STATUS_SUCCESS;
 }
 
-/* NtProtectVirtualMemory(BaseAddress, RegionSize, NewProtect, OldProtect). Guest
- * memory is flat here (no access checks), so the protection is recorded for
- * NtQueryVirtualMemory and the old one returned; the range rounds out to pages
- * as the kernel's does (JSRF protects its own pages). The code translated from
+/* NtProtectVirtualMemory(BaseAddress, RegionSize, NewProtect, OldProtect). The
+ * protection is recorded for NtQueryVirtualMemory and the old one returned;
+ * outside the title's image a read-only one holds on the pages (a store
+ * faults to the title, nc_vm_guest_ro), the image's are left writable (the
+ * HLE's patches and cheats write there); the range rounds out to pages as
+ * the kernel's does (JSRF protects its own pages). The code translated from
  * the range goes: a title patching its code makes it writable, writes, and
  * sets the protection back, and the translations of the old bytes would run
  * on. Rainbow Six 3 points the C runtime's malloc, calloc and free at its own
@@ -419,6 +510,16 @@ static uint64_t NtProtectVirtualMemory(NcKernel *k, NcFrame *f, const uint32_t *
 {
     uint32_t base = nc_vm_rd32(k->vm, a[0]);
     const uint32_t end = nc_align_up(base + nc_vm_rd32(k->vm, a[1]), NC_PAGE);
+    /* A range past the end of the title's space (or of 4 GiB, above it) is
+     * refused and nothing changes, as the kernel's check of the size against
+     * the highest user address does. Hummer Badlands protects pages of its
+     * heap read-only as it loads a race, now and then with an end a page
+     * before the start (a size of 0xfffff000): taken as it wrapped, the rest
+     * of the heap went read-only, its next store there faulted and the
+     * loading screen stayed (#467). */
+    if ((uint64_t)base + nc_vm_rd32(k->vm, a[1]) > (base < USER_HI ? USER_HI : 0x100000000ull)) {
+        return NC_STATUS_INVALID_PARAMETER;
+    }
     base &= ~(NC_PAGE - 1);
     const uint32_t size = end - base;
     if (!size) {
@@ -433,6 +534,9 @@ static uint64_t NtProtectVirtualMemory(NcKernel *k, NcFrame *f, const uint32_t *
     const uint32_t old = r ? r->protect : PAGE_READWRITE;
     if (r && base == r->base && size == r->size) {
         r->protect = a[2];
+    }
+    if (r && !r->image) {
+        nc_vm_guest_ro(k->vm, base, size, prot_read_only(a[2]));
     }
     nc_vm_wr32(k->vm, a[0], base);
     nc_vm_wr32(k->vm, a[1], size);
@@ -454,6 +558,14 @@ static uint64_t NtQueryVirtualMemory(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
     const uint32_t va = a[0] & ~(NC_PAGE - 1);
     const uint32_t mbi = a[1];
+    if (va >= USER_HI) {
+        /* past the last address a region can start at: no answer, as the
+         * kernel gives none (STATUS_INVALID_PARAMETER). Each page up there
+         * was told free and the call succeeded: a walk of the address space
+         * by RegionSize, which ends at this failure on a console, went on
+         * to 4 GiB and round again. */
+        return NC_STATUS_INVALID_PARAMETER;
+    }
     Region *r = region_at(va);
     uint32_t info[7] = {va, 0, 0, 0, MEM_FREE, PAGE_NOACCESS, 0};
     if (!r) {
@@ -695,21 +807,137 @@ static void stale_restore(NcKernel *k)
     unlink(path);
 }
 
-static uint32_t contig_alloc(NcKernel *k, uint32_t size, uint32_t lo, uint32_t hi, uint32_t align,
-                             uint32_t protect, uint32_t ra)
+/* The highest window for a block in the pages an aligned block's alignment
+ * left above it (its slack, below the block above): pages the console's
+ * allocator leaves free there, and the next contiguous block it finds room
+ * for takes them (contig_alloc claims them so that virtual memory doesn't).
+ * Maximum Chase's D3D frame buffers (64 KiB aligned) leave 8 KiB under its
+ * push buffer, where XAPI's USB pool (8 KiB) goes; placed below them
+ * instead, the 1 MiB the title reads into its 700 KiB sound buffer as a
+ * stage begins (its cache's copy of a 611 KiB file, padded to its 512 KiB
+ * chunks) ran over the pool's endpoints, the gamepad's control endpoint a
+ * packet size of 0, and its first rumble divided by zero. The window's
+ * start in pa (UINT32_MAX: none), the pages above it in that slack (the new
+ * block's own) in rest. */
+static uint32_t slack_window(uint32_t size, uint32_t lo, uint32_t hi, uint32_t align, uint32_t *rest)
 {
-    size = nc_align_up(size ? size : 1, NC_PAGE);
-    /* The top of RAM, virtual pages moved out of the way (vm.c), then the
-     * window needing the fewest moves; neither when there are fewer free
-     * pages than asked for. */
-    uint32_t pa = UINT32_MAX, moved = 0;
+    const uint32_t a = align > NC_PAGE ? align : NC_PAGE;
+    int best = -1;
+    uint32_t best_pa = 0;
+    for (unsigned i = 0; i < g_ncontig; i++) {
+        const Contig *c = &g_contig[i];
+        const uint32_t w0 = (c->va & ~NC_CONTIG_WINDOW) + c->size, w1 = w0 + c->slack;
+        const uint32_t top = hi && hi < w1 ? hi : w1;
+        if (c->slack < size || top < w0 + size) {
+            continue;
+        }
+        const uint32_t pa = (top - size) & ~(a - 1);
+        if (pa >= w0 && pa >= lo && (best < 0 || pa > best_pa)) {
+            best = (int)i;
+            best_pa = pa;
+        }
+    }
+    if (best < 0) {
+        return UINT32_MAX;
+    }
+    Contig *c = &g_contig[best];
+    const uint32_t w0 = (c->va & ~NC_CONTIG_WINDOW) + c->size, w1 = w0 + c->slack;
+    c->slack = best_pa - w0;
+    *rest = w1 - (best_pa + size);
+    return best_pa;
+}
+
+/* The top of RAM, virtual pages moved out of the way (vm.c), then the window
+ * needing the fewest moves; neither when there are fewer free pages than
+ * asked for. */
+static uint32_t contig_place(NcKernel *k, uint32_t size, uint32_t lo, uint32_t hi, uint32_t align,
+                             uint32_t *moved)
+{
+    if (nc_vm_free_bytes(k->vm) < size) {
+        return UINT32_MAX;
+    }
+    uint32_t pa = nc_vm_alloc_phys_top(k->vm, size, lo, hi, align, moved);
+    if (pa == UINT32_MAX && g_ncontig < MAX_CONTIG) {
+        pa = nc_vm_alloc_phys_compact(k->vm, size, lo, hi, align, moved);
+    }
+    if (pa == UINT32_MAX && g_ncontig < MAX_CONTIG) {
+        /* the last resort: pages whose address went out moved too (vm.h),
+         * and the file reads and writes in flight completed first, their
+         * buffers' pages locked meanwhile (io.c pin_buffer): Project Gotham
+         * Racing copies a city to its cache as it asks for the city's
+         * 22.6 MiB, the copy's buffers in the way (#239) */
+        pa = nc_vm_alloc_phys_compact_known(k->vm, size, lo, hi, align, moved);
+        if (pa == UINT32_MAX && !nc_io_state_drain(k, 2000000000ull)) {
+            pa = nc_vm_alloc_phys_compact_known(k->vm, size, lo, hi, align, moved);
+        }
+        if (pa != UINT32_MAX) {
+            nc_log("xbased-native", "mm: contiguous allocation of %u KiB at %08x only with pages whose address "
+                   "went out moved (%u pages relocated)", size >> 10, pa, *moved);
+        }
+    }
+    return pa;
+}
+
+/* No window of RAM for the block, but one where only the kernel pool's
+ * pages stand: the block in the hidden memory (vm.c nc_vm_shadow_open), as
+ * much RAM held for it (its pages marked, as the block's own are), so that
+ * what the title sees free is what the console's block would leave. The
+ * console's pool is never there (its pages come from the bottom of RAM);
+ * a block that fails for any other reason fails as before. */
+static uint32_t hidden_place(NcKernel *k, uint32_t size, uint32_t lo, uint32_t hi, uint32_t align)
+{
+    NcVm *vm = k->vm;
+    if (!vm->shadow_size || nc_vm_free_bytes(vm) < size) {
+        return UINT32_MAX;              /* (a title sizing its heap by failures fails here, quickly) */
+    }
+    const uint8_t mark = nc_vm_free_mark(vm);
+    uint32_t pool = 0;
+    const uint32_t win = mark ? nc_vm_hold_for_pool(vm, size, lo, hi, align, mark, &pool) : UINT32_MAX;
+    if (win == UINT32_MAX) {
+        return UINT32_MAX;
+    }
+    const uint32_t pa = nc_vm_shadow_open(vm) ? nc_vm_shadow_alloc(vm, size, align, mark) : UINT32_MAX;
+    if (pa == UINT32_MAX) {
+        nc_vm_release_mark(vm, mark);
+        return UINT32_MAX;
+    }
+    nc_log("xbased-native", "mm: contiguous allocation of %u KiB: no window but for %u kernel pool pages in the "
+           "one at %08x; the block in the hidden memory at %08x, as much RAM held for it", size >> 10, pool, win, pa);
+    return pa;
+}
+
+static uint32_t contig_alloc(NcKernel *k, uint32_t size, uint32_t lo, uint32_t hi, uint32_t align,
+                             uint32_t protect, uint32_t ra, bool high_ok)
+{
+    /* more than the console has: the failure the sizes below end in (and
+     * past 0xFFFFF000 the rounding wrapped to nothing, which "succeeded") */
+    size = size > k->vm->ram_size ? k->vm->ram_size + NC_PAGE : nc_align_up(size ? size : 1, NC_PAGE);
+    uint32_t pa = UINT32_MAX, moved = 0, rest = 0;
     static unsigned s_failed;           /* failures since the last success (reports below) */
-    if (nc_vm_free_bytes(k->vm) >= size) {
-        pa = nc_vm_alloc_phys_top(k->vm, size, lo, hi, align, &moved);
+    if (g_ncontig < MAX_CONTIG && size <= k->vm->ram_size) {
+        pa = slack_window(size, lo, hi, align, &rest);
     }
-    if (pa == UINT32_MAX && g_ncontig < MAX_CONTIG && nc_vm_free_bytes(k->vm) >= size) {
-        pa = nc_vm_alloc_phys_compact(k->vm, size, lo, hi, align, &moved);
+    const bool in_slack = pa != UINT32_MAX;
+    if (!in_slack) {
+        pa = contig_place(k, size, lo, hi, align, &moved);
     }
+    /* No window: the kernel pool's pages with nothing left in them go back
+     * to RAM, and the search runs again. Armed and Dangerous asks for
+     * 40 MiB as its second level loads, with 49.4 MiB free: its first
+     * level's blocks had filled RAM down to 0x24cd000, the pool grew by a
+     * 64 KiB chunk just under them, and once they were freed the chunk,
+     * empty, stood in every window of that size: the call failed and the
+     * title showed its dirty disc screen (#245). */
+    if (pa == UINT32_MAX && g_ncontig < MAX_CONTIG && size <= k->vm->ram_size && nc_pool_give_back(k)) {
+        pa = contig_place(k, size, lo, hi, align, &moved);
+    }
+    /* the slack over the other blocks, when the block fits in RAM with it */
+    if (pa == UINT32_MAX && g_ncontig < MAX_CONTIG && size <= k->vm->ram_size &&
+        (uint64_t)nc_vm_free_bytes(k->vm) + contig_slack_bytes() >= size && contig_slack_give_back(k, UINT32_MAX)) {
+        pa = contig_place(k, size, lo, hi, align, &moved);
+    }
+    const bool hidden = pa == UINT32_MAX && high_ok && g_ncontig < MAX_CONTIG && size <= k->vm->ram_size &&
+                        (pa = hidden_place(k, size, lo, hi, align)) != UINT32_MAX;
     if (pa != UINT32_MAX && moved) {
         static unsigned s_moves;
         const unsigned n = ++s_moves;
@@ -741,7 +969,11 @@ static uint32_t contig_alloc(NcKernel *k, uint32_t size, uint32_t lo, uint32_t h
         return 0;
     }
     s_failed = 0;
-    stale_fill(k, pa, size);
+    if (hidden) {
+        memset(k->vm->phys + pa, 0, size);      /* (no stale bytes past RAM) */
+    } else {
+        stale_fill(k, pa, size);
+    }
     /* An aligned block below another leaves the pages its alignment skipped
      * free between them, and virtual memory takes the highest free pages:
      * the block takes them too. On the console the blocks pack: what runs
@@ -750,9 +982,9 @@ static uint32_t contig_alloc(NcKernel *k, uint32_t size, uint32_t lo, uint32_t h
      * 80 KiB past the end; in push-buffer mode D3D's frame buffers (16 KiB
      * aligned) sat 8 KiB below its push buffer, the title's heap took those
      * pages, and the front end died on a null buffer at car select. */
-    uint32_t slack = 0;
+    uint32_t slack = in_slack ? rest : 0;     /* (another block's slack: claimed already) */
     const uint32_t top = pa + size;
-    while (align > NC_PAGE && slack + NC_PAGE < align && top + slack < k->vm->ram_size &&
+    while (!in_slack && align > NC_PAGE && slack + NC_PAGE < align && top + slack < k->vm->ram_size &&
            nc_vm_claim_phys(k->vm, top + slack, NC_PAGE)) {
         slack += NC_PAGE;
     }
@@ -786,7 +1018,23 @@ static void contig_free(NcKernel *k, uint32_t va, uint32_t ra)
 {
     Contig *c = contig_at(va);
     if (c) {
-        nc_vm_free_phys(k->vm, va & ~NC_CONTIG_WINDOW, c->size + c->slack);
+        code_gone(k, va, c->size + c->slack);
+        /* a block in the slack of the one below it: its pages back in that
+         * slack (still claimed, slack_window), else free */
+        Contig *below = NULL;
+        for (unsigned i = 0; i < g_ncontig; i++) {
+            if (&g_contig[i] != c && g_contig[i].slack && g_contig[i].va + g_contig[i].size + g_contig[i].slack == va) {
+                below = &g_contig[i];
+            }
+        }
+        const uint32_t pa = va & ~NC_CONTIG_WINDOW;
+        if (k->vm->shadow_size && pa >= k->vm->shadow_base && pa < k->vm->phys_end) {
+            nc_vm_release_mark(k->vm, k->vm->page_used[pa / NC_PAGE]);     /* hidden_place's: it and its RAM */
+        } else if (below) {
+            below->slack += c->size + c->slack;
+        } else {
+            nc_vm_free_phys(k->vm, pa, c->size + c->slack);
+        }
         *c = g_contig[--g_ncontig];
     } else if (va) {
         static unsigned s_logged; /* a free that matches no block keeps its memory */
@@ -812,14 +1060,14 @@ uint32_t nc_mm_contig_free_callers(NcKernel *k, uint32_t lo, uint32_t hi)
 
 uint32_t nc_mm_contig_alloc(NcKernel *k, uint32_t size)
 {
-    return contig_alloc(k, size, 0, 0, NC_PAGE, PAGE_READWRITE, 0);
+    return contig_alloc(k, size, 0, 0, NC_PAGE, PAGE_READWRITE, 0, false);
 }
 
 /* MmAllocateContiguousMemory(NumberOfBytes): read-write (the kernel's Ex
  * with PAGE_READWRITE) */
 static uint64_t MmAllocateContiguousMemory(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
-    return contig_alloc(k, a[0], 0, 0, NC_PAGE, PAGE_READWRITE, caller_of(k, f));
+    return contig_alloc(k, a[0], 0, 0, NC_PAGE, PAGE_READWRITE, caller_of(k, f), true);
 }
 
 /* MmAllocateContiguousMemoryEx(NumberOfBytes, LowestAcceptableAddress,
@@ -835,7 +1083,10 @@ static uint64_t MmAllocateContiguousMemory(NcKernel *k, NcFrame *f, const uint32
 static uint64_t MmAllocateContiguousMemoryEx(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
     uint32_t hi = a[2] >= k->vm->ram_size - 1 ? 0 : (a[2] | (NC_PAGE - 1)) + 1;
-    return contig_alloc(k, a[0], a[1], hi, a[3] ? a[3] : NC_PAGE, a[4], caller_of(k, f));
+    /* (the hidden memory only for a block the title takes anywhere: past
+     * RAM's end and the hidden memory's too) */
+    const bool high_ok = (uint64_t)a[2] + 1 >= nc_vm_backing(k->vm);
+    return contig_alloc(k, a[0], a[1], hi, a[3] ? a[3] : NC_PAGE, a[4], caller_of(k, f), high_ok);
 }
 
 /* MmFreeContiguousMemory(BaseAddress) */
@@ -848,7 +1099,7 @@ static uint64_t MmFreeContiguousMemory(NcKernel *k, NcFrame *f, const uint32_t *
 /* MmAllocateSystemMemory(NumberOfBytes, Protect) */
 static uint64_t MmAllocateSystemMemory(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
-    return contig_alloc(k, a[0], 0, 0, NC_PAGE, a[1], caller_of(k, f));
+    return contig_alloc(k, a[0], 0, 0, NC_PAGE, a[1], caller_of(k, f), false);
 }
 
 /* MmFreeSystemMemory(BaseAddress, NumberOfBytes) -> pages freed */
@@ -889,18 +1140,30 @@ static uint64_t MmIsAddressValid(NcKernel *k, NcFrame *f, const uint32_t *a)
 }
 
 /* MmLockUnlockBufferPages(BaseAddress, NumberOfBytes, UnlockPages): locked
- * pages (DMA) are never relocated. */
+ * pages (DMA) are never relocated; one that still could goes to the bottom
+ * of RAM first (vm.h nc_vm_settle_low). */
 static uint64_t MmLockUnlockBufferPages(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
     if (!a[1]) {
         return 0;
     }
+    const bool unlock = a[2] & 0xFF;
     const uint64_t end = (uint64_t)a[0] + a[1];
     for (uint64_t va = a[0] & ~(NC_PAGE - 1); va < end; va += NC_PAGE) {
-        const uint32_t pa = nc_vm_phys(k->vm, (uint32_t)va);
-        if (pa != UINT32_MAX) {
-            nc_vm_pin(k->vm, pa, false, a[2] & 0xFF ? -1 : 1);
+        uint32_t pa = nc_vm_phys(k->vm, (uint32_t)va);
+        if (pa == UINT32_MAX) {
+            continue;
         }
+        if (!unlock) {
+            const uint32_t to = nc_vm_settle_low(k->vm, pa);
+            static unsigned s_moved;
+            if (to != pa && s_moved++ < 4) {
+                nc_log("xbased-native", "mm: page of %08x locked at %08x, moved down from %08x first", (uint32_t)va,
+                       to, pa);
+            }
+            pa = to;
+        }
+        nc_vm_pin(k->vm, pa, false, unlock ? -1 : 1);
     }
     return 0;
 }
@@ -1040,8 +1303,8 @@ uint32_t nc_mm_keep_restore(NcKernel *k)
         }
         const uint32_t va = rec[0], len = rec[1], pa = va & ~NC_CONTIG_WINDOW;
         const uint32_t size = nc_align_up(len ? len : 1, NC_PAGE);
-        const bool fits = (va & NC_CONTIG_WINDOW) && pa < k->vm->ram_size && size <= k->vm->ram_size - pa &&
-                          g_ncontig < MAX_CONTIG;
+        const bool fits = (va & NC_CONTIG_WINDOW) && pa < k->vm->ram_size && len <= k->vm->ram_size &&
+                          size <= k->vm->ram_size - pa && g_ncontig < MAX_CONTIG;
         if (!fits || !nc_vm_claim_phys(k->vm, pa, size) || fread(k->vm->ram + pa, 1, len, fp) != len) {
             nc_log("xbased-native-mm", "kept memory %08x+%u: not restored", va, len);
             if (fits) {
@@ -1097,31 +1360,53 @@ static uint64_t MmSetAddressProtect(NcKernel *k, NcFrame *f, const uint32_t *a)
     return 0;
 }
 
+/* The GPU's instance memory pages in [pa, pa + len) D3D left back to RAM:
+ * the ones still kept from boot, no block's nor mapped (a state saved before
+ * D3D started by a build that kept only D3D's part may have them in use). */
+static void gpu_instance_give_back(NcKernel *k, uint32_t pa, uint32_t len)
+{
+    NcVm *vm = k->vm;
+    uint32_t back = 0;
+    for (uint32_t p = pa; p < pa + len; p += NC_PAGE) {
+        const uint32_t va = vm->rmap[p / NC_PAGE];
+        if (vm->page_used[p / NC_PAGE] == 1 && !contig_holding(NC_CONTIG_WINDOW | p) &&
+            !(va && vm->pte[va / NC_PAGE] == (p | NC_PTE_VALID))) {
+            nc_vm_free_phys(vm, p, NC_PAGE);
+            back += NC_PAGE;
+        }
+    }
+    nc_log("xbased-native", "mm: the GPU's instance memory: %u KiB at %08x back to RAM", back >> 10, pa);
+}
+
 /* MmClaimGpuInstanceMemory(NumberOfBytes, NumberOfPaddingBytes): the GPU's
  * instance memory sits at the top of RAM below a 64 KiB pad; the result is
- * the end of that block. */
+ * the end of that block. Its pages below the size claimed go back to RAM, as
+ * the console's kernel frees them (MAXULONG: the end asked for only). */
 static uint64_t MmClaimGpuInstanceMemory(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
     const uint32_t pad = NC_GPU_PAD;
     if (a[1]) {
         nc_vm_wr32(k->vm, a[1], pad);
     }
-    if (!g_gpu_instance_end) {
+    if (!g_gpu_instance_end && a[0] != UINT32_MAX) {
         g_gpu_instance_end = k->vm->ram_size - pad;
-        /* kept from boot (NC_GPU_TOP, kernel.c): only a larger block's rest */
+        /* kept from boot (NC_GPU_TOP, kernel.c): the rest freed, or a
+         * larger block's claimed */
         const uint32_t size = nc_align_up(a[0], NC_PAGE), kept = NC_GPU_TOP - pad;
         if (size > kept) {
             nc_vm_claim_phys(k->vm, g_gpu_instance_end - size, size - kept);
+        } else if (size < kept) {
+            gpu_instance_give_back(k, g_gpu_instance_end - kept, kept - size);
         }
     }
-    return NC_CONTIG_WINDOW | g_gpu_instance_end;
+    return NC_CONTIG_WINDOW | (k->vm->ram_size - pad);
 }
 
 /* MmMapIoSpace(PhysicalAddress, NumberOfBytes, ProtectType): device windows
  * keep their addresses; RAM is reached through the contiguous window. */
 static uint64_t MmMapIoSpace(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
-    return a[0] < k->vm->ram_size ? (NC_CONTIG_WINDOW | a[0]) : a[0];
+    return a[0] < k->vm->phys_end ? (NC_CONTIG_WINDOW | a[0]) : a[0];
 }
 
 /* MmCreateKernelStack(NumberOfBytes, DebuggerThread) -> top of the new stack */
@@ -1170,7 +1455,8 @@ static uint64_t MmQueryStatistics(NcKernel *k, NcFrame *f, const uint32_t *a)
             }
         }
     }
-    const uint32_t avail = total - used;
+    /* (the slack over aligned blocks: free on the console) */
+    const uint32_t avail = total - used + contig_slack_bytes() / NC_PAGE;
     {
         static unsigned said;
         if (said++ < 12) {
@@ -1183,8 +1469,24 @@ static uint64_t MmQueryStatistics(NcKernel *k, NcFrame *f, const uint32_t *a)
     return NC_STATUS_SUCCESS;
 }
 
+/* No page of RAM is free (vm.c nc_vm_short_hook): the slack over aligned
+ * blocks goes back (contig_slack_give_back), then the pages mapped over the
+ * threads' stack tops (kernel/ps.c nc_ps_over_give_back). */
+static NcKernel *g_short_k;
+static uint32_t ram_short(NcVm *vm, uint32_t want)
+{
+    (void)vm;
+    if (!g_short_k) {
+        return 0;
+    }
+    const uint32_t given = contig_slack_give_back(g_short_k, want);
+    return given >= want ? given : given + nc_ps_over_give_back(g_short_k, want - given);
+}
+
 void nc_mm_register(NcKernel *k)
 {
+    g_short_k = k;
+    nc_vm_short_hook = ram_short;
     nc_kernel_impl(k, "NtAllocateVirtualMemory", NtAllocateVirtualMemory);
     nc_kernel_impl(k, "NtFreeVirtualMemory", NtFreeVirtualMemory);
     nc_kernel_impl(k, "NtQueryVirtualMemory", NtQueryVirtualMemory);
@@ -1214,20 +1516,60 @@ void nc_mm_register(NcKernel *k)
 
 typedef struct NcMmState {
     uint32_t nregions, ncontig, nkept, gpu_instance_end;
+    uint32_t nro; /* runs of pages the title made read-only (v3) */
 } NcMmState;
+
+/* A run of pages the title made read-only (nc_vm_guest_ro). */
+typedef struct RoRun {
+    uint32_t va, len;
+} RoRun;
 
 #define NC_DEF_SECTION MM
 #define NC_DEF_FILE "native/state/mm.def"
 #include "native/state/def.h"
 #include "native/state/sections.h"
 
+/* The read-only runs of the regions outside the image, into ro (NULL: only counted). */
+static uint32_t ro_runs(const NcVm *vm, RoRun *ro)
+{
+    uint32_t n = 0, end = 0;
+    for (unsigned i = 0; i < g_nregions; i++) {
+        const Region *r = &g_regions[i];
+        for (uint32_t p = r->base; !r->image && p - r->base < r->size; p += NC_PAGE) {
+            if (!nc_vm_guest_ro_has(vm, p)) {
+                continue;
+            }
+            if (n && end == p) {
+                if (ro) {
+                    ro[n - 1].len += NC_PAGE;
+                }
+            } else {
+                if (ro) {
+                    ro[n] = (RoRun){p, NC_PAGE};
+                }
+                n++;
+            }
+            end = p + NC_PAGE;
+        }
+    }
+    return n;
+}
+
 bool nc_mm_state_save(NcBuf *b)
 {
-    const NcMmState st = {g_nregions, g_ncontig, g_nkept, g_gpu_instance_end};
+    const NcVm *vm = nc_state_kernel()->vm;
+    NcMmState st = {g_nregions, g_ncontig, g_nkept, g_gpu_instance_end, ro_runs(vm, NULL)};
+    RoRun *ro = st.nro ? calloc(st.nro, sizeof(*ro)) : NULL;
+    if (st.nro && !ro) {
+        return false;
+    }
+    st.nro = ro ? ro_runs(vm, ro) : 0;
     nc_rec_put(b, &nc_rec_NcMmState, &st);
     nc_recs_put(b, &nc_rec_Region, g_regions, sizeof(g_regions[0]), g_nregions);
     nc_recs_put(b, &nc_rec_Contig, g_contig, sizeof(g_contig[0]), g_ncontig);
     nc_recs_put(b, &nc_rec_KeptRange, g_kept, sizeof(g_kept[0]), g_nkept);
+    nc_recs_put(b, &nc_rec_RoRun, ro, sizeof(RoRun), st.nro);
+    free(ro);
     return true;
 }
 
@@ -1248,5 +1590,21 @@ bool nc_mm_state_load(NcRd *r, unsigned v)
     g_ncontig = st.ncontig;
     g_nkept = st.nkept;
     g_gpu_instance_end = st.gpu_instance_end;
+    /* the pages the title made read-only, over the VM section's pages (loaded
+     * before); the session's own go first */
+    NcVm *vm = nc_state_kernel()->vm;
+    nc_vm_guest_ro(vm, 0, NC_CONTIG_WINDOW, false);
+    uint32_t pages = 0;
+    for (uint32_t i = 0; i < st.nro && !r->fail; i++) {
+        RoRun run = {0};
+        nc_rec_get(r, &nc_rec_RoRun, &run, v);
+        if (run.va < NC_CONTIG_WINDOW && run.len <= NC_CONTIG_WINDOW - run.va) {
+            nc_vm_guest_ro(vm, run.va, run.len, true);
+            pages += run.len / NC_PAGE;
+        }
+    }
+    if (st.nro) {
+        nc_log("xbased-native-state", "mm: %u read-only pages of the title's (%u runs)", pages, st.nro);
+    }
     return !r->fail;
 }

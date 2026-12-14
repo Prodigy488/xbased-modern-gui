@@ -1,5 +1,5 @@
 /*
- * xbased HLE GPU — the display images (spec §5.11): the frames the render
+ * xbased HLE GPU — the display images: the frames the render
  * thread writes at its swaps, and the window's presenter (vk/swapchain.c)
  * shows. Slot states are shared by the render thread (write), the timeline
  * watcher (complete), the DPC on the vCPU thread (present) and the window's
@@ -19,7 +19,7 @@
 
 /* Once, before the presenter may come (hle_back_start). */
 void hle_disp_setup(void);
-/* Render thread (CONFIG_VULKAN builds only). */
+/* Render thread. */
 int hle_disp_init(uint32_t w, uint32_t h);
 int hle_disp_begin_write(uint32_t swap_id, uint64_t value);
 void hle_disp_size(uint32_t *w, uint32_t *h);
@@ -27,6 +27,11 @@ void hle_disp_size(uint32_t *w, uint32_t *h);
 void hle_disp_on_complete(uint64_t completed);
 /* DPC (vCPU): make the slot holding swap_id the front image. */
 bool hle_disp_present(uint32_t swap_id);
+/* ... due on screen at due_ns (CLOCK_MONOTONIC; 0: as it comes): the instant
+ * the console would show it, the vblank its flip took effect at. The
+ * presenter shows it a fixed lead after that instant rather than as it
+ * arrives, so the frames on screen are as far apart as the vblanks were. */
+bool hle_disp_present_at(uint32_t swap_id, uint64_t due_ns);
 /* A present before its frame is written applies when it is (else it is
  * lost): push-buffer mode, where the title's own flips can run ahead of the
  * render thread (uncapped). */
@@ -35,9 +40,6 @@ void hle_disp_present_late(bool on);
  * and submitted its last read of: the render thread may write it again (the
  * one queue puts the write after the read). */
 void hle_disp_release(int slot);
-/* The front frame's pixels, RGBA, top row first (g_free them), for captures
- * without the app's window (native/run/capture.c); NULL when there is none. */
-uint8_t *hle_disp_read_front(uint32_t *w, uint32_t *h);
 
 typedef struct HleDispStats {
     uint64_t written, presented, dropped, write_waits;

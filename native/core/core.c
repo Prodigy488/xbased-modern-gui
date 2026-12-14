@@ -2,6 +2,9 @@
  * xbased native core — boot and run a title.
  */
 #include "native/core/core.h"
+#include "native/arcade/chihiro.h"
+
+void (*nc_crash_hook)(void);
 #include "native/dev/dev.h"
 #include "native/dev/usb.h"
 #include "native/hle/hle_native.h"
@@ -24,6 +27,7 @@ static NcThread *g_boot;
 static bool g_relaunch;
 static bool g_dashboard;        /* boot the dashboard (nc_core_set_dashboard) */
 static char g_loadstate[512];   /* boot into this savestate (nc_core_set_loadstate) */
+static char g_boot_xbe[NC_LAUNCH_PAGE]; /* the disc's program to boot (nc_core_set_xbe; "": default.xbe) */
 static bool g_loaded;
 
 void nc_core_set_relaunch(bool on)
@@ -36,11 +40,29 @@ void nc_core_set_dashboard(bool on)
     g_dashboard = on;
 }
 
+void nc_core_set_xbe(const char *name)
+{
+    /* a path on the disc, either slash, with or without the leading one */
+    g_boot_xbe[0] = 0;
+    while (name && (*name == '\\' || *name == '/')) {
+        name++;
+    }
+    if (!name || !name[0] || !strcasecmp(name, "default.xbe") || strstr(name, "..") ||
+        strlen(name) + 2 > sizeof(g_boot_xbe)) {
+        return;
+    }
+    snprintf(g_boot_xbe, sizeof(g_boot_xbe), "\\%s", name);
+    for (char *p = g_boot_xbe; *p; p++) {
+        *p = *p == '/' ? '\\' : *p;
+    }
+}
+
 void nc_core_set_loadstate(const char *path)
 {
     snprintf(g_loadstate, sizeof(g_loadstate), "%s", path ? path : "");
 }
 static bool core_hook_query(void *opaque, uint32_t eip);
+static void core_code_page(void *opaque, uint32_t va);
 
 /* An XBE header's certificate: the title ID and version. */
 static bool xbe_title(const uint8_t *h, size_t len, uint32_t *tid, uint32_t *ver)
@@ -86,15 +108,48 @@ static bool title_update(const NcDisc *disc, const char *path, char *out, size_t
         fclose(fp);
     }
     if (!read || !xbe_title(u, sizeof(u), &utid, &uver) || utid != tid || uver < ver) {
-        nc_log("xbased-native-frontier", "title update %s: not this title's newer version (title %08x version %x, "
+        nc_log("xbased-native", "title update %s: not this title's newer version (title %08x version %x, "
                "the disc's %08x %x): the disc's boots", out, read ? utid : 0, read ? uver : 0, tid, ver);
         return false;
     }
-    nc_log("xbased-native-frontier", "title update: %s (version %x, the disc's %x) boots for %s", out, uver, ver, path);
+    nc_log("xbased-native", "title update: %s (version %x, the disc's %x) boots for %s", out, uver, ver, path);
     return true;
 }
 
-/* The title can't start: why, for the activity's dialog (NC_FATAL_BOOT). */
+/* Dead or Alive Ultimate's discs say which game each one is with a file
+ * named after it, doa1.txt on DOA1's disc and doa2.txt on DOA2's, and the
+ * games go by it: DOA1 hands over to DOA2 when it finds doa2.txt (after the
+ * arcade), DOA2 sends you back to DOA1 only when it finds doa1.txt. A game
+ * started from the other's disc (the game screen's rows for the disc's
+ * programs, #632) sees the disc as its own: the other's file under its name,
+ * for the run and the runs it relaunches (xbe= goes on with them), or a
+ * savestate's by the program it ran (#661). */
+static void disc_as_own(NcDisc *disc)
+{
+    static const struct {
+        const char *xbe, *mine, *other;
+    } k_marks[] = {
+        {"Doa1.xbe", "doa1.txt", "doa2.txt"},
+        {"DOA2.xbe", "doa2.txt", "doa1.txt"},
+    };
+    static const char cd[] = "\\Device\\CdRom0\\";
+    static NcStateInfo info;
+    const char *xbe = g_boot_xbe[0] ? g_boot_xbe + 1 : NULL;
+    if (!xbe && g_loadstate[0] && nc_state_read_info(g_loadstate, &info) &&
+        !strncasecmp(info.xbe_path, cd, sizeof(cd) - 1)) {
+        xbe = info.xbe_path + sizeof(cd) - 1;
+    }
+    for (size_t i = 0; xbe && i < sizeof(k_marks) / sizeof(k_marks[0]); i++) {
+        NcDiscFile f;
+        if (!strcasecmp(xbe, k_marks[i].xbe) && !nc_disc_find(disc, k_marks[i].mine, &f) &&
+            nc_disc_overlay_rename(disc, k_marks[i].other, k_marks[i].mine)) {
+            nc_log("xbased-native", "%s on the other game's disc: its %s is %s, as on the game's own disc", xbe,
+                   k_marks[i].other, k_marks[i].mine);
+        }
+    }
+}
+
+/* The title can't start: why, for the front end's message (NC_FATAL_BOOT). */
 static bool boot_failed(const char *why)
 {
     nc_hle_set_fatal(NC_FATAL_BOOT, why);
@@ -109,20 +164,58 @@ bool nc_core_boot(NcCore *c, int disc_fd)
      * built without XINIT_LIMIT_DEVKIT_MEMORY (the XBE's init flag 4), as a
      * debug kit gives it; betas and debug builds use the extra memory. A
      * retail title marked for 64 MiB gets 64 there too: given 128, Halo's
-     * D3D wrote push buffer jumps the GPU can't take and drew nothing. */
+     * D3D wrote push buffer jumps the GPU can't take and drew nothing.
+     * An XBE signed with the debug keys runs on a debug kit only, so it gets
+     * a debug kit's memory whatever the option says (unless marked for 64):
+     * StarCraft Ghost's v1.256 build (flags 1) ran out of 64 MiB loading its
+     * first mission ("out of physical memory", then a write to 0). */
     const char *mb = getenv("NC_RAM_MB");
     uint32_t ram = mb && atoi(mb) == 128 ? 128u << 20 : NC_RAM_RETAIL;
-    if (ram > NC_RAM_RETAIL && disc_fd >= 0) {
+    /* A Sega Chihiro game (its boot.id at the disc's root): the machine's
+     * 128 MiB and its media board, the program the boot.id names */
+    NcChihiroBootId arcade;
+    bool chihiro = false;
+    if (disc_fd >= 0 && !g_dashboard) {
         NcDisc d;
         memset(&d, 0, sizeof(d));
         const int fd = dup(disc_fd);
         NcDiscFile f;
-        uint8_t h[0x128];
+        uint8_t b[NC_CHIHIRO_BOOTID_SIZE];
+        if (fd >= 0 && nc_disc_open(&d, fd)) {
+            chihiro = nc_disc_find(&d, "boot.id", &f) && f.size <= sizeof(b) &&
+                      nc_disc_read(&d, &f, 0, b, f.size) && nc_chihiro_bootid(b, f.size, &arcade);
+            nc_disc_close(&d);
+        } else if (fd >= 0) {
+            close(fd);
+        }
+    }
+    nc_wheel_force_off();       /* (a Chihiro's wheel motor from the game before) */
+    if (chihiro) {
+        nc_chihiro_start(&arcade);
+        ram = 128u << 20;
+    }
+    if (disc_fd >= 0 && !g_dashboard && !chihiro) {
+        NcDisc d;
+        memset(&d, 0, sizeof(d));
+        const int fd = dup(disc_fd);
+        NcDiscFile f;
+        uint8_t h[0x12C];
         if (fd >= 0 && nc_disc_open(&d, fd)) {
             if (nc_disc_find(&d, "default.xbe", &f) && nc_disc_read(&d, &f, 0, h, sizeof(h)) &&
-                !memcmp(h, "XBEH", 4) && (nc_rd32(h + 0x124) & 4)) {
-                ram = NC_RAM_RETAIL;
-                nc_log("xbased-native", "memory: the title is marked for 64 MiB (as a debug kit runs it): 64 MiB");
+                !memcmp(h, "XBEH", 4)) {
+                const uint32_t base = nc_rd32(h + 0x104), size = nc_rd32(h + 0x10C);
+                const uint32_t entry = nc_rd32(h + 0x128) ^ 0x94859D4Bu;     /* the debug keys' */
+                const bool debug = entry >= base && entry - base < size &&
+                                   !((nc_rd32(h + 0x128) ^ 0xA8FC57ABu) - base < size);
+                if (nc_rd32(h + 0x124) & 4) {
+                    if (ram > NC_RAM_RETAIL) {
+                        nc_log("xbased-native", "memory: the title is marked for 64 MiB (as a debug kit runs it): 64 MiB");
+                    }
+                    ram = NC_RAM_RETAIL;
+                } else if (debug && ram == NC_RAM_RETAIL) {
+                    ram = 128u << 20;
+                    nc_log("xbased-native", "memory: a debug kit's XBE (the debug keys), not marked for 64 MiB: 128 MiB");
+                }
             }
             nc_disc_close(&d);
         } else if (fd >= 0) {
@@ -154,15 +247,30 @@ bool nc_core_boot(NcCore *c, int disc_fd)
             close(disc_fd);
             return boot_failed("The game's file isn't an Xbox disc image.");
         }
+        if (!chihiro && !g_dashboard) {
+            disc_as_own(&c->disc);      /* (before the mods: one of theirs at the same path wins) */
+        }
         nc_mods_install(&c->disc);      /* the mods' files and XBE patches, the cheats */
+        nc_disc_overlay_seal(&c->disc); /* (the mods' seal it; without any, what disc_as_own added) */
     } else if (!g_dashboard && !g_loadstate[0]) {
         return boot_failed("The game's file can't be opened.");
     }
-    /* A relaunch (XLaunchNewImage, NativeCoreActivity starts the core again):
+    /* A relaunch (XLaunchNewImage, the front end starts the core again):
      * the XBE the saved launch data page names, and the page for the title. */
     static uint8_t page[NC_LAUNCH_PAGE];
     bool have_page = false;
     char xbe_path[NC_LAUNCH_PAGE] = "\\default.xbe";
+    if (g_boot_xbe[0] && !chihiro && !g_dashboard) {
+        /* another of the disc's programs, as a launcher on it starts them
+         * (Dead or Alive Ultimate's two games on either disc, #632) */
+        snprintf(xbe_path, sizeof(xbe_path), "%s", g_boot_xbe);
+        snprintf(c->kernel.image_path, sizeof(c->kernel.image_path), "\\Device\\CdRom0%s", xbe_path);
+        nc_log("xbased-native", "booting the disc's %s", xbe_path);
+    }
+    if (chihiro) {
+        snprintf(xbe_path, sizeof(xbe_path), "%s%s", arcade.exe[0] == '\\' ? "" : "\\", arcade.exe);
+        snprintf(c->kernel.image_path, sizeof(c->kernel.image_path), "\\Device\\CdRom0%s", xbe_path);
+    }
     if (g_dashboard) {
         snprintf(xbe_path, sizeof(xbe_path), "%s", NC_DASHBOARD_PATH);
         snprintf(c->kernel.image_path, sizeof(c->kernel.image_path), "%s", NC_DASHBOARD_PATH);
@@ -182,25 +290,28 @@ bool nc_core_boot(NcCore *c, int disc_fd)
             snprintf(xbe_path, sizeof(xbe_path), "%s", info.xbe_path);
             snprintf(c->kernel.image_path, sizeof(c->kernel.image_path), "%s", info.xbe_path);
         }
-        nc_log("xbased-native-frontier", "savestate: booting %s for %s", xbe_path, g_loadstate);
+        nc_log("xbased-native", "savestate: booting %s for %s", xbe_path, g_loadstate);
     } else if (g_relaunch) {
         char file[512];
         nc_kernel_relaunch_file(file, sizeof(file));
         FILE *fp = fopen(file, "rb");
         if (fp) {
             have_page = fread(page, 1, NC_LAUNCH_PAGE, fp) == NC_LAUNCH_PAGE;
+            nc_chihiro_set_test_run(have_page && fgetc(fp) == 1);   /* a Chihiro's test mode (ex.c) */
             fclose(fp);
             unlink(file);
         }
         if (have_page && nc_kernel_launch_xbe(page, xbe_path, sizeof(xbe_path))) {
             snprintf(c->kernel.image_path, sizeof(c->kernel.image_path), "%s", xbe_path);
-            nc_log("xbased-native-frontier", "relaunch: %s (launch type %u)", c->kernel.image_path,
+            nc_log("xbased-native", "relaunch: %s (launch type %u)", c->kernel.image_path,
                    *(const uint32_t *)page);
         } else {
             have_page = false;
-            snprintf(xbe_path, sizeof(xbe_path), "%s", g_dashboard ? NC_DASHBOARD_PATH : "\\default.xbe");
-            snprintf(c->kernel.image_path, sizeof(c->kernel.image_path), "%s", g_dashboard ? NC_DASHBOARD_PATH : "");
-            nc_log("xbased-native-frontier", "relaunch: no launch data page, booting %s", xbe_path);
+            if (!g_boot_xbe[0] || g_dashboard) {
+                snprintf(xbe_path, sizeof(xbe_path), "%s", g_dashboard ? NC_DASHBOARD_PATH : "\\default.xbe");
+                snprintf(c->kernel.image_path, sizeof(c->kernel.image_path), "%s", g_dashboard ? NC_DASHBOARD_PATH : "");
+            }
+            nc_log("xbased-native", "relaunch: no launch data page, booting %s", xbe_path);
         }
     }
     /* a disc XBE with a title update installed: the update (a savestate's
@@ -224,10 +335,18 @@ bool nc_core_boot(NcCore *c, int disc_fd)
                  "it yet.", name ? name + 1 : xbe_path);
         return boot_failed(why);
     }
+    if (chihiro) {
+        /* no hard disk to set up (the init flags' 8), as the Chihiro's own
+         * kernel marks its games before they start */
+        const uint32_t flags = c->xbe.info.base + 0x124;
+        nc_vm_wr32(&c->vm, flags, nc_vm_rd32(&c->vm, flags) | 8u);
+    }
     nc_kernel_title_loaded(&c->kernel, &c->disc, &c->xbe.file, c->xbe.fd, c->xbe.info.base,
                            c->xbe.info.sizeof_image);
     if (have_page) {
         nc_kernel_launch_page_restore(&c->kernel, page);
+    } else if (!g_relaunch && !g_loadstate[0]) {
+        nc_kernel_disc_boot_page(&c->kernel);
     }
     nc_kernel_title_fixups(&c->kernel, &c->xbe.info);
     {
@@ -235,7 +354,9 @@ bool nc_core_boot(NcCore *c, int disc_fd)
          * certificate's title name (another edition, another id) */
         char name[41] = "";
         const uint32_t cert = nc_vm_rd32(&c->vm, c->xbe.info.base + 0x118);
-        if (cert >= c->xbe.info.base && cert - c->xbe.info.base < c->xbe.info.sizeof_headers) {
+        /* the certificate's title name (40 characters at +0xC) whole inside the headers that were loaded */
+        if (cert >= c->xbe.info.base && c->xbe.info.sizeof_headers >= 0xC + 82 &&
+            cert - c->xbe.info.base <= c->xbe.info.sizeof_headers - (0xC + 82)) {
             for (unsigned i = 0; i < 40; i++) {
                 const uint16_t ch = (uint16_t)(nc_vm_rd32(&c->vm, cert + 0xC + 2 * i) & 0xFFFF);
                 if (!ch) {
@@ -245,6 +366,7 @@ bool nc_core_boot(NcCore *c, int disc_fd)
             }
         }
         nc_io_title_device_time(c->xbe.info.title_id, name);
+        nc_dev_nv2a_title_pace(c->xbe.info.title_id, name);
     }
 
     NcCpuConfig cfg = {
@@ -252,8 +374,11 @@ bool nc_core_boot(NcCore *c, int disc_fd)
         .sysop = nc_kernel_sysop,
         .opaque = &c->kernel,
         .hook_query = core_hook_query,
+        .code_page = core_code_page,
         .idt_base = c->kernel.idt_va,
         .idt_limit = 0x7FF,
+        .gdt_base = c->kernel.gdt_va,
+        .gdt_limit = NC_GDT_LIMIT,
     };
     c->cpu = nc_cpu_create(&cfg, c->kernel.kpcr_va);
     if (!c->cpu) {
@@ -272,7 +397,7 @@ bool nc_core_boot(NcCore *c, int disc_fd)
     if (!g_boot) {
         return boot_failed("The emulated CPU couldn't start.");
     }
-    nc_log("xbased-native-frontier", "stage S1 entry %08x, stack %08x-%08x, fs %08x",
+    nc_log("xbased-native", "stage S1 entry %08x, stack %08x-%08x, fs %08x",
            c->xbe.info.entry, g_boot->stack_limit, g_boot->stack_base, c->kernel.kpcr_va);
 
     /* The HLE GPU layer: its hooks come from the title's signature scan. */
@@ -292,6 +417,9 @@ bool nc_core_boot(NcCore *c, int disc_fd)
         nc_mods_after_load(&c->kernel, c->kernel.image_path);
         g_loaded = true;
     }
+    /* the disc into memory (#696): here, once the title's GPU is up, the
+     * app's progress on the screen meanwhile */
+    nc_disc_load_ram(&c->disc);
     return true;
 }
 
@@ -306,16 +434,16 @@ void nc_core_run(NcCore *c)
     nc_cpu_run(c->cpu, start ? start : &g_boot->ctx);
     const NcKernel *k = &c->kernel;
     if (k->stop) {
-        nc_log("xbased-native-frontier", "stop: %s", k->stop_reason);
+        nc_log("xbased-native", "stop: %s", k->stop_reason);
     } else {
-        nc_log("xbased-native-frontier", "stop: guest executed HLT");
+        nc_log("xbased-native", "stop: guest executed HLT");
     }
     unsigned threads = 0;
     for (unsigned i = 0; i < NC_MAX_THREADS; i++) {
         threads += k->threads[i].state != NC_T_FREE;
     }
     const NcKExport *first = nc_kernel_export(k->first_ordinal);
-    nc_log("xbased-native-frontier", "summary stage=%s kernel_calls=%llu first_call=%s threads=%u",
+    nc_log("xbased-native", "summary stage=%s kernel_calls=%llu first_call=%s threads=%u",
            k->first_ordinal ? "S2" : "S1", (unsigned long long)k->calls,
            first ? first->name : "-", threads);
 }
@@ -326,20 +454,143 @@ static bool core_hook_query(void *opaque, uint32_t eip)
     return nc_x86mmio_is_site(eip) || nc_hle_hook_query(opaque, eip);
 }
 
+/* Code a title writes over: translated code has to go when its guest bytes
+ * change, which nothing else here notices (the CPU translates once). Tomb
+ * Raider Legend ships parts of its .text as NOPs and loads its levels' and
+ * objects' code there as it goes, through the 0x80000000 view, over code it
+ * ran before: the old translations ran on, and it died a little further in
+ * each time (a call with a size for a pointer, a jump to nowhere). A page of
+ * the XBE's executable, read-only sections is watched from its first translated block:
+ * write-protected as the dirty tracking protects pages (every view), its
+ * first store (hle/dirty.c) drops its translations. A page written over again
+ * and again (data beside code: CODE_HITS_MAX times within CODE_HITS_WINDOW)
+ * stops being watched; one written now and then stays watched however long
+ * a title runs. Tomb Raider: Legend loads its objects' code into the same
+ * pages at each checkpoint of the Peru bike chase (a retry too, a couple of
+ * times each): 64 times in all, 6 to 18 minutes in, and a page was given
+ * up; its next load ran the code from before, and the title jumped to 0 or
+ * 1 seconds later (#510). */
+#define CODE_GIVEN_UP 2u
+#define CODE_HITS_MAX 64u
+#define CODE_HITS_WINDOW 30000000000ull    /* ns */
+static NcKernel *g_code_k;
+static uint32_t *g_code_va;     /* per physical page: its VA | 1 while watched, CODE_GIVEN_UP */
+static uint8_t *g_code_hits;
+static uint64_t *g_code_t0;     /* ... the first of its hits within the window (ns) */
+
+/* Phantasy Star Online runs the programs its server sends where it received
+ * them, in its heap, one after the other at the same address: the first
+ * one's translation ran for the next, returned the version the server had
+ * asked for in eax, and the title died at a write to that value + 0x330 on
+ * the way to the lobby (#658). Code a title put in its own memory outside
+ * the XBE is watched as the XBE's is. */
+enum { CODE_NOT, CODE_XBE, CODE_OWN };
+
+static int code_watch_kind(NcKernel *k, uint32_t va)
+{
+    const uint32_t base = k->xbe_base;
+    if (!base || nc_vm_phys(k->vm, base + 0x120) == UINT32_MAX) {
+        return CODE_NOT;
+    }
+    const uint32_t nsec = nc_vm_rd32(k->vm, base + 0x11C), secs = nc_vm_rd32(k->vm, base + 0x120);
+    bool in_xbe = false;
+    for (uint32_t i = 0; i < nsec && i < 256; i++) {
+        const uint32_t o = secs + i * 0x38;
+        if (nc_vm_phys(k->vm, o + 0x0C) == UINT32_MAX) {
+            return CODE_NOT;
+        }
+        const uint32_t flags = nc_vm_rd32(k->vm, o), sva = nc_vm_rd32(k->vm, o + 4), size = nc_vm_rd32(k->vm, o + 8);
+        if ((uint64_t)va + NC_PAGE > sva && va < (uint64_t)sva + size) {
+            /* (not a writable one: the XDK's libraries keep their data
+             * beside their code there, D3D's and DSOUND's pages written all
+             * the time) */
+            if ((flags & HLE_XBE_SEC_EXECUTABLE) && !(flags & HLE_XBE_SEC_WRITABLE)) {
+                return CODE_XBE;
+            }
+            in_xbe = true;
+        }
+    }
+    const uint64_t image_end = nc_align_up(base + nc_vm_rd32(k->vm, base + 0x10C), NC_PAGE);
+    /* (the title's half of the address space: no stacks, no kernel) */
+    return !in_xbe && va < 0x80000000u && va >= image_end ? CODE_OWN : CODE_NOT;
+}
+
+static void core_code_page(void *opaque, uint32_t va)
+{
+    NcKernel *k = opaque;
+    const uint32_t pa = nc_vm_phys(k->vm, va);
+    if (pa == UINT32_MAX || pa >= k->vm->ram_size) {
+        return;
+    }
+    if (!g_code_va) {
+        g_code_va = calloc(k->vm->ram_size / NC_PAGE, sizeof(*g_code_va));
+        g_code_hits = calloc(k->vm->ram_size / NC_PAGE, 1);
+        g_code_t0 = calloc(k->vm->ram_size / NC_PAGE, sizeof(*g_code_t0));
+        if (!g_code_va || !g_code_hits || !g_code_t0) {
+            return;
+        }
+        g_code_k = k;
+    }
+    const uint32_t pg = pa / NC_PAGE;
+    const int kind = g_code_va[pg] == CODE_GIVEN_UP ? CODE_NOT : code_watch_kind(k, va);
+    if (kind == CODE_NOT) {
+        return;
+    }
+    g_code_va[pg] = (va & ~(NC_PAGE - 1)) | 1u;
+    if (kind == CODE_XBE) {
+        hle_host_mem_test_and_clear(pa & ~(NC_PAGE - 1), NC_PAGE);
+    } else {
+        /* (that it was written kept: the GPU's trackers may hold its data) */
+        hle_host_mem_rearm(pa & ~(NC_PAGE - 1), NC_PAGE);
+    }
+}
+
+void nc_core_code_written(uint32_t pa)
+{
+    if (!g_code_va || !g_code_k || pa >= g_code_k->vm->ram_size) {
+        return;
+    }
+    const uint32_t pg = pa / NC_PAGE, w = g_code_va[pg];
+    if (!(w & 1u)) {
+        return;
+    }
+    if (!nc_cpu_on_own_thread(g_code_k->cpu)) {
+        static unsigned s_other;        /* (guest stores run on the CPU's thread) */
+        if (s_other++ < 4) {
+            nc_log("xbased-native", "cpu: code at %08x written from another thread: left as it is", w & ~(NC_PAGE - 1));
+        }
+        return;
+    }
+    g_code_va[pg] = 0;
+    nc_cpu_invalidate(g_code_k->cpu, w & ~(NC_PAGE - 1), NC_PAGE);
+    static unsigned s_logged;
+    if (s_logged++ < 8) {
+        nc_log("xbased-native", "cpu: code at %08x written over (pa %08x): its translations dropped (first 8 logged)",
+               w & ~(NC_PAGE - 1), pa & ~(NC_PAGE - 1));
+    }
+    const uint64_t now = nc_ke_now_ns();
+    if (!g_code_hits[pg] || now - g_code_t0[pg] > CODE_HITS_WINDOW) {
+        g_code_t0[pg] = now;            /* (a new window) */
+        g_code_hits[pg] = 0;
+    }
+    if (++g_code_hits[pg] >= CODE_HITS_MAX) {
+        g_code_va[pg] = CODE_GIVEN_UP;
+        nc_log("xbased-native", "cpu: code page %08x written over %u times in %.1f s: not watched any more",
+               w & ~(NC_PAGE - 1), CODE_HITS_MAX, (double)(now - g_code_t0[pg]) / 1e9);
+    }
+}
+
 /* A fault in translated code the core can't take as the guest's: where the
  * guest was, and what it was doing, before the process goes down with it.
- * Faults elsewhere go on to ART's handlers unreported (its null checks). */
+ * Faults elsewhere are left to the process's own handling, unreported. */
 static bool fault_report(NcCore *c, uintptr_t pc, uint64_t va, const char *what)
 {
-    /* FEX maps a pc outside its code buffer to the vCPU's current EIP, not
-     * 0: every fault in the process took this for the guest's, ART's null
-     * checks on the UI thread too (a Galaxy Tab S9, Orta: the dumps, the UI
-     * thread with them, then an ANR). Only translated code's. */
+    /* only translated code's: a fault elsewhere in the process is not the guest's */
     uint32_t eip;
     if (!nc_cpu_sample_pc(c->cpu, pc, &eip) || !eip) {
         return false;
     }
-    nc_log("xbased-native-frontier", "host fault: %s at guest %08llx, eip %08x (host pc %p)", what,
+    nc_log("xbased-native", "host fault: %s at guest %08llx, eip %08x (host pc %p)", what,
            (unsigned long long)va, eip, (void *)pc);
     {   /* the title's code around the fault: with it the instruction can be read from the log alone */
         char hex[200];
@@ -363,7 +614,7 @@ static bool fault_report(NcCore *c, uintptr_t pc, uint64_t va, const char *what)
 }
 
 /* bumped from the fault handlers of any thread (atomically), read by the stats */
-uint64_t g_nc_faults_callret, g_nc_faults_dirty, g_nc_faults_mmio, g_nc_faults_unaligned;
+uint64_t g_nc_faults_dirty, g_nc_faults_mmio;
 
 static struct {
     uint32_t eip, n;
@@ -405,54 +656,26 @@ unsigned nc_mmio_fault_top(uint32_t *eips, uint32_t *counts, unsigned max)
     return n;
 }
 
-void nc_mmio_fault_sites(char *buf, size_t len)
-{
-    size_t o = 0;
-    buf[0] = 0;
-    for (unsigned r = 0; r < 6 && o + 24 < len; r++) {
-        int best = -1;
-        for (unsigned k = 0; k < 16; k++) {
-            if (g_mfs[k].n && (best < 0 || g_mfs[k].n > g_mfs[best].n)) {
-                best = (int)k;
-            }
-        }
-        if (best < 0) {
-            break;
-        }
-        o += (size_t)snprintf(buf + o, len - o, " %08x:%u", g_mfs[best].eip, g_mfs[best].n * 64);
-        g_mfs[best].n = 0;
-    }
-    memset(g_mfs, 0, sizeof(g_mfs));
-}
-
 bool nc_core_fault(NcCore *c, int sig, siginfo_t *info, void *ucontext)
 {
     if (sig == SIGILL) {
         return false;
     }
-#if defined(__x86_64__)
     const uintptr_t pc = nc_cpu_context_pc(ucontext);
-#else
-    const uintptr_t pc = ((ucontext_t *)ucontext)->uc_mcontext.pc;
-#endif
     if (sig == SIGFPE) {
-        /* A guest DIV/IDIV's divide error (fault_win.c): the Xbox kernel would
-         * hand it to the title's handlers, which a title rarely has; said
+        /* A guest DIV/IDIV's divide error (fault_win.c): to the title's
+         * handlers, as the Xbox kernel hands it (a divisor of zero, or a
+         * quotient that doesn't fit: si_code says which); with none, said
          * where it happened rather than leaving the process gone unlogged. */
-        return fault_report(c, pc, 0, "divide error");
-    }
-    if (sig == SIGBUS && nc_cpu_unaligned_fault(c->cpu, info->si_code, ucontext)) {
-        /* Doom 3 keeps a critical section at 0x00BFD88E: RtlEnterCriticalSection's
-         * lock inc of its LockCount (0x00BFD89E) took the core down */
-        if (__atomic_fetch_add(&g_nc_faults_unaligned, 1, __ATOMIC_RELAXED) < 4) {
-            nc_log("xbased-native", "unaligned atomic at guest %08llx, eip %08x",
-                   (unsigned long long)nc_vm_guest_of(&c->vm, info->si_addr), nc_cpu_guest_eip_at(c->cpu, pc));
+        NcFrame *df = nc_cpu_fault_frame(c->cpu, ucontext);
+        if (df && (nc_kernel_trap(&c->kernel, df, 0, nc_frame_eip(df)) ||
+                   nc_seh_fault(&c->kernel, df, info->si_code == NC_FPE_OVERFLOW ? NC_STATUS_INTEGER_OVERFLOW
+                                                                                 : NC_STATUS_INTEGER_DIVIDE_BY_ZERO,
+                                nc_frame_eip(df), 0, 0, 0))) {
+            nc_cpu_fault_resume(c->cpu, ucontext);
+            return true;
         }
-        return true;
-    }
-    if (nc_cpu_callret_fault(c->cpu, (uintptr_t)info->si_addr, ucontext)) {
-        __atomic_fetch_add(&g_nc_faults_callret, 1, __ATOMIC_RELAXED);
-        return true;
+        return fault_report(c, pc, 0, "divide error");
     }
     {   /* NC_WATCHPA: a guest store to the watched RAM, with its EIP */
         const uint64_t gva = nc_vm_guest_of(&c->vm, info->si_addr);
@@ -506,24 +729,45 @@ bool nc_core_fault(NcCore *c, int sig, siginfo_t *info, void *ucontext)
     if (sig != SIGSEGV || va == UINT64_MAX) {
         return fault_report(c, pc, (uint64_t)(uintptr_t)info->si_addr, "outside the guest");
     }
-    if (nc_vm_phys(&c->vm, (uint32_t)va) != UINT32_MAX) {
+    /* A store to a page the title made read-only (PAGE_READONLY): its fault,
+     * as a missing page's below. Rainbow Six: Lockdown commits the pages of
+     * its own swapped memory read-only and takes a store's fault as the page
+     * written, which it then writes to its swap file before it lets the page
+     * go (#275). */
+    const bool ro_store = nc_vm_phys(&c->vm, (uint32_t)va) != UINT32_MAX && wrapped == UINT64_MAX &&
+                          nc_vm_guest_ro_has(&c->vm, (uint32_t)va);
+    if (nc_vm_phys(&c->vm, (uint32_t)va) != UINT32_MAX && !ro_store) {
         return fault_report(c, pc, va, wrapped != UINT64_MAX ? "wrapped, to a mapped page" : "mapped page");
     }
-    if (nc_paging_fault(&c->kernel, (uint32_t)va)) {
+    if (!ro_store && nc_paging_fault(&c->kernel, (uint32_t)va)) {
         /* mapped now; the wrapped access would only fault again */
         return wrapped == UINT64_MAX || fault_report(c, pc, va, "wrapped, to a page the tables map");
     }
     NcFrame *f = nc_cpu_fault_frame(c->cpu, ucontext);
     if (!f) {
-        nc_kernel_call_fault(&c->kernel, (uint32_t)va, nc_cpu_fault_is_write(ucontext));
+        nc_kernel_call_fault(&c->kernel, (uint32_t)va, ro_store || nc_cpu_fault_is_write(ucontext));
         return false;
     }
     if (wrapped != UINT64_MAX) {
-        nc_log("xbased-native-frontier", "guest fault at %08x (wrapped address), eip %08x", (uint32_t)va,
+        nc_log("xbased-native", "guest fault at %08x (wrapped address), eip %08x", (uint32_t)va,
                nc_frame_eip(f));
     }
-    if (!nc_kernel_page_fault(&c->kernel, f, (uint32_t)va, nc_cpu_fault_is_write(ucontext))) {
-        return fault_report(c, pc, va, "the title doesn't handle it");
+    if (!nc_kernel_page_fault(&c->kernel, f, (uint32_t)va, ro_store || nc_cpu_fault_is_write(ucontext))) {
+        /* no page-fault handler of the title's: an access violation, to the
+         * thread's exception handlers (a __try around a probe, a title's own
+         * crash handler), as the Xbox kernel raises it */
+        const bool write = ro_store || nc_cpu_fault_is_write(ucontext);
+        const uint32_t at = nc_frame_eip(f);
+        if (!nc_seh_fault(&c->kernel, f, NC_STATUS_ACCESS_VIOLATION, at, 2, write, (uint32_t)va)) {
+            return fault_report(c, pc, va, "the title doesn't handle it");
+        }
+        static unsigned told;
+        if (told++ < 4) {
+            /* the first few with what led to them: a title that goes on may still be lost */
+            nc_log("xbased-native", "guest access violation: %s of %08x at eip %08x, taken by the title's handlers",
+                   write ? "write" : "read", (uint32_t)va, at);
+            nc_kernel_dump_recent(-1);
+        }
     }
     nc_cpu_fault_resume(c->cpu, ucontext);
     return true;

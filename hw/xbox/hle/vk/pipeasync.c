@@ -2,9 +2,10 @@
  * xbased HLE GPU — asynchronous pipeline builds, the per-title pipeline
  * record and its prebuild (pipeasync.h).
  *
- * Workers: WORKERS threads below normal priority, so the guest's CPU and the
- * render thread keep the big cores; jobs carry copies of their key and
- * vertex program, results go back to the render thread (hle_pipe_take).
+ * Workers: hle_pipe_build_threads(true) threads below normal priority, so
+ * the guest's CPU and the render thread keep the big cores; jobs carry
+ * copies of their key and vertex program, results go back to the render
+ * thread (hle_pipe_take).
  *
  * The record: a header (magic, version, key size), then records appended as
  * the session makes pipelines: a vertex program (once per file), a pipeline
@@ -18,23 +19,22 @@
 #include "hw/xbox/hle/vk/pipeasync.h"
 #include "hw/xbox/hle/vk/vkdev.h"
 
-#if defined(__ANDROID__) || defined(_WIN32) || defined(NC_DESKTOP)
-#include <sys/system_properties.h>
+#include "native/core/props.h"
 #include "hw/xbox/hle/prop.h"
-#endif
 #ifdef __linux__
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #endif
 
-#define WORKERS 2
 #define QUEUE_MAX 1024
-#define PREBUILD_THREADS 6
 #define REC_MAGIC 0x43525048u       /* "HPRC" */
-/* Up with every change of the pipeline key's layout (PipeKey, vk/draw.c), as
- * a record of the old one would build other pipelines: 2, the pixel keys'
- * signed blend (sblend) */
-#define REC_VERSION 2
+/* Up with every change of the pipeline key (PipeKey, vk/draw.c: its layout
+ * or what its bytes mean), as a record of the old one would build other
+ * pipelines: 2, the pixel keys' signed blend (sblend); 3, their colour keys
+ * (ckey). The records outlive the app's versions (win_main.c's
+ * shader_cache_by_version keeps them from 1.2.36 on, the key's last change,
+ * the shadow buffers'), so this is what tells an older key now. */
+#define REC_VERSION 3
 #define REC_KEEP 8192               /* pipelines kept in the record, the newest */
 enum { REC_PROG = 1, REC_PIPE = 2, REC_TOUCH = 3 };
 
@@ -75,6 +75,7 @@ typedef struct Touch {
 
 static struct {
     bool opt_async, opt_prebuild;   /* the app's settings */
+    bool opt_hybrid;
     bool async, prebuild, nocache;  /* in effect */
     size_t key_size;
     const char *variant;            /* the record's name suffix (hle_pipe_init) */
@@ -82,7 +83,7 @@ static struct {
 
     HleMutex mu;
     HleCond cv;
-    HleThread th[WORKERS];
+    HleThread th[HLE_BUILD_THREADS_MAX];
     bool started;
     Job *queue[QUEUE_MAX];
     unsigned qhead, qn;
@@ -91,6 +92,10 @@ static struct {
     uint32_t inflight, ready;       /* atomics */
 
     char *path;                     /* the record, NULL: none */
+#ifdef XBASED_UWP
+    FILE *out;                      /* it, open for the session's appends */
+#endif
+    HleMutex rec_mu;                /* pending: the render thread's, the app's last write */
     Buf pending;                    /* records not written yet */
     Prog *progs;                    /* read, and recorded since */
     unsigned nprogs, progs_cap;
@@ -107,19 +112,46 @@ static int debug_switch(const char *env, const char *prop)
     if (e && *e) {
         return atoi(e) != 0;
     }
-#if defined(__ANDROID__) || defined(_WIN32) || defined(NC_DESKTOP)
-    char v[PROP_VALUE_MAX] = "";
+    char v[NC_PROP_VALUE_MAX] = "";
     if (hle_prop_get(prop, v) > 0 && (v[0] == '0' || v[0] == '1')) {
         return v[0] == '1';
     }
-#endif
     return -1;
 }
 
-void hle_pipe_set_options(bool async, bool prebuild)
+void hle_pipe_set_options(bool async, bool prebuild, bool hybrid)
 {
     g_pa.opt_async = async;
     g_pa.opt_prebuild = prebuild;
+    g_pa.opt_hybrid = hybrid;
+}
+
+/* A device that can't have the interpreters (no pipeline libraries: AMD's
+ * Windows driver, #307; the Xbox's Dozen): hybrid was sync there, every new
+ * shader a wait of 30 to 45 ms on the render thread (a Ryzen 5600H's), so a
+ * scene's first frames came in at a few a second; its new shaders are built
+ * asynchronously, a draw waiting a little for its own before it is skipped
+ * (draw.c pipe_wait; sync stays sync). */
+static bool g_no_interp;
+
+void hle_pipe_no_interpreters(void)
+{
+    g_no_interp = true;
+}
+
+/* Interpreters built whole (no pipeline libraries): the workers build the
+ * draws' own pipelines, the interpreters draw a key meanwhile where theirs
+ * for its state is built, else it waits as without them (draw.c) */
+static bool g_whole_interp;
+
+void hle_pipe_whole_interpreters(void)
+{
+    g_whole_interp = true;
+}
+
+bool hle_pipe_hybrid(void)
+{
+    return g_pa.opt_hybrid && !g_no_interp;
 }
 
 void hle_pipe_init(size_t key_size, HlePipeBuildFn build, const char *variant)
@@ -129,10 +161,11 @@ void hle_pipe_init(size_t key_size, HlePipeBuildFn build, const char *variant)
     g_pa.build = build;
     int a = debug_switch("XBASED_HLE_ASYNCPIPE", "debug.xbased.asyncpipe");
     int p = debug_switch("XBASED_HLE_PREBUILD", "debug.xbased.prebuild");
-    g_pa.async = a >= 0 ? a : g_pa.opt_async;
+    g_pa.async = a >= 0 ? a : g_pa.opt_async || (g_pa.opt_hybrid && (!hle_pipe_hybrid() || g_whole_interp));
     g_pa.prebuild = p >= 0 ? p : g_pa.opt_prebuild;
     g_pa.nocache = debug_switch("XBASED_HLE_NOCACHE", "debug.xbased.nocache") == 1;
     hle_mutex_init(&g_pa.mu);
+    hle_mutex_init(&g_pa.rec_mu);
     hle_cond_init(&g_pa.cv);
     hle_log("xbased-hle-pipe", "pipelines: asynchronous %s%s, prebuild %s%s%s",
             g_pa.async ? "on" : "off", a >= 0 ? " (debug)" : "",
@@ -150,9 +183,28 @@ bool hle_pipe_nocache(void)
     return g_pa.nocache;
 }
 
+static _Thread_local bool t_worker;
+
+bool hle_pipe_on_worker(void)
+{
+    return t_worker;
+}
+
+void hle_pipe_mark_worker(void)
+{
+    t_worker = true;
+}
+
+static bool (*g_yield)(void);
+
+void hle_pipe_set_yield(bool (*fn)(void))
+{
+    g_yield = fn;
+}
+
 /* ---- workers ----------------------------------------------------------------- */
 
-static void lower_priority(void)
+void hle_pipe_lower_priority(void)
 {
 #ifdef __linux__
     setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 10);
@@ -161,14 +213,41 @@ static void lower_priority(void)
 #endif
 }
 
+/* As many builders as the host has threads, a pool for every shader mode
+ * (the workers, the look-ahead's, the prebuild's) where each had its own
+ * fixed count: 6 for the prebuild, 2 workers, the threads beyond six up to
+ * 6 for the look-ahead (2 on the Xbox's 8, 6 on any host past 12). Before
+ * the game every processor builds; while it runs all but two, the guest's
+ * CPU's and the render thread's, the builders below them in priority so
+ * they take only what the emulation leaves (#309: a 2-thread Celeron's game
+ * kept its CPU so). On the Series X six workers instead of two hid a new
+ * shader's draws for 77 ms on average instead of 353, at the same frame
+ * rate. XBASED_HLE_BUILD_THREADS=N: N for both (tests). */
+unsigned hle_pipe_build_threads(bool in_game, unsigned least)
+{
+    static long ncpu, forced = -1;
+    if (!ncpu) {
+        ncpu = MAX(sysconf(_SC_NPROCESSORS_ONLN), 1L);
+        const char *e = getenv("XBASED_HLE_BUILD_THREADS");
+        forced = e && *e ? atol(e) : 0;
+    }
+    const long n = forced > 0 ? forced : in_game ? ncpu - 2 : ncpu;
+    return (unsigned)MIN(MAX(n, (long)least), (long)HLE_BUILD_THREADS_MAX);
+}
+
 /* For the process's life (the back end has no end) */
 static void *worker(void *opaque)
 {
-    lower_priority();
+    t_worker = true;
+    hle_pipe_lower_priority();
     hle_mutex_lock(&g_pa.mu);
     for (;;) {
-        while (!g_pa.qn) {
-            hle_cond_wait(&g_pa.cv, &g_pa.mu);
+        while (!g_pa.qn || (g_yield && g_yield())) {
+            if (g_pa.qn) {
+                hle_cond_timedwait(&g_pa.cv, &g_pa.mu, 2);  /* (yielding: looked at again soon) */
+            } else {
+                hle_cond_wait(&g_pa.cv, &g_pa.mu);
+            }
         }
         Job *j = g_pa.queue[g_pa.qhead];
         g_pa.qhead = (g_pa.qhead + 1) % QUEUE_MAX;
@@ -190,7 +269,9 @@ bool hle_pipe_queue(uint64_t hash, const void *key, uint64_t vsh, const uint32_t
                     uint32_t nslots)
 {
     if (!g_pa.started) {
-        for (unsigned i = 0; i < WORKERS; i++) {
+        const unsigned nw = hle_pipe_build_threads(true, 2);
+        hle_log("xbased-hle-pipe", "pipelines: %u workers", nw);
+        for (unsigned i = 0; i < nw; i++) {
             hle_thread_create(&g_pa.th[i], "hle.pipe", worker, NULL, HLE_THREAD_DETACHED);
         }
         g_pa.started = true;
@@ -217,7 +298,7 @@ bool hle_pipe_queue(uint64_t hash, const void *key, uint64_t vsh, const uint32_t
     return ok;
 }
 
-bool hle_pipe_take(uint64_t *hash, VkPipeline *p, HlePbResult *r)
+bool hle_pipe_take(uint64_t *hash, VkPipeline *p, HlePbResult *r, uint64_t *vsh)
 {
     if (!hle_atomic_read(&g_pa.ready)) {
         return false;
@@ -235,6 +316,7 @@ bool hle_pipe_take(uint64_t *hash, VkPipeline *p, HlePbResult *r)
     *hash = j->hash;
     *p = j->pipe;
     *r = j->r;
+    *vsh = j->vsh;
     if (j->r == HLE_PB_OK) {
         hle_pipe_record(j->hash, j->key, j->vsh, j->tok, j->nslots);
     }
@@ -247,6 +329,41 @@ bool hle_pipe_take(uint64_t *hash, VkPipeline *p, HlePbResult *r)
 uint32_t hle_pipe_inflight(void)
 {
     return hle_atomic_read(&g_pa.inflight);
+}
+
+bool hle_pipe_wait_on(void)
+{
+    return g_pa.async && g_pa.opt_hybrid && (g_no_interp || g_whole_interp);
+}
+
+/* Spun, not slept: a wait's timeout ends on the scheduler's tick, 15.6 ms on
+ * the Xbox (no timeBeginPeriod there), longer than the whole wait. The done
+ * list looked at only when the count of builds done moves (the render thread
+ * alone takes them, so it only grows meanwhile). */
+bool hle_pipe_wait(uint64_t hash, int64_t until)
+{
+    uint32_t seen = UINT32_MAX;
+    for (;;) {
+        const uint32_t n = hle_atomic_read(&g_pa.ready);
+        if (n != seen) {
+            seen = n;
+            bool done = false;
+            hle_mutex_lock(&g_pa.mu);
+            for (unsigned i = 0; i < g_pa.ndone && !done; i++) {
+                done = g_pa.done[i]->hash == hash;
+            }
+            hle_mutex_unlock(&g_pa.mu);
+            if (done) {
+                return true;
+            }
+        }
+        if (g_get_monotonic_time() >= until) {
+            return false;
+        }
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
+    }
 }
 
 /* ---- the record ------------------------------------------------------------------- */
@@ -448,6 +565,12 @@ void hle_pipe_title(uint32_t title_id, uint32_t timedate)
     if (g_file_set_contents(tmp, (const gchar *)b.p, (gssize)b.n, NULL)) {
         rename(tmp, g_pa.path);
     }
+#ifdef XBASED_UWP
+    /* opened once for the appends (hle_pipe_flush): an open a second on the
+     * render thread cost it 0.3 s each on the Xbox's USB drive (its broker),
+     * GTA San Andreas' new areas down to 15 fps */
+    g_pa.out = fopen(g_pa.path, "ab");
+#endif
     hle_log("xbased-hle-pipe", "pipeline record %s: %s, %u pipelines, %u programs (%zu bytes)",
             g_pa.path, read ? "read" : "new", g_pa.nlist, g_pa.nprogs, b.n);
     g_free(b.p);
@@ -459,11 +582,13 @@ void hle_pipe_record(uint64_t hash, const void *key, uint64_t vsh, const uint32_
     if (!g_pa.path) {
         return;
     }
+    hle_mutex_lock(&g_pa.rec_mu);
     if (vsh && tok && !prog_find(vsh)) {
         put_prog(&g_pa.pending, vsh, tok, nslots);
         prog_add(vsh, tok, nslots);
     }
     put_pipe(&g_pa.pending, hash, now_stamp(), vsh, key);
+    hle_mutex_unlock(&g_pa.rec_mu);
 }
 
 void hle_pipe_touch(uint64_t hash)
@@ -473,9 +598,11 @@ void hle_pipe_touch(uint64_t hash)
     }
     uint8_t t = REC_TOUCH;
     uint32_t stamp = now_stamp();
+    hle_mutex_lock(&g_pa.rec_mu);
     put(&g_pa.pending, &t, 1);
     put(&g_pa.pending, &hash, 8);
     put(&g_pa.pending, &stamp, 4);
+    hle_mutex_unlock(&g_pa.rec_mu);
 }
 
 void hle_pipe_flush(bool now)
@@ -488,19 +615,42 @@ void hle_pipe_flush(bool now)
     if (!now && t - last < G_USEC_PER_SEC) {
         return;                         /* a burst's records in one write */
     }
+    hle_mutex_lock(&g_pa.rec_mu);
     last = t;
+#ifdef XBASED_UWP
+    FILE *f = g_pa.out ? g_pa.out : fopen(g_pa.path, "ab");
+    if (f) {
+        fwrite(g_pa.pending.p, 1, g_pa.pending.n, f);
+        if (f == g_pa.out) {
+            fflush(f);
+        } else {
+            fclose(f);
+        }
+#else
     FILE *f = fopen(g_pa.path, "ab");
     if (f) {
         fwrite(g_pa.pending.p, 1, g_pa.pending.n, f);
         fclose(f);
+#endif
     }
     g_pa.pending.n = 0;
+    hle_mutex_unlock(&g_pa.rec_mu);
+}
+
+void hle_pipe_each(void (*fn)(const void *key, const uint32_t *tok, uint32_t ns, void *u), void *u)
+{
+    for (unsigned i = 0; i < g_pa.nlist; i++) {
+        const RecPipe *r = &g_pa.list[i];
+        const Prog *p = r->vsh ? prog_find(r->vsh) : NULL;
+        fn(r->key, p ? p->tok : NULL, p ? p->nslots : 0, u);
+    }
 }
 
 /* ---- the prebuild --------------------------------------------------------------- */
 
 static void *prebuild_worker(void *opaque)
 {
+    t_worker = true;
     uint32_t n = hle_atomic_read(&g_pa.pb_total);
     for (;;) {
         uint32_t i = __atomic_fetch_add(&g_pa.pb_next, 1, __ATOMIC_SEQ_CST);
@@ -530,8 +680,8 @@ void hle_pipe_prebuild(uint32_t max, void (*add)(uint64_t hash, VkPipeline p))
     hle_atomic_set(&g_pa.pb_next, 0);
     hle_atomic_set(&g_pa.pb_done, 0);
     hle_atomic_set(&g_pa.pb_total, n);
-    HleThread th[PREBUILD_THREADS];
-    unsigned nth = MIN(PREBUILD_THREADS, n);
+    HleThread th[HLE_BUILD_THREADS_MAX];
+    unsigned nth = MIN(hle_pipe_build_threads(false, 2), n);
     for (unsigned i = 0; i < nth; i++) {
         hle_thread_create(&th[i], "hle.prebuild", prebuild_worker, NULL, HLE_THREAD_JOINABLE);
     }
@@ -552,11 +702,5 @@ void hle_pipe_prebuild(uint32_t max, void (*add)(uint64_t hash, VkPipeline p))
             "(%u failed)", ok, g_pa.nlist, (g_get_monotonic_time() - t0) / 1000.0, nth, failed);
     hle_atomic_set(&g_pa.pb_total, 0);
     hle_atomic_set(&g_pa.pb_done, 0);
-}
-
-void hle_pipe_progress(uint32_t *done, uint32_t *total)
-{
-    *total = hle_atomic_read(&g_pa.pb_total);
-    *done = *total ? hle_atomic_read(&g_pa.pb_done) : 0;
 }
 

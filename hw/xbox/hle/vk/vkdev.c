@@ -1,7 +1,7 @@
 /*
  * xbased HLE GPU — Vulkan instance/device, floor + plus capability tiers.
  */
-#if defined(NC_DESKTOP) && !defined(_WIN32)
+#ifndef _WIN32
 #include <SDL3/SDL_vulkan.h>
 #endif
 #include "hw/xbox/hle/base.h"
@@ -14,11 +14,10 @@
 #include "hw/xbox/hle/vk/batch.h"
 #include "hw/xbox/hle/vk/compat.h"
 #include "hw/xbox/hle/vk/quirks.h"
+#include "hw/xbox/hle/vk/drvcrash.h"
 
-#if defined(__ANDROID__) || defined(_WIN32) || defined(NC_DESKTOP)
-#include <sys/system_properties.h>
+#include "native/core/props.h"
 #include "hw/xbox/hle/prop.h"
-#endif
 
 HleVk g_hvk;
 static HleMutex g_queue_lock;
@@ -134,6 +133,19 @@ static void chain(VkBaseOutStructure **tail, void *s)
     *tail = s;
 }
 
+/* VK_EXT_legacy_vertex_attributes' feature, by its numbers (headers before 1.3.285 lack it):
+ * with it on, an attribute may lie at an address its component size does not divide, as the
+ * console's vertices do (Fable's are 15 bytes, GTA's 9). Without it such a fetch is undefined:
+ * most drivers make it all the same, and those that don't get the vertices copied with their
+ * attributes aligned (HLE_QUIRK_VB_ALIGN). */
+typedef struct HleLegacyVattrFeatures {
+    VkStructureType sType;
+    void *pNext;
+    VkBool32 legacyVertexAttributes;
+} HleLegacyVattrFeatures;
+#define HLE_STYPE_LEGACY_VATTR_FEATURES ((VkStructureType)1000495000)
+#define HLE_LEGACY_VATTR_EXT "VK_EXT_legacy_vertex_attributes"
+
 /* debug.xbased.caps (else XBASED_HLE_CAPS), read at device creation: "-name"
  * turns a capability off, so its substitute runs (what other vendors'
  * drivers lack), e.g. "-bc,-vids,-push"; "-vk13" makes a 1.3 device a 1.1 one
@@ -143,9 +155,7 @@ static char g_caps_v[96];
 static void caps_read(void)
 {
     g_caps_v[0] = 0;
-#if defined(__ANDROID__) || defined(_WIN32) || defined(NC_DESKTOP)
     hle_prop_get("debug.xbased.caps", g_caps_v);
-#endif
     if (!g_caps_v[0] && getenv("XBASED_HLE_CAPS")) {
         snprintf(g_caps_v, sizeof(g_caps_v), "%s", getenv("XBASED_HLE_CAPS"));
     }
@@ -176,7 +186,6 @@ static void caps_override(HleCaps *c)
         { "cbc", offsetof(HleCaps, cbc) },           { "d24s8", offsetof(HleCaps, d24s8) },
         { "4444", offsetof(HleCaps, x4444) },        { "bindless", offsetof(HleCaps, bindless) },
         { "dclamp", offsetof(HleCaps, depth_clamp) }, { "v3", offsetof(HleCaps, vfmt3) },
-        { "bda", offsetof(HleCaps, bda) },           { "ahb", offsetof(HleCaps, ahb) },
         { "fbfetch", offsetof(HleCaps, fbfetch) },   { "vk13", offsetof(HleCaps, vk13) },
         { "dynrender", offsetof(HleCaps, dyn_render) }, { "sync2", offsetof(HleCaps, sync2) },
         { "eds1", offsetof(HleCaps, eds1) },         { "eds2", offsetof(HleCaps, eds2) },
@@ -247,7 +256,7 @@ int hle_vk_init(void)
     vkEnumerateInstanceExtensionProperties(NULL, &nie, iext);
     const char *iexts[8];
     uint32_t nix = 0;
-#if defined(NC_DESKTOP) && !defined(_WIN32)
+#ifndef _WIN32
     /* Linux: the window system's surface extensions as SDL asks for them
      * (X11's or Wayland's), when the instance has them all */
     Uint32 nsdl = 0;
@@ -260,14 +269,10 @@ int hle_vk_init(void)
         iexts[nix++] = sdl_ext[i];
     }
 #else
-#ifdef _WIN32
-#define NC_SURFACE_EXT VK_KHR_WIN32_SURFACE_EXTENSION_NAME
-#else
-#define NC_SURFACE_EXT VK_KHR_ANDROID_SURFACE_EXTENSION_NAME
-#endif
-    if (has_ext(iext, nie, VK_KHR_SURFACE_EXTENSION_NAME) && has_ext(iext, nie, NC_SURFACE_EXT)) {
+    if (has_ext(iext, nie, VK_KHR_SURFACE_EXTENSION_NAME) &&
+        has_ext(iext, nie, VK_KHR_WIN32_SURFACE_EXTENSION_NAME)) {
         iexts[nix++] = VK_KHR_SURFACE_EXTENSION_NAME;
-        iexts[nix++] = NC_SURFACE_EXT;
+        iexts[nix++] = VK_KHR_WIN32_SURFACE_EXTENSION_NAME;
     }
 #endif
     VkInstanceCreateInfo ici = {
@@ -281,7 +286,6 @@ int hle_vk_init(void)
         return -1;
     }
     volkLoadInstanceOnly(v->inst);
-#ifdef NC_DESKTOP
     /* a PC may have several: a discrete GPU first, then an integrated one
      * (XBASED_GPU=N picks the Nth as the loader lists them) */
     uint32_t n = 0;
@@ -313,14 +317,6 @@ int hle_vk_init(void)
         }
         v->phys = all[best];
     }
-#else
-    uint32_t n = 1;
-    vkEnumeratePhysicalDevices(v->inst, &n, &v->phys);
-    if (!n) {
-        hle_log("xbased-hle-back", "vk: no physical device");
-        return -1;
-    }
-#endif
     vkGetPhysicalDeviceProperties(v->phys, &v->props);
     vkGetPhysicalDeviceMemoryProperties(v->phys, &v->mem);
 
@@ -347,6 +343,7 @@ int hle_vk_init(void)
     g_autofree VkExtensionProperties *ext = g_new(VkExtensionProperties, ne);
     vkEnumerateDeviceExtensionProperties(v->phys, NULL, &ne, ext);
     bool e_vids = has_ext(ext, ne, VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
+    bool e_lva = e_vids && has_ext(ext, ne, HLE_LEGACY_VATTR_EXT);     /* (it needs the other) */
     bool e_eds2 = has_ext(ext, ne, VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME);
     bool e_cbc = has_ext(ext, ne, VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
     bool e_pv = has_ext(ext, ne, VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
@@ -354,13 +351,11 @@ int hle_vk_init(void)
     bool e_4444 = has_ext(ext, ne, VK_EXT_4444_FORMATS_EXTENSION_NAME);
     bool e_iu8x = has_ext(ext, ne, "VK_EXT_index_type_uint8");
     bool e_iu8k = has_ext(ext, ne, "VK_KHR_index_type_uint8");
-    bool e_ahb = has_ext(ext, ne,
-                         VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME) &&
-                 has_ext(ext, ne, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
     bool e_eds3 = has_ext(ext, ne, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
     bool e_gpl = has_ext(ext, ne, VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) &&
                  has_ext(ext, ne, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
     bool e_lr = has_ext(ext, ne, VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME);
+    bool e_fbl = has_ext(ext, ne, VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
     bool e_pd = has_ext(ext, ne, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
     /* Below 1.3 (vk/compat.c): what 1.2 and 1.3 made core, from extensions;
      * a 1.2 device has 1.2's in its core (the structs are core 1.2's then) */
@@ -368,7 +363,6 @@ int hle_vk_init(void)
     const bool v13 = api >= VK_API_VERSION_1_3, v12 = api >= VK_API_VERSION_1_2;
     bool e_tl = v12 || has_ext(ext, ne, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
     bool e_di = v12 || has_ext(ext, ne, VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME);
-    bool e_bda = v12 || has_ext(ext, ne, VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
     bool e_hqr = v12 || has_ext(ext, ne, VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME);
     bool e_s2 = has_ext(ext, ne, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
     /* KHR_dynamic_rendering needs depth_stencil_resolve (and create_renderpass2) below 1.2 */
@@ -385,7 +379,7 @@ int hle_vk_init(void)
         v->inst = VK_NULL_HANDLE;
         return -2;
     }
-    {   /* debug: how guest RAM could be shared with the GPU */
+    {   /* the memory types (index:property flags), for reports */
         VkPhysicalDeviceMemoryProperties mp;
         vkGetPhysicalDeviceMemoryProperties(v->phys, &mp);
         char mt[160];
@@ -393,14 +387,12 @@ int hle_vk_init(void)
         for (uint32_t i = 0; i < mp.memoryTypeCount && o < (int)sizeof(mt) - 12; i++) {
             o += snprintf(mt + o, sizeof(mt) - (size_t)o, " %u:%x", i, mp.memoryTypes[i].propertyFlags);
         }
-        hle_log("xbased-hle-back", "vk: memory: host_ptr=%d dma_buf=%d fd=%d ahb=%d, types%s",
-                has_ext(ext, ne, "VK_EXT_external_memory_host"),
-                has_ext(ext, ne, "VK_EXT_external_memory_dma_buf"),
-                has_ext(ext, ne, "VK_KHR_external_memory_fd"), e_ahb, mt);
+        hle_log("xbased-hle-back", "vk: memory types%s", mt);
     }
 
     VkPhysicalDeviceVertexInputDynamicStateFeaturesEXT q_vids = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_INPUT_DYNAMIC_STATE_FEATURES_EXT };
+    HleLegacyVattrFeatures q_lva = { .sType = HLE_STYPE_LEGACY_VATTR_FEATURES };
     VkPhysicalDeviceExtendedDynamicState2FeaturesEXT q_eds2 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT };
     VkPhysicalDeviceCustomBorderColorFeaturesEXT q_cbc = {
@@ -419,6 +411,8 @@ int hle_vk_init(void)
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT };
     VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR q_lr = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR };
+    VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT q_fbl = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_FEATURES_EXT };
     VkPhysicalDeviceVulkan13Features q13 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
     VkPhysicalDeviceVulkan12Features q12 = {
@@ -430,8 +424,6 @@ int hle_vk_init(void)
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES };
     VkPhysicalDeviceDescriptorIndexingFeatures q_di = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES };
-    VkPhysicalDeviceBufferDeviceAddressFeatures q_bda = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES };
     VkPhysicalDeviceHostQueryResetFeatures q_hqr = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES };
     VkPhysicalDeviceSynchronization2Features q_s2 = {
@@ -442,11 +434,19 @@ int hle_vk_init(void)
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT };
     VkPhysicalDevicePipelineCreationCacheControlFeatures q_pcc = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES };
+#ifdef __linux__
+    const bool e_pw = has_ext(ext, ne, VK_KHR_SWAPCHAIN_EXTENSION_NAME) &&
+                      has_ext(ext, ne, VK_KHR_PRESENT_ID_EXTENSION_NAME) &&
+                      has_ext(ext, ne, VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
+    VkPhysicalDevicePresentIdFeaturesKHR q_pid = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR };
+    VkPhysicalDevicePresentWaitFeaturesKHR q_pw = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR };
+#endif
     VkBaseOutStructure *tail = v13 ? (VkBaseOutStructure *)&q13 : (VkBaseOutStructure *)&q;
     if (!v13) {
         if (e_tl) chain(&tail, &q_tl);
         if (e_di) chain(&tail, &q_di);
-        if (e_bda) chain(&tail, &q_bda);
         if (e_hqr) chain(&tail, &q_hqr);
         if (e_s2) chain(&tail, &q_s2);
         if (e_dr) chain(&tail, &q_dr);
@@ -454,6 +454,7 @@ int hle_vk_init(void)
         if (e_pcc) chain(&tail, &q_pcc);
     }
     if (e_vids) chain(&tail, &q_vids);
+    if (e_lva) chain(&tail, &q_lva);
     if (e_eds2) chain(&tail, &q_eds2);
     if (e_cbc) chain(&tail, &q_cbc);
     if (e_pv) chain(&tail, &q_pv);
@@ -463,6 +464,13 @@ int hle_vk_init(void)
     if (e_eds3) chain(&tail, &q_eds3);
     if (e_gpl) chain(&tail, &q_gpl);
     if (e_lr) chain(&tail, &q_lr);
+    if (e_fbl) chain(&tail, &q_fbl);
+#ifdef __linux__
+    if (e_pw) {
+        chain(&tail, &q_pid);
+        chain(&tail, &q_pw);
+    }
+#endif
     vkGetPhysicalDeviceFeatures2(v->phys, &q);
     /* the limits the bindless set and the samplers need (Vulkan 1.2's: a 1.1
      * device fails the floor without them) */
@@ -498,14 +506,19 @@ int hle_vk_init(void)
                            : e_di && q_di.shaderSampledImageArrayNonUniformIndexing;
 
     /* The floor: what every path needs. What some drivers lack and the back
-     * end works without (Mali, Xclipse, PowerVR) is enabled where present,
-     * the device Adreno gets unchanged: logicOp, dualSrcBlend, BC, EDS2,
-     * provoking vertex, depth clip, uint8 indices, BDA, AHB, vertex input. */
+     * end works without is enabled where present: logicOp, dualSrcBlend, BC,
+     * EDS2, provoking vertex, depth clip, uint8 indices, vertex input. */
     memset(c, 0, sizeof(*c));
     c->floor_ok = true;
     need(c, v->qfam != UINT32_MAX, "graphics queue");
     c->wide_lines = q.features.wideLines;
+    c->fill_lines = q.features.fillModeNonSolid;
+#ifdef XBASED_DOZEN
+    c->large_points = q.features.largePoints && !caps_off("lpoints");
+    c->point_quads = !c->large_points && q.features.geometryShader;
+#else
     need(c, q.features.largePoints, "largePoints");
+#endif
     c->depth_clamp = q.features.depthClamp;
     need(c, ok_tl, "timelineSemaphore");
     /* the bindless set: its arrays indexed nonuniformEXT, written while bound */
@@ -522,7 +535,7 @@ int hle_vk_init(void)
     c->sync2 = v13 || (e_s2 && q_s2.synchronization2);
     c->eds1 = v13 || (e_eds1 && q_eds1.extendedDynamicState);
     c->eds2 = v13 || (e_eds2 && q_eds2.extendedDynamicState2);
-    /* custom border colours and A4R4G4B4: substituted where missing (Mali's r26) */
+    /* custom border colours and A4R4G4B4: substituted where missing */
     c->cbc = e_cbc && q_cbc.customBorderColors;
     c->x4444 = e_4444 && q_4444.formatA4R4G4B4;
     if (!c->x4444 && v13) {             /* core in 1.3, its extension listed or not */
@@ -534,7 +547,7 @@ int hle_vk_init(void)
     }
     c->bc = q.features.textureCompressionBC;
     if (!c->bc) {
-        /* the formats without the feature (Xclipse; PowerVR's D-Series) */
+        /* the formats themselves, without the feature */
         static const VkFormat k_bc[3] = { VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_FORMAT_BC2_UNORM_BLOCK,
                                           VK_FORMAT_BC3_UNORM_BLOCK };
         const VkFormatFeatureFlags want = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
@@ -548,12 +561,13 @@ int hle_vk_init(void)
         }
     }
     c->vids = e_vids && q_vids.vertexInputDynamicState;
+    c->legacy_vattr = c->vids && e_lva && q_lva.legacyVertexAttributes && !caps_off("lva");
     c->push = v->props.limits.maxPushConstantsSize >= HLE_PUSH_BYTES;
     c->push_desc = e_pd;
     c->cbc_any = q_cbc.customBorderColorWithoutFormat &&
                  p_cbc.maxCustomBorderColorSamplers >= HLE_MAX_SAMPLERS;
-    {   /* D24S8, unless it can't be filtered and D32S8 can (PowerVR's shadow
-         * maps are gathered linearly, psh.c); Xclipse has no D24S8 at all */
+    {   /* D24S8, unless it can't be filtered and D32S8 can (shadow maps are
+         * gathered linearly, psh.c); AMD's drivers have no D24S8 at all */
         VkFormatProperties dp, fp;
         const VkFormatFeatureFlags ds = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
                                         VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
@@ -564,8 +578,6 @@ int hle_vk_init(void)
                    ((dp.optimalTilingFeatures & lin) == lin || (fp.optimalTilingFeatures & lin) != lin);
     }
     c->vfmt3 = true;
-    c->bda = v13 ? q12.bufferDeviceAddress : e_bda && q_bda.bufferDeviceAddress;
-    c->ahb = e_ahb;
     c->max_lod_bias = v->props.limits.maxSamplerLodBias;
     c->max_aniso = v->props.limits.maxSamplerAnisotropy;
     /* (unused, enabled where present: on 1.3 only) */
@@ -579,6 +591,8 @@ int hle_vk_init(void)
     /* local read is dynamic rendering's: 1.3 devices only */
     c->local_read = v13 && e_lr && q_lr.dynamicRenderingLocalRead;
     c->fbfetch = c->local_read && !getenv("XBASED_HLE_NO_FBFETCH");
+    /* feedback loops in dynamic rendering's passes (compat.c's render passes don't take them) */
+    c->fbloop = v13 && e_fbl && q_fbl.attachmentFeedbackLoopLayout && !getenv("XBASED_HLE_NO_FBLOOP");
     c->exec_props = has_ext(ext, ne, VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
     c->aniso = q.features.samplerAnisotropy;
     c->host_query_reset = v13 ? q12.hostQueryReset : e_hqr && q_hqr.hostQueryReset;
@@ -586,6 +600,20 @@ int hle_vk_init(void)
                            : e_pcc && q_pcc.pipelineCreationCacheControl;
     c->occl_precise = q.features.occlusionQueryPrecise;
     c->swapchain = nix && has_ext(ext, ne, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+#ifdef __linux__
+    c->present_wait = c->swapchain && e_pw && q_pid.presentId && q_pw.presentWait && !getenv("XBASED_HLE_NO_PRESENT_WAIT");
+#endif
+#ifdef _WIN32
+    c->share = e_tl && has_ext(ext, ne, VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME) &&
+               has_ext(ext, ne, VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME);
+    {
+        VkPhysicalDeviceIDProperties idp = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
+        VkPhysicalDeviceProperties2 ip2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &idp };
+        vkGetPhysicalDeviceProperties2(v->phys, &ip2);
+        memcpy(c->luid, idp.deviceLUID, 8);
+        c->luid_valid = idp.deviceLUIDValid != 0;
+    }
+#endif
     VkFormatProperties fp;
     vkGetPhysicalDeviceFormatProperties(v->phys, VK_FORMAT_R16G16_SSCALED, &fp);
     c->sscaled = fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;
@@ -606,7 +634,7 @@ int hle_vk_init(void)
     }
 
     /* Enable exactly the features used (never "everything supported"), and
-     * those the floor used to need where present (Adreno's device as before). */
+     * those the floor used to need where present. */
     const bool u_vids = e_vids && q_vids.vertexInputDynamicState;
     const bool u_eds2 = v13 ? e_eds2 && q_eds2.extendedDynamicState2 : c->eds2;
     const bool u_pv = e_pv && q_pv.provokingVertexLast;
@@ -638,18 +666,24 @@ int hle_vk_init(void)
         .sType = q_gpl.sType, .graphicsPipelineLibrary = VK_TRUE };
     VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR f_lr = {
         .sType = q_lr.sType, .dynamicRenderingLocalRead = VK_TRUE };
+    VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT f_fbl = {
+        .sType = q_fbl.sType, .attachmentFeedbackLoopLayout = VK_TRUE };
     VkPhysicalDeviceVulkan13Features f13 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
         .synchronization2 = VK_TRUE, .dynamicRendering = VK_TRUE,
         .pipelineCreationCacheControl = c->cache_control,
         /* SPIR-V 1.6: glslang makes a discard a demote */
         .shaderDemoteToHelperInvocation = q13.shaderDemoteToHelperInvocation };
+    /* the descriptor indexing parts only for the bindless set, as below 1.3
+     * (f_di): a 1.3 driver without them refused the device otherwise
+     * (VK_ERROR_FEATURE_NOT_PRESENT), and the draws' own sets need none of
+     * them (Mesa's hasvk on Broadwell's HD 5500, #378) */
     VkPhysicalDeviceVulkan12Features f12 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &f13,
-        .timelineSemaphore = VK_TRUE, .bufferDeviceAddress = c->bda,
-        .runtimeDescriptorArray = VK_TRUE, .descriptorBindingPartiallyBound = VK_TRUE,
-        .descriptorBindingSampledImageUpdateAfterBind = VK_TRUE,
-        .shaderSampledImageArrayNonUniformIndexing = VK_TRUE,
+        .timelineSemaphore = VK_TRUE,
+        .runtimeDescriptorArray = c->bindless, .descriptorBindingPartiallyBound = c->bindless,
+        .descriptorBindingSampledImageUpdateAfterBind = c->bindless,
+        .shaderSampledImageArrayNonUniformIndexing = c->bindless,
         .hostQueryReset = c->host_query_reset };
     VkPhysicalDeviceFeatures2 f = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = v13 ? &f12 : NULL };
@@ -661,8 +695,6 @@ int hle_vk_init(void)
         .descriptorBindingPartiallyBound = VK_TRUE,
         .descriptorBindingSampledImageUpdateAfterBind = VK_TRUE,
         .shaderSampledImageArrayNonUniformIndexing = VK_TRUE };
-    VkPhysicalDeviceBufferDeviceAddressFeatures f_bda = {
-        .sType = q_bda.sType, .bufferDeviceAddress = VK_TRUE };
     VkPhysicalDeviceHostQueryResetFeatures f_hqr = {
         .sType = q_hqr.sType, .hostQueryReset = VK_TRUE };
     VkPhysicalDeviceSynchronization2Features f_s2 = {
@@ -674,7 +706,13 @@ int hle_vk_init(void)
     VkPhysicalDevicePipelineCreationCacheControlFeatures f_pcc = {
         .sType = q_pcc.sType, .pipelineCreationCacheControl = VK_TRUE };
     f.features.wideLines = c->wide_lines;
+    f.features.fillModeNonSolid = c->fill_lines;
+#ifdef XBASED_DOZEN
+    f.features.largePoints = c->large_points;
+    f.features.geometryShader = c->point_quads;
+#else
     f.features.largePoints = VK_TRUE;
+#endif
     f.features.depthClamp = c->depth_clamp;
     f.features.shaderSampledImageArrayDynamicIndexing = !c->bindless;
     f.features.logicOp = q.features.logicOp;
@@ -684,11 +722,12 @@ int hle_vk_init(void)
     f.features.occlusionQueryPrecise = c->occl_precise;
     f_vids.pNext = NULL;
     f_vids.vertexInputDynamicState = VK_TRUE;
+    HleLegacyVattrFeatures f_lva = { .sType = HLE_STYPE_LEGACY_VATTR_FEATURES,
+                                     .legacyVertexAttributes = VK_TRUE };
     tail = v13 ? (VkBaseOutStructure *)&f13 : (VkBaseOutStructure *)&f;
     if (!v13) {
         chain(&tail, &f_tl);
         if (c->bindless) chain(&tail, &f_di);
-        if (c->bda) chain(&tail, &f_bda);
         if (c->host_query_reset) chain(&tail, &f_hqr);
         if (c->sync2) chain(&tail, &f_s2);
         if (c->dyn_render) chain(&tail, &f_dr);
@@ -696,6 +735,7 @@ int hle_vk_init(void)
         if (c->cache_control) chain(&tail, &f_pcc);
     }
     if (u_vids) chain(&tail, &f_vids);
+    if (c->legacy_vattr) chain(&tail, &f_lva);
     if (u_eds2) chain(&tail, &f_eds2);
     if (c->cbc) chain(&tail, &f_cbc);
     if (u_pv) chain(&tail, &f_pv);
@@ -705,6 +745,15 @@ int hle_vk_init(void)
     if (c->eds3) chain(&tail, &f_eds3);
     if (c->gpl) chain(&tail, &f_gpl);
     if (c->fbfetch) chain(&tail, &f_lr);
+    if (c->fbloop) chain(&tail, &f_fbl);
+#ifdef __linux__
+    VkPhysicalDevicePresentIdFeaturesKHR f_pid = { .sType = q_pid.sType, .presentId = VK_TRUE };
+    VkPhysicalDevicePresentWaitFeaturesKHR f_pw = { .sType = q_pw.sType, .presentWait = VK_TRUE };
+    if (c->present_wait) {
+        chain(&tail, &f_pid);
+        chain(&tail, &f_pw);
+    }
+#endif
 
     const char *exts[32];
     uint32_t nx = 0;
@@ -712,8 +761,14 @@ int hle_vk_init(void)
         if (!v12) {                     /* core in 1.2 */
             exts[nx++] = VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME;
             if (c->bindless) exts[nx++] = VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME;
-            if (c->bda) exts[nx++] = VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME;
             if (c->host_query_reset) exts[nx++] = VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME;
+#ifdef XBASED_DOZEN
+        } else if (c->bindless && has_ext(ext, ne, VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME)) {
+            /* named too where 1.2 has it: Dozen binds its descriptors from
+             * the heap (what the sets' unsized arrays need) only for the
+             * extension or 1.2's descriptorIndexing, not for f_di's parts */
+            exts[nx++] = VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME;
+#endif
         }
         if (c->sync2) exts[nx++] = VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME;
         if (c->dyn_render) {
@@ -727,16 +782,13 @@ int hle_vk_init(void)
         if (c->cache_control) exts[nx++] = VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME;
     }
     if (u_vids) exts[nx++] = VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME;
+    if (c->legacy_vattr) exts[nx++] = HLE_LEGACY_VATTR_EXT;
     if (u_eds2) exts[nx++] = VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME;
     if (c->cbc) exts[nx++] = VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME;
     if (u_pv) exts[nx++] = VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME;
     if (u_dce) exts[nx++] = VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME;
     if (u_4444) exts[nx++] = VK_EXT_4444_FORMATS_EXTENSION_NAME;
     if (u_iu8) exts[nx++] = e_iu8k ? "VK_KHR_index_type_uint8" : "VK_EXT_index_type_uint8";
-    if (c->ahb) {
-        exts[nx++] = VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME;
-        exts[nx++] = VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME;
-    }
     if (c->eds3) exts[nx++] = VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME;
     if (c->gpl) {
         exts[nx++] = VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME;
@@ -748,9 +800,24 @@ int hle_vk_init(void)
             exts[nx++] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
         }
     }
+    if (c->fbloop) {
+        exts[nx++] = VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME;
+    }
     if (c->swapchain) {
         exts[nx++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     }
+#ifdef __linux__
+    if (c->present_wait) {
+        exts[nx++] = VK_KHR_PRESENT_ID_EXTENSION_NAME;
+        exts[nx++] = VK_KHR_PRESENT_WAIT_EXTENSION_NAME;
+    }
+#endif
+#ifdef _WIN32
+    if (c->share) {
+        exts[nx++] = VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME;
+        exts[nx++] = VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME;
+    }
+#endif
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -772,22 +839,29 @@ int hle_vk_init(void)
     hle_batch_install(&v->t);           /* strip batching sees every recorded command */
     g_hle_glsl_vk11 = !c->vk13;
     v->t.vkGetDeviceQueue(v->dev, v->qfam, 0, &v->queue);
-    v->get_ahb_props = c->ahb ? (PFN_vkGetAndroidHardwareBufferPropertiesANDROID)
-        vkGetDeviceProcAddr(v->dev, "vkGetAndroidHardwareBufferPropertiesANDROID") : NULL;
     hle_log("xbased-hle-back", "vk: device \"%s\" api %u.%u.%u driver 0x%x floor=ok "
-            "plus: gpl=%d eds3=%d dbuf=%d m5=%d sscaled=%d local_read=%d fbfetch=%d cache_control=%d "
-            "swapchain=%d",
+            "plus: gpl=%d eds3=%d dbuf=%d m5=%d sscaled=%d local_read=%d fbfetch=%d fbloop=%d "
+            "cache_control=%d swapchain=%d legacy_vattr=%d present_wait=%d",
             v->props.deviceName, VK_API_VERSION_MAJOR(v->props.apiVersion),
             VK_API_VERSION_MINOR(v->props.apiVersion),
             VK_API_VERSION_PATCH(v->props.apiVersion), v->props.driverVersion,
             c->gpl, c->eds3, c->descriptor_buffer, c->maint5, c->sscaled,
-            c->local_read, c->fbfetch, c->cache_control, c->swapchain);
+            c->local_read, c->fbfetch, c->fbloop, c->cache_control, c->swapchain, c->legacy_vattr,
+            c->present_wait);
     hle_log("xbased-hle-back", "vk: bc=%d vids=%d push=%d push_desc=%d cbc=%d cbc_any=%d "
-            "x4444=%d d24s8=%d bda=%d ahb=%d vk13=%d dyn_render=%d sync2=%d eds1=%d eds2=%d "
+            "x4444=%d d24s8=%d vk13=%d dyn_render=%d sync2=%d eds1=%d eds2=%d "
+#ifdef XBASED_DOZEN
+            "bindless=%d depth_clamp=%d large_points=%d point_quads=%d (0: the substitute runs)",
+            c->bc, c->vids, c->push, c->push_desc, c->cbc, c->cbc_any, c->x4444, c->d24s8, c->vk13,
+            c->dyn_render, c->sync2, c->eds1, c->eds2, c->bindless, c->depth_clamp,
+            c->large_points, c->point_quads);
+#else
             "bindless=%d depth_clamp=%d (0: the substitute runs)", c->bc, c->vids, c->push,
-            c->push_desc, c->cbc, c->cbc_any, c->x4444, c->d24s8, c->bda, c->ahb, c->vk13,
+            c->push_desc, c->cbc, c->cbc_any, c->x4444, c->d24s8, c->vk13,
             c->dyn_render, c->sync2, c->eds1, c->eds2, c->bindless, c->depth_clamp);
-    hle_quirks_init(v->phys);           /* what this driver needs worked around */
+#endif
+    hle_quirks_init(v->phys, c->legacy_vattr); /* what this driver needs worked around */
+    hle_drvcrash_init(v->phys);         /* pipelines that crashed it before (drvcrash.h) */
     return 0;
 }
 

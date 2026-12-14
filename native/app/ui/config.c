@@ -2,11 +2,18 @@
  * xbased front end — settings files (config.h).
  */
 #include "native/app/ui/config.h"
+#ifdef XBASED_UWP
+#include "native/compat/uwp/uwp.h"
+#endif
 
 #include <SDL3/SDL.h>
+#include <dirent.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -57,6 +64,18 @@ static void trim(char *s)
     memmove(s, s + i, strlen(s + i) + 1);
 }
 
+FILE *cfg_open(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+#ifdef _WIN32
+    for (int i = 0; !f && errno == EACCES && i < 40; i++) {
+        SDL_Delay(5);
+        f = fopen(path, "rb");
+    }
+#endif
+    return f;
+}
+
 void cfg_load(Config *c, const char *path)
 {
     /* path may be c's own (a reload: cfg_load(c, c->path)): kept before
@@ -68,7 +87,7 @@ void cfg_load(Config *c, const char *path)
     snprintf(c->path, sizeof(c->path), "%s", p);
     path = c->path;
     seen_now(path);
-    FILE *f = fopen(path, "rb");
+    FILE *f = cfg_open(path);
     if (!f) {
         return;
     }
@@ -99,17 +118,28 @@ void cfg_load(Config *c, const char *path)
     fclose(f);
 }
 
+/* The settings written to a file of this process's own, then put in the
+ * file's place in one step (#601). Two processes saving at once (the two
+ * dashboards a game's quit left) shared one ".tmp": the second emptied the
+ * first's as it was written, and its remove took away the file the first had
+ * just put in place, so there was no settings file left; the next start had
+ * the defaults and saved them over everything. Removed before the rename, the
+ * file was also missing for a moment, and read then, it was the defaults too. */
 bool cfg_save(const Config *c)
 {
     char tmp[1100];
-    snprintf(tmp, sizeof(tmp), "%s.tmp", c->path);
+#ifdef _WIN32
+    snprintf(tmp, sizeof(tmp), "%s.%lu.tmp", c->path, (unsigned long)GetCurrentProcessId());
+#else
+    snprintf(tmp, sizeof(tmp), "%s.%ld.tmp", c->path, (long)getpid());
+#endif
     FILE *f = fopen(tmp, "wb");
     if (!f) {
         return false;
     }
-    /* the header (xbased's earlier one becomes xbased's) */
+    /* the header: the file's own comments, or xbased's */
     const char *head = "# xbased options, one a line (the command line's come after and win)\n";
-    fputs(c->comments[0] && strncmp(c->comments, "# xbased options", 15) ? c->comments : head, f);
+    fputs(c->comments[0] ? c->comments : head, f);
     for (int i = 0; i < c->n; i++) {
         if (c->flag[i]) {
             fprintf(f, "%s\n", c->key[i]);
@@ -117,9 +147,20 @@ bool cfg_save(const Config *c)
             fprintf(f, "%s=%s\n", c->key[i], c->val[i]);
         }
     }
-    fclose(f);
-    remove(c->path);
-    const bool ok = rename(tmp, c->path) == 0;
+    bool ok = !ferror(f);
+    ok = fclose(f) == 0 && ok;     /* (a disk that's full: the old file kept) */
+    /* in its place at once (Windows: a reader that has it open for that
+     * moment refuses the replace, tried again) */
+    for (int i = 0; ok && i < 40 && !SDL_RenamePath(tmp, c->path); i++) {
+        if (i == 39) {
+            ok = false;
+        } else {
+            SDL_Delay(5);
+        }
+    }
+    if (!ok) {
+        remove(tmp);
+    }
     seen_now(c->path);
     return ok;
 }
@@ -177,13 +218,57 @@ void cfg_set_bool(Config *c, const char *key, bool v)
 
 bool cfg_shaders_migrate(Config *c)
 {
-    if (cfg_get(c, "shaders.reset")) {
-        return false;
+    bool had = false;
+    /* 2 (1.1): every install starts in the hybrid mode once, whatever it had
+     * chosen (shaders, the old asyncpipe and prebuild); the choice made after
+     * that stays */
+    const char *reset = cfg_get(c, "shaders.reset");
+    if (!reset || atoi(reset) < 2) {
+        had = cfg_get(c, "asyncpipe") || cfg_get(c, "prebuild") || cfg_get(c, "shaders");
+        cfg_unset(c, "asyncpipe");
+        cfg_unset(c, "prebuild");
+        cfg_unset(c, "shaders");
+        cfg_set(c, "shaders.reset", "4");
+    } else if (atoi(reset) < 3) {
+        /* 3 (1.1.2): the cached shaders built before the game, on by default
+         * now: an earlier choice of it goes once */
+        had = cfg_get(c, "prebuild") != NULL;
+        cfg_unset(c, "prebuild");
+        cfg_set(c, "shaders.reset", "3");
     }
-    const bool had = cfg_get(c, "asyncpipe") || cfg_get(c, "prebuild");
-    cfg_unset(c, "asyncpipe");
-    cfg_unset(c, "prebuild");
-    cfg_set(c, "shaders.reset", "1");
+    reset = cfg_get(c, "shaders.reset");
+    if (atoi(reset) < 4) {
+        /* 4 (1.2): another GPU layer (1.0.94's, with its own interpreters):
+         * the shader mode chosen for 1.1's goes once, every install in the
+         * hybrid mode, the default */
+        had |= cfg_get(c, "shaders") != NULL;
+        cfg_unset(c, "shaders");
+        cfg_set(c, "shaders.reset", "4");
+    }
+    reset = cfg_get(c, "shaders.reset");
+    if (atoi(reset) < 5) {
+        /* 5 (after 1.2.34): the interpreters on every GPU now (AMD's, Dozen's,
+         * without pipeline libraries): the shader mode chosen before goes
+         * once, every install in the hybrid mode */
+        had |= cfg_get(c, "shaders") != NULL;
+        cfg_unset(c, "shaders");
+        cfg_set(c, "shaders.reset", "5");
+    }
+    /* the GPU precision (1.1.2's exact or fast): this layer hasn't it */
+    if (cfg_get(c, "precision")) {
+        cfg_unset(c, "precision");
+        had = true;
+    }
+    /* the asynchronous shaders' switch (asyncpipe) as the mode it was: on, "async";
+     * off, the default one */
+    const char *a = cfg_get(c, "asyncpipe");
+    if (a) {
+        if (strcmp(a, "0")) {
+            cfg_set(c, "shaders", "async");
+        }
+        cfg_unset(c, "asyncpipe");
+        had = true;
+    }
     return had;
 }
 
@@ -239,6 +324,73 @@ const char *cfg_exe_dir(void)
     return b ? b : "./";
 }
 
+const char *cfg_global_path(void)
+{
+    const char *e = getenv("XBASED_CONFIG");
+    if (e && e[0]) {
+        return e;
+    }
+    static char p[1100];
+    snprintf(p, sizeof(p), "%sxbased.ini", cfg_data_dir());
+    return p;
+}
+
+/* a folder's contents removed, the folder kept; the files removed */
+static int rm_inside(const char *dir)
+{
+    DIR *d = opendir(dir);
+    if (!d) {
+        return 0;
+    }
+    int n = 0;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) {
+            continue;
+        }
+        char p[1400];
+        snprintf(p, sizeof(p), "%s/%s", dir, e->d_name);
+        struct stat st;
+        if (stat(p, &st) != 0) {
+            continue;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            n += rm_inside(p);
+            rmdir(p);
+        } else if (remove(p) == 0) {
+            n++;
+        }
+    }
+    closedir(d);
+    return n;
+}
+
+int cfg_clear_game_cache(const char *hdd)
+{
+    char root[1100];
+    if (hdd && hdd[0]) {
+        snprintf(root, sizeof(root), "%s", hdd);
+    } else {
+        snprintf(root, sizeof(root), "%shdd", cfg_data_dir());
+    }
+    struct stat st;
+    if (stat(root, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        return -1;
+    }
+    int n = 0;
+    for (int p = 3; p <= 5; p++) {
+        char path[1200];
+        snprintf(path, sizeof(path), "%s/Partition%d", root, p);
+        n += rm_inside(path);
+        /* its FATX head: zeros read back, the title formats it anew */
+        snprintf(path, sizeof(path), "%s/raw-partition%d.bin", root, p);
+        if (remove(path) == 0) {
+            n++;
+        }
+    }
+    return n;
+}
+
 const char *cfg_data_dir(void)
 {
     static char dir[1024];
@@ -248,7 +400,12 @@ const char *cfg_data_dir(void)
     const char *exe = cfg_exe_dir();
     char probe[1100];
     snprintf(probe, sizeof(probe), "%sportable.txt", exe);
-#ifdef _WIN32
+#if defined(XBASED_UWP)
+    /* the Xbox: the app's own folder on the console (LocalState), the
+     * USB drive left to the games */
+    (void)probe;
+    snprintf(dir, sizeof(dir), "%s", uwp_local_dir());
+#elif defined(_WIN32)
     /* Portable: the exe's folder, if it can be written. Program Files, a
      * read-only copy or Windows' controlled folder access (Desktop,
      * Documents) let nothing be created there: the hdd, a game's cache and
@@ -278,6 +435,56 @@ const char *cfg_data_dir(void)
     }
 #endif
     return dir;
+}
+
+static void settings_dir(char *out, size_t n)
+{
+    snprintf(out, n, "%ssettings", cfg_data_dir());
+#ifdef XBASED_UWP
+    cfg_make_dir(out);
+#else
+    SDL_CreateDirectory(out);
+#endif
+}
+
+void cfg_game_path(const char *key, char *out, size_t n)
+{
+    char d[1100];
+    settings_dir(d, sizeof(d));
+    snprintf(out, n, "%s/%s.ini", d, key);
+    if (!SDL_GetPathInfo(out, NULL)) {
+        char old[1200];
+        snprintf(old, sizeof(old), "%sgames/%s.ini", cfg_data_dir(), key);
+        if (SDL_GetPathInfo(old, NULL)) {
+            SDL_RenamePath(old, out);
+        }
+    }
+}
+
+int cfg_game_settings_move(void)
+{
+    char games[1100], d[1100];
+    snprintf(games, sizeof(games), "%sgames", cfg_data_dir());
+    int n = 0, moved = 0;
+    char **names = SDL_GlobDirectory(games, "*.ini", SDL_GLOB_CASEINSENSITIVE, &n);
+    if (!names || !n) {
+        SDL_free(names);
+        return 0;
+    }
+    settings_dir(d, sizeof(d));
+    for (int i = 0; i < n; i++) {
+        char from[1300], to[1300];
+        if (strchr(names[i], '/') || strchr(names[i], '\\')) {
+            continue;   /* (the games folder's own files only, not a game folder's) */
+        }
+        snprintf(from, sizeof(from), "%s/%s", games, names[i]);
+        snprintf(to, sizeof(to), "%s/%s", d, names[i]);
+        if (!SDL_GetPathInfo(to, NULL) && SDL_RenamePath(from, to)) {
+            moved++;
+        }
+    }
+    SDL_free(names);
+    return moved;
 }
 
 bool cfg_run(const char *const *args)
@@ -347,3 +554,36 @@ bool cfg_run(const char *const *args)
     return code == 0;
 #endif
 }
+
+#ifdef XBASED_UWP
+bool cfg_make_dir(const char *dir)
+{
+    /* the folders made this run: asked again, nothing is done (each make is
+     * a slow call through the broker, and a screen of covers asked for one
+     * at every picture) */
+    static SDL_SpinLock lock;
+    static char made[8][1100];
+    static int next;
+    SDL_LockSpinlock(&lock);
+    for (int i = 0; i < 8; i++) {
+        if (!strcmp(made[i], dir)) {
+            SDL_UnlockSpinlock(&lock);
+            return true;
+        }
+    }
+    SDL_UnlockSpinlock(&lock);
+    if (!SDL_CreateDirectory(dir)) {
+        return false;
+    }
+    SDL_LockSpinlock(&lock);
+    snprintf(made[next], sizeof(made[next]), "%s", dir);
+    next = (next + 1) % 8;
+    SDL_UnlockSpinlock(&lock);
+    return true;
+}
+
+bool cfg_fetch(const char *url, const char *to, int max_s, const char *accept)
+{
+    return uwp_http_get(url, to, max_s, accept);
+}
+#endif

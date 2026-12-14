@@ -21,6 +21,7 @@ typedef struct HleDispSlot {
     bool held;
     uint32_t swap_id;
     uint64_t value;
+    uint64_t due_ns;            /* when it is due on screen (hle_disp_present_at; 0: as it comes) */
 } HleDispSlot;
 
 static struct {
@@ -33,6 +34,7 @@ static struct {
     HleDispStats st;
     bool present_late;          /* hle_disp_present_late */
     uint32_t want;              /* ... the latest swap presented before it was written */
+    uint64_t want_due;          /* ... and when it is due */
     uint32_t fronts;            /* frames made front so far (hle_disp_wait_front) */
 } g_disp;
 
@@ -243,8 +245,10 @@ int hle_disp_begin_write(uint32_t swap_id, uint64_t value)
         s->swap_id = swap_id;
         hle_hitch_frame(swap_id, HLE_FR_WRITE);
         s->value = value;
+        s->due_ns = 0;
         g_disp.st.written++;
         if (g_disp.present_late && swap_id <= g_disp.want) {
+            s->due_ns = swap_id == g_disp.want ? g_disp.want_due : 0;
             to_front(pick, swap_id);      /* presented already */
         }
     } else if (s_none++ < 8) {
@@ -280,6 +284,11 @@ void hle_disp_present_late(bool on)
 
 bool hle_disp_present(uint32_t swap_id)
 {
+    return hle_disp_present_at(swap_id, 0);
+}
+
+bool hle_disp_present_at(uint32_t swap_id, uint64_t due_ns)
+{
     bool found = false;
     if (!g_disp.inited) {
         return false;
@@ -288,6 +297,7 @@ bool hle_disp_present(uint32_t swap_id)
     for (int i = 0; i < HLE_DISP_SLOTS; i++) {
         HleDispSlot *s = &g_disp.s[i];
         if (s->state != SLOT_FREE && s->swap_id == swap_id) {
+            s->due_ns = due_ns;
             to_front(i, swap_id);
             found = true;
             break;
@@ -295,6 +305,7 @@ bool hle_disp_present(uint32_t swap_id)
     }
     if (!found && g_disp.present_late && swap_id > g_disp.want) {
         g_disp.want = swap_id;            /* applies when the frame is written */
+        g_disp.want_due = due_ns;
     }
     hle_cond_broadcast(&g_disp.cond);
     hle_mutex_unlock(&g_disp.lock);
@@ -318,7 +329,8 @@ bool hle_disp_acquire(HleDispFrame *f)
                 shown = s_last_shown;
             }
             s->held = true;
-            *f = (HleDispFrame){ i, g_disp.gen, s->swap_id, g_disp.w, g_disp.h, s->value, s->img, s->view };
+            *f = (HleDispFrame){ i, g_disp.gen, s->swap_id, g_disp.w, g_disp.h, s->value, s->img, s->view,
+                                 s->due_ns };
             found = true;
             break;
         }
@@ -328,89 +340,6 @@ bool hle_disp_acquire(HleDispFrame *f)
         hle_hitch_frame(shown, HLE_FR_SHOWN);   /* a new frame on screen */
     }
     return found;
-}
-
-uint8_t *hle_disp_read_front(uint32_t *w, uint32_t *h)
-{
-    HleDispFrame f;
-    if (!hle_vk_ready() || !hle_disp_acquire(&f)) {
-        return NULL;
-    }
-    const VkDeviceSize size = (VkDeviceSize)f.w * f.h * 4;
-    uint8_t *out = NULL;
-    VkBuffer buf = VK_NULL_HANDLE;
-    VkDeviceMemory mem = VK_NULL_HANDLE;
-    VkCommandPool pool = VK_NULL_HANDLE;
-    VkFence fence = VK_NULL_HANDLE;
-    hle_disp_use_begin();
-    VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
-                               .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT };
-    VkMemoryRequirements mr = { 0 };
-    int mt = -1;
-    if (T.vkCreateBuffer(g_hvk.dev, &bci, NULL, &buf) == VK_SUCCESS) {
-        T.vkGetBufferMemoryRequirements(g_hvk.dev, buf, &mr);
-        mt = hle_vk_memtype(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                            VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
-    }
-    VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-                                 .allocationSize = mr.size, .memoryTypeIndex = (uint32_t)mt };
-    VkCommandPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-                                    .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
-                                    .queueFamilyIndex = g_hvk.qfam };
-    VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
-    VkCommandBuffer cb = VK_NULL_HANDLE;
-    if (mt >= 0 && T.vkAllocateMemory(g_hvk.dev, &mai, NULL, &mem) == VK_SUCCESS &&
-        T.vkBindBufferMemory(g_hvk.dev, buf, mem, 0) == VK_SUCCESS &&
-        T.vkCreateCommandPool(g_hvk.dev, &pci, NULL, &pool) == VK_SUCCESS &&
-        T.vkCreateFence(g_hvk.dev, &fci, NULL, &fence) == VK_SUCCESS) {
-        VkCommandBufferAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-                                           .commandPool = pool,
-                                           .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-                                           .commandBufferCount = 1 };
-        T.vkAllocateCommandBuffers(g_hvk.dev, &ai, &cb);
-    }
-    if (cb) {
-        VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-                                        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
-        T.vkBeginCommandBuffer(cb, &bi);
-        hle_img_barrier(cb, f.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-        VkBufferImageCopy r = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-                                .imageExtent = { f.w, f.h, 1 } };
-        T.vkCmdCopyImageToBuffer(cb, f.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1, &r);
-        hle_img_barrier(cb, f.img, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        T.vkEndCommandBuffer(cb);
-        VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1,
-                            .pCommandBuffers = &cb };
-        hle_vk_queue_lock();
-        VkResult r2 = T.vkQueueSubmit(g_hvk.queue, 1, &si, fence);
-        hle_vk_queue_unlock();
-        void *p = NULL;
-        if (hle_vk_check(r2, "vkQueueSubmit (capture)") && T.vkWaitForFences(g_hvk.dev, 1, &fence, VK_TRUE, 2000000000ull) == VK_SUCCESS &&
-            T.vkMapMemory(g_hvk.dev, mem, 0, size, 0, &p) == VK_SUCCESS) {
-            out = g_malloc(size);
-            memcpy(out, p, size);
-            T.vkUnmapMemory(g_hvk.dev, mem);
-            *w = f.w;
-            *h = f.h;
-        }
-    }
-    hle_disp_use_end();
-    if (fence) {
-        T.vkDestroyFence(g_hvk.dev, fence, NULL);
-    }
-    if (pool) {
-        T.vkDestroyCommandPool(g_hvk.dev, pool, NULL);
-    }
-    if (buf) {
-        T.vkDestroyBuffer(g_hvk.dev, buf, NULL);
-    }
-    if (mem) {
-        T.vkFreeMemory(g_hvk.dev, mem, NULL);
-    }
-    hle_disp_release(f.slot);
-    return out;
 }
 
 void hle_disp_release(int slot)

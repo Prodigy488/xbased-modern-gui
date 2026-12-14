@@ -1,5 +1,5 @@
 #!/bin/bash
-# xbased's Linux release: an AppImage of the executable, its fonts and mods,
+# xbased's Linux release: an AppImage of the executable, its fonts, mods and shader presets,
 # the docs and licenses, in dist/xbased-<version>-x86_64.AppImage.
 #   tools/release/package_linux.sh [build dir] [out dir] [version]
 # appimagetool is fetched once into the out dir (or taken from $APPIMAGETOOL).
@@ -7,7 +7,7 @@ set -euo pipefail
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 BUILD=${1:-$REPO/../build/linux}
 OUT=${2:-$REPO/../dist}
-VERSION=${3:-1.0.35}
+VERSION=${3:-$(sed -n 's/^set(XBASED_VERSION \([0-9.]*\))$/\1/p' "$REPO/native/cmake/app_win.cmake")}   # the build's own
 APPDIR=$OUT/xbased.AppDir
 mkdir -p "$OUT"
 rm -rf "$APPDIR"
@@ -20,9 +20,13 @@ strip --strip-debug "$APPDIR/usr/bin/xbased" 2>/dev/null || true
 cp -r "$REPO/native/app/ui/fonts" "$APPDIR/usr/bin/fonts"
 cp -r "$REPO/mods" "$APPDIR/usr/bin/mods"
 cp -r "$REPO/cheats" "$APPDIR/usr/bin/cheats"
+# the shader presets and librashader, which runs them (the build's copy, from
+# tools/fetch_deps.sh: hw/xbox/hle/vk/slang.c loads it from beside the program)
+cp -r "$REPO/shaders" "$APPDIR/usr/bin/shaders"
+[ -f "$BUILD/librashader.so" ] || { echo "no librashader.so in the build (tools/fetch_deps.sh, then build again)"; exit 1; }
+install -m 755 "$BUILD/librashader.so" "$APPDIR/usr/bin/librashader.so"
 mv "$APPDIR/usr/bin/mods/README.md" "$APPDIR/usr/share/doc/xbased/MODS.md"   # how to add patches
-README=$REPO/docs/xbased/README.md; [ -f "$README" ] || README=$REPO/README.md
-cp "$README" "$REPO/COPYING" "$REPO/LICENSE" "$APPDIR/usr/share/doc/xbased/"
+cp "$REPO/README.md" "$REPO/COPYING" "$REPO/LICENSE" "$APPDIR/usr/share/doc/xbased/"
 cp -r "$REPO/licenses" "$APPDIR/usr/share/doc/xbased/licenses"
 
 # Real-ESRGAN for automatic texture upscaling (fetch_realesrgan.sh makes the folder): beside the binary

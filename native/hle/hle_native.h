@@ -14,8 +14,8 @@
 extern "C" {
 #endif
 
-/* Before the guest runs: the HLE layer's init (posture from XBASED_HLE_MODE;
- * off unless set) and, if active, its title start (push-buffer mode). */
+/* Before the guest runs: the HLE layer's init and its title start
+ * (push-buffer mode). */
 void nc_hle_boot(NcKernel *k, NcVm *vm, NcCpu *cpu, const NcCpuContext *boot);
 
 /* Why the title can't run on this device (the HLE GPU did not start), or
@@ -31,11 +31,6 @@ enum { NC_FATAL_NONE, NC_FATAL_DRIVER, NC_FATAL_TITLE, NC_FATAL_STATE, NC_FATAL_
  * couldn't load: NC_FATAL_STATE). */
 void nc_hle_set_fatal(int kind, const char *why);
 int nc_hle_fatal_kind(void);
-/* The title renders by push-buffer decoding (pbmode.h). */
-bool nc_hle_pb_active(void);
-/* Before boot: the vkGetInstanceProcAddr of a custom Vulkan driver (Turnip
- * through adrenotools) for the HLE GPU, instead of the system driver's. */
-void nc_hle_set_vk_loader(void *gipa);
 /* Before boot: the HLE GPU's render scale (1-4x the title's resolution). */
 void nc_hle_set_render_scale(int scale);
 /* Anisotropic filtering forced on the game's textures: 0 (the game's own), 2-16. */
@@ -49,10 +44,10 @@ int hle_host_texlive_speed(void);
 void nc_hle_set_texpack_cap(int px);    /* a pack picture's largest side (0: 2048) */
 /* Before boot: the app's "Asynchronous shader compilation" and "Build cached
  * shaders before starting" settings (hw/xbox/hle/vk/pipeasync.h). */
-void nc_hle_set_pipeline_options(bool async, bool prebuild);
-/* The pipeline prebuild's progress, any thread: built and to build (0 / 0
- * when none runs). */
-void nc_hle_pipeline_progress(uint32_t *done, uint32_t *total);
+void nc_hle_set_pipeline_options(bool async, bool prebuild, bool hybrid);
+/* The process about to end (a quit, a relaunch): the shader caches written
+ * (not after the GPU was lost). */
+void nc_hle_save_caches(void);
 
 /* host_native.c (host.h on this core): the registers probes see, set up at
  * boot; the JIT flush the HLE asked for, at the end of a system op, or
@@ -74,6 +69,8 @@ void nc_hle_after_sysop(NcKernel *k);
 /* Guest-write tracking (dirty.c), from any thread's SIGSEGV/SIGBUS: a write
  * to a page protected for tracking. Returns false if it isn't one. */
 bool nc_hle_dirty_fault(const siginfo_t *info, void *ucontext);
+/* A watched code page's first store (core.c): its translations go. */
+void nc_core_code_written(uint32_t pa);
 
 /* debug: NC_WATCHPA="pa:len[:seconds]" (hex, then decimal), stores to that
  * guest RAM logged (xbased-native-watch), armed after the seconds: a guest

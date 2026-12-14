@@ -16,9 +16,8 @@
 #include "hw/xbox/hle/vk/back.h"
 #include "hw/xbox/hle/vk/display.h"
 
-#if defined(__ANDROID__) || defined(_WIN32) || defined(NC_DESKTOP)
-#include <sys/system_properties.h>
-#endif
+#include "native/core/props.h"
+#include <time.h>
 
 /* The NV2A's channel-0 FIFO registers and its instance memory. */
 #define NV_PFIFO_RAMHT               0x002210u  /* base 8:4 (4 KiB units), size 17:16 */
@@ -65,7 +64,9 @@
 #define NV097_SET_ZSTENCIL_CLEAR_VALUE         0x1D8Cu
 #define NV097_SET_COLOR_CLEAR_VALUE            0x1D90u
 #define NV097_SET_SEMAPHORE_OFFSET             0x1D6Cu
+#define NV097_SET_BEGIN_END                    0x17FCu
 #define NV097_BACK_END_WRITE_SEMAPHORE_RELEASE 0x1D70u
+#define NV097_TEXTURE_READ_SEMAPHORE_RELEASE   0x1D74u
 
 #define PB_METHODS (0x2000u / 4)
 
@@ -75,6 +76,7 @@ static struct {
     HleThread th;
     HleSem kick;
     uint32_t kicks;                     /* hle_pb_kick calls */
+    uint32_t sleeping;                  /* the decode thread asleep on kick (posted only then) */
     HlePusher p;
     bool synced;                        /* the pusher's DMA object and GET are the GPU's */
     uint32_t inst;
@@ -99,6 +101,11 @@ static struct {
     uint32_t flip_mark;                 /* ... the trace's position as it began */
     bool dumped;                        /* the trace dumped (once a run) */
     bool trap_wait;                     /* a software trap until the ISR clears it */
+    uint32_t trap_flips;                /* ... the flips counted as it came (pace_flip) */
+    int64_t pace_until;                 /* a flip in a trap's handler: no further till then */
+    int64_t pace_slot;                  /* ... the last one's slot on the limit's grid */
+    uint32_t pace_flips;                /* ... the flips counted by then (g_fl_flips) */
+    uint64_t paced;                     /* ... holds */
     uint32_t sub_r[8][0x400 / 4];       /* the 2D objects' methods, by subchannel */
     uint32_t s2d[0x400 / 4];            /* the 2D surfaces' (one at a time in D3D) */
     uint64_t blits, blit_bytes, m2mfs, m2mf_bytes, copies_skipped;
@@ -123,6 +130,9 @@ static struct {
     unsigned misses;
 } g_pb;
 
+static uint32_t g_fl_flips;             /* flips so far (hle_pb_flip_read) */
+static int64_t g_trap_flip_ns;          /* the last flip a trap's handler did (hle_pb_flips_in_traps) */
+
 /* The report gate on (g_sc_gate, XBASED_HLE_PB_VISGATE), and the report
  * scout reading the guest's pushes (g_sc_on): only once the decoder has met
  * the title's first GET_REPORT. A title that never reports doesn't pay for
@@ -136,23 +146,26 @@ bool hle_pb_active(void)
     return g_pb.on;
 }
 
-static uint64_t g_disp_mode;            /* pitch | xfmt << 32 | hz << 48, 0: none */
+static uint64_t g_disp_mode;            /* pitch | xfmt << 32 | hz << 48 | width / 8 << 56, 0: none */
 static uint32_t g_disp_modes;           /* modes set */
 
-void hle_pb_display_mode(uint32_t pitch, uint32_t xfmt, unsigned hz)
+void hle_pb_display_mode(uint32_t pitch, uint32_t xfmt, unsigned hz, uint32_t w)
 {
     __atomic_store_n(&g_disp_mode, (uint64_t)(pitch & 0xFFFFFFFFu) | (uint64_t)(xfmt & 0xFFFF) << 32 |
-                     (uint64_t)(hz & 0xFFFF) << 48, __ATOMIC_RELEASE);
+                     (uint64_t)(hz & 0xFF) << 48 | (uint64_t)((w / 8) & 0xFF) << 56, __ATOMIC_RELEASE);
     __atomic_fetch_add(&g_disp_modes, 1, __ATOMIC_RELEASE);
 }
 
-uint32_t hle_pb_display_mode_get(uint32_t *pitch, uint32_t *xfmt, unsigned *hz)
+uint32_t hle_pb_display_mode_get(uint32_t *pitch, uint32_t *xfmt, unsigned *hz, uint32_t *w)
 {
     const uint32_t n = __atomic_load_n(&g_disp_modes, __ATOMIC_ACQUIRE);
     const uint64_t m = __atomic_load_n(&g_disp_mode, __ATOMIC_ACQUIRE);
     *pitch = (uint32_t)m;
     *xfmt = (uint32_t)(m >> 32) & 0xFFFF;
-    *hz = (unsigned)(m >> 48);
+    *hz = (unsigned)(m >> 48) & 0xFF;
+    if (w) {
+        *w = (uint32_t)(m >> 56) * 8;
+    }
     return n;
 }
 
@@ -251,9 +264,20 @@ void hle_pb_overlay_changed(bool show)
     hle_pb_kick();
 }
 
+static bool flip_done(void);
+
+/* A frame waits for its flip: the decoder at a FLIP_STALL and no flip come
+ * for it yet. Not the decoder's flag alone: it holds until the decoder runs
+ * again after the flip, and the uncapped vblank thread (native/dev/nv2a.c
+ * wait_vblank), seeing the same stall still waiting a millisecond after its
+ * early vblank, took it for a presentation interval of 2 and sent another.
+ * A title with three buffers has a second frame done by then, and the
+ * vblank handler flipped it too: two frames in a millisecond. Crash
+ * Bandicoot at Up to 60 on a laptop ran at 64.5 fps (#411), at 120 here
+ * with the decoder made 1.5 ms late to go on after a flip. */
 bool hle_pb_flip_waiting(void)
 {
-    return __atomic_load_n(&g_pb.flip_wait, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&g_pb.flip_wait, __ATOMIC_ACQUIRE) && !flip_done();
 }
 
 /* FLIP_STALLs that waited: one a frame finished ahead of its flip */
@@ -337,6 +361,7 @@ static const bool k_kelvin_acts[2048] = {
     [NV097_GET_REPORT / 4] = true,
     [NV097_SET_SEMAPHORE_OFFSET / 4] = true,
     [NV097_BACK_END_WRITE_SEMAPHORE_RELEASE / 4] = true,
+    [NV097_TEXTURE_READ_SEMAPHORE_RELEASE / 4] = true,
     [NV097_SET_ZSTENCIL_CLEAR_VALUE / 4] = true,
     [NV097_SET_COLOR_CLEAR_VALUE / 4] = true,
 };
@@ -435,7 +460,16 @@ static int kelvin(uint32_t m, uint32_t v)
         g_pb.sem_offset = v;
         break;
     case NV097_BACK_END_WRITE_SEMAPHORE_RELEASE:
-        hle_pbd_fence();                    /* the guest may read targets once it sees this */
+    case NV097_TEXTURE_READ_SEMAPHORE_RELEASE:
+        /* the back end's: the guest may read targets once it sees this; the
+         * texture reads' (D3D's callback kind READ, the XDK): textures may be
+         * written again, which their copies taken at decode and the first
+         * write's barrier already allow (it was dropped, and a wait on it
+         * never ended) */
+        if (m == NV097_BACK_END_WRITE_SEMAPHORE_RELEASE) {
+            hle_pbd_fence_target();
+            hle_pbd_fence();
+        }
         if (g_pb.sem_inst) {
             uint32_t pa = dma_base(g_pb.sem_inst) + g_pb.sem_offset;
             static unsigned s_logged;
@@ -464,25 +498,27 @@ static int kelvin(uint32_t m, uint32_t v)
  * (polled once a decode pass, pblog_poll): the next n */
 static int g_pblog = -1;
 
-static void pblog_poll(void)
+static __attribute__((unused)) void pblog_poll(void)
 {
     if (g_pblog < 0) {
         const char *e = getenv("XBASED_HLE_PBLOG");
         g_pblog = e ? atoi(e) : 0;
     }
-#if defined(__ANDROID__) || defined(_WIN32) || defined(NC_DESKTOP)
     static HleProp prop;
     static unsigned polls;
-    char v[PROP_VALUE_MAX];
+    char v[NC_PROP_VALUE_MAX];
     if ((polls++ & 255) == 0 && hle_prop_new(&prop, "debug.xbased.pblog", v)) {
         g_pblog = atoi(v);
     }
-#endif
 }
 
 static inline unsigned pblog_left(void)
 {
+#if XBASED_DIAG
     return g_pblog > 0 ? (unsigned)g_pblog-- : 0;
+#else
+    return 0;
+#endif
 }
 
 static void log_object(const char *what, uint32_t handle)
@@ -733,38 +769,53 @@ static bool contig_pa(uint32_t va, uint32_t *pa)
 
 static bool run_record(uint32_t v)
 {
-    const uint32_t *w = (const uint32_t *)hle_pa_ptr(v >> 5, 16);
-    uint32_t fix = 0, buf, ret;
-    if (!w || (w[0] && !contig_pa(w[0], &fix)) || !contig_pa(w[1], &buf) || !contig_pa(w[3], &ret) ||
-        (w[2] & 3) || !hle_pa_ptr(buf + w[2], 4)) {
+    /* the record and each fixup's header are the guest's memory, which its other threads may
+     * write meanwhile: read once, into what is checked and then used */
+    const uint8_t *rec = hle_pa_ptr(v >> 5, 16);
+    uint32_t w[4], fix = 0, buf, ret;
+    if (!rec) {
+        return false;
+    }
+    memcpy(w, rec, sizeof(w));
+    uint8_t *end = NULL;
+    if ((w[0] && !contig_pa(w[0], &fix)) || !contig_pa(w[1], &buf) || !contig_pa(w[3], &ret) ||
+        (w[2] & 3) || !(end = hle_pa_ptr(buf + w[2], 4))) {
         return false;
     }
     /* the fixups, checked whole before any is applied */
     unsigned n = 0;
     for (uint32_t e = fix; e; n++) {
-        const uint32_t *h = (const uint32_t *)hle_pa_ptr(e, 8);
+        const uint8_t *h = hle_pa_ptr(e, 8);
         if (!h || n >= RUN_FIXUPS_MAX) {
             return false;
         }
-        if (h[0] == 0xFFFFFFFFu) {
+        const uint32_t len = hle_ldl_le(h), off = hle_ldl_le(h + 4);
+        if (len == 0xFFFFFFFFu) {
             break;
         }
-        if (!hle_pa_ptr(e + 8, h[0]) || !hle_pa_ptr(buf + h[1], h[0])) {
+        if (!hle_pa_ptr(e + 8, len) || !hle_pa_ptr(buf + off, len)) {
             return false;
         }
-        e += 8 + h[0];
+        e += 8 + len;
     }
-    for (uint32_t e = fix; e;) {
-        const uint32_t *h = (const uint32_t *)hle_pa_ptr(e, 8);
-        if (h[0] == 0xFFFFFFFFu) {
+    /* ... and applied: as many as were checked, each as it reads now */
+    for (uint32_t e = fix; e && n; n--) {
+        const uint8_t *h = hle_pa_ptr(e, 8);
+        const uint32_t len = h ? hle_ldl_le(h) : 0xFFFFFFFFu, off = h ? hle_ldl_le(h + 4) : 0;
+        if (len == 0xFFFFFFFFu) {
             break;
         }
-        memmove(hle_pa_ptr(buf + h[1], h[0]), hle_pa_ptr(e + 8, h[0]), h[0]);
-        hle_mem_mark_written(buf + h[1], h[0]);
-        e += 8 + h[0];
+        uint8_t *d = hle_pa_ptr(buf + off, len);
+        const uint8_t *s = hle_pa_ptr(e + 8, len);
+        if (!d || !s) {
+            break;                              /* changed since it was checked */
+        }
+        memmove(d, s, len);
+        hle_mem_mark_written(buf + off, len);
+        e += 8 + len;
     }
     const uint32_t jump = (w[3] & 0x0FFFFFFFu) + 1;
-    memcpy(hle_pa_ptr(buf + w[2], 4), &jump, 4);
+    memcpy(end, &jump, 4);
     hle_mem_mark_written(buf + w[2], 4);
     if ((v & 0x1F) == 3) {
         /* the DPC's DMA_SUBROUTINE write, through the guest's way in (the
@@ -807,6 +858,146 @@ static inline bool packet_start(void)
     return p->left == p->count || p->get - g_pb.last_get >= 256;
 }
 
+/* The pass's PUT (consume_pass): the push buffer up to it is the guest's to
+ * read ahead in. */
+static uint32_t g_run_put;
+
+/* Whether the method after the one being taken is SET_BEGIN_END prim on the
+ * 3D object, in the push buffer given already (no branch before it): what a
+ * strip's end waits for to join the next (pb/pbdraw.c join_end_strip). */
+static int g_nb_hint = -1;              /* do_strip's: the next method known to begin a strip */
+
+bool hle_pb_next_begin(uint32_t prim)
+{
+    if (g_nb_hint >= 0) {
+        return g_nb_hint != 0;
+    }
+    const HlePusher *p = &g_pb.p;
+    const uint32_t put = g_run_put;
+    uint32_t at = p->get + 4;               /* the word after the one being taken */
+    uint32_t m, subch;
+    if (!g_pb.in_run || put <= p->get || at >= put) {
+        return false;
+    }
+    if (p->left > 1) {
+        m = p->noninc ? p->method : p->method + 4;
+        subch = p->subch;
+    } else {
+        const uint32_t *w = fetch(NULL, p->dma_base + at, 1);
+        if (!w || (*w & 0xE0030003u) != 0 || ((*w >> 18) & 0x7FFu) == 0) {
+            return false;                   /* a branch, a non-increasing packet, or none */
+        }
+        m = *w & 0x1FFCu;
+        subch = (*w >> 13) & 7;
+        at += 4;
+        if (at >= put) {
+            return false;
+        }
+    }
+    if (m != NV097_SET_BEGIN_END || g_pb.obj_class[subch & 7] != 0x97) {
+        return false;
+    }
+    const uint32_t *v = fetch(NULL, p->dma_base + at, 1);
+    return v && *v == prim;
+}
+
+#define NV097_ARRAY_ELEMENT16_M 0x1800u
+#define NV097_ARRAY_ELEMENT32_M 0x1808u
+
+/* One strip of strip_burst's: the draw decoder's own way (pb/pbdraw.c
+ * hle_pbd_strip), or word by word where count_run and count_method send
+ * them (the join's check, the register shadow, the draw decoder), the end
+ * known to be followed by a begin of prim. */
+static void do_strip(uint32_t prim, const uint32_t *w, uint32_t k, bool odd, uint32_t oddv)
+{
+    if (hle_pbd_strip(prim, w, k, odd, oddv)) {
+        return;
+    }
+    if (__builtin_expect(g_pbd_join_on, 0)) {
+        hle_pbd_join_check(NV097_ARRAY_ELEMENT16_M, 0, true);
+    }
+    hle_pbd_run(NV097_ARRAY_ELEMENT16_M, true, w, k);
+    const uint32_t m[3] = { NV097_ARRAY_ELEMENT32_M, NV097_SET_BEGIN_END, NV097_SET_BEGIN_END };
+    const uint32_t v[3] = { oddv, 0, prim };
+    for (unsigned i = odd ? 0 : 1; i < 3; i++) {
+        if (__builtin_expect(g_pbd_join_on, 0)) {
+            hle_pbd_join_check(m[i], v[i], true);
+        }
+        hle_kelvin_method(m[i], v[i]);
+        g_nb_hint = i == 1;
+        hle_pbd_method(m[i], v[i]);
+        g_nb_hint = -1;
+    }
+}
+
+/* A strip's packets after its SET_BEGIN_END prim, in one pass: its indices
+ * (ARRAY_ELEMENT16 in a non-increasing packet, an odd last one in an
+ * ARRAY_ELEMENT32 of one word), its end and the next strip's begin of the
+ * same primitive (SET_BEGIN_END packets of one word), again and again while
+ * the push buffer given has them whole: each to the draw decoder at once
+ * (do_strip), past the pusher's and count_method's tests per packet. 007
+ * Everything or Nothing's courtyard draws ~28k strips a frame so, three or
+ * four packets each (#429). Called with the begin's word taken, the last of its packet;
+ * the pusher then goes on past the last begin taken here. */
+static void strip_burst(unsigned subch, uint32_t prim)
+{
+    HlePusher *p = &g_pb.p;
+    const uint32_t put = g_run_put;
+    if (!g_pb.in_run || p->left != 1 || p->noninc || put <= p->get) {
+        return;
+    }
+#if XBASED_DIAG
+    if (g_pblog > 0) {
+        return;
+    }
+#endif
+    const uint32_t sc = subch << 13;
+    const uint32_t h_ae16 = 0x40000000u | sc | NV097_ARRAY_ELEMENT16_M;
+    const uint32_t h_ae32 = sc | NV097_ARRAY_ELEMENT32_M | 1u << 18;
+    const uint32_t h_be = sc | NV097_SET_BEGIN_END | 1u << 18;
+    uint32_t at = p->get + 4;                       /* the header after the begin's word */
+    uint32_t last = p->get;                         /* the last begin's word taken */
+    const uint32_t first = last;
+    while (at < put && at <= p->dma_limit) {
+        const uint32_t room = MIN((put - at) / 4, (p->dma_limit - at) / 4 + 1);
+        const uint32_t *h = room >= 6 ? fetch(NULL, p->dma_base + at, 1) : NULL;
+        if (!h || (*h & 0xE003FFFFu) != h_ae16) {
+            break;
+        }
+        /* [indices: header, k words] [odd one: header, word] [end: header, 0] [begin: header, prim] */
+        const uint32_t k = (*h >> 18) & 0x7FFu;
+        const uint32_t *w = k && room >= k + 5 ? fetch(NULL, p->dma_base + at, MIN(room, k + 7)) : NULL;
+        if (!w) {
+            break;
+        }
+        const bool odd = w[k + 1] == h_ae32;
+        const uint32_t e = odd ? k + 3 : k + 1;     /* the end's header */
+        if (room < e + 4 || w[e] != h_be || w[e + 1] != 0 || w[e + 2] != h_be || w[e + 3] != prim ||
+            !fifo_open()) {
+            break;
+        }
+        boundary_take();
+        if (at + 4 - g_pb.last_get >= 256) {
+            p->get = at + 4;
+            publish_get();
+        }
+        do_strip(prim, w + 1, k, odd, odd ? w[k + 2] : 0);
+        p->words += e + 4;
+        p->headers += odd ? 4 : 3;
+        p->data += odd ? k + 3 : k + 2;
+        last = at + 4 * (e + 3);
+        at += 4 * (e + 4);
+    }
+    if (last == first) {
+        return;                                     /* none taken */
+    }
+    /* the pusher at the last begin's word, its packet's last (count_method's caller goes past it) */
+    p->get = last;
+    p->method = NV097_SET_BEGIN_END;
+    p->noninc = false;
+    p->count = p->left = 1;
+}
+
 static int count_method(void *opaque, unsigned subch, uint32_t m, uint32_t v)
 {
     boundary_take();
@@ -824,13 +1015,18 @@ static int count_method(void *opaque, unsigned subch, uint32_t m, uint32_t v)
             log_object(m ? "context" : "object", v);
         }
     }
+#if XBASED_DIAG
     /* debug (the log line's top methods): one method in 16, counted 16;
      * every method's count cost ~3% of the decoder (a 64 KB table) */
     if (!(++g_pb.hist_tick & 15)) {
         g_pb.hist[subch][(m & 0x1FFFu) / 4] += 16;
     }
+#endif
     if (m == NV_NO_OPERATION && !v) {
         return HLE_PB_GO;                       /* padding (Crimson Sea: 1.3M a second) */
+    }
+    if (__builtin_expect(g_pbd_join_on, 0)) {
+        hle_pbd_join_check(m, v, g_pb.obj_class[subch] == 0x97);   /* strips joined: drawn first? */
     }
     if (m == NV_NO_OPERATION && g_pb.runs_ok && ((v & 0x1F) == 3 || (v & 0x1F) == 4) && run_record(v)) {
         g_pb.runs++;
@@ -856,6 +1052,7 @@ static int count_method(void *opaque, unsigned subch, uint32_t m, uint32_t v)
         hle_host_gpu_reg_set(NV_PGRAPH_NSOURCE, PGRAPH_NSOURCE_NOTIFICATION);
         hle_host_gpu_reg_mask(NV_PGRAPH_INTR, PGRAPH_INTR_ERROR, PGRAPH_INTR_ERROR);
         g_pb.trap_wait = true;
+        g_pb.trap_flips = __atomic_load_n(&g_fl_flips, __ATOMIC_ACQUIRE);
         g_trel.held = g_pb.p.dma_base + g_pb.p.get;
         g_trel.pending = true;
         g_pb.traps++;
@@ -890,6 +1087,9 @@ static int count_method(void *opaque, unsigned subch, uint32_t m, uint32_t v)
         int r = kelvin(m, v);
         hle_kelvin_method(m, v);                /* its register shadow: the draw state */
         hle_pbd_method(m, v);
+        if (m == NV097_SET_BEGIN_END && v && r == HLE_PB_GO) {
+            strip_burst(subch, v);
+        }
         return r;
     }
     if (m < 0x400) {
@@ -900,9 +1100,12 @@ static int count_method(void *opaque, unsigned subch, uint32_t m, uint32_t v)
 
 /* The methods count_run batches: data no method here acts on. Program and
  * constants (0x0B00-0x0FFC) either way; inline vertices (0x1818) and
- * indices (0x1800, 0x1808) in non-increasing packets. The rest go to
+ * indices (0x1800, 0x1808) in non-increasing packets; and padding, NOPs of
+ * 0 in a non-increasing packet up to the trap word one may end in (007
+ * Everything or Nothing: 17k words a frame after its traps). The rest go to
  * count_method without a call (per word, a sixth of the decoder's work). */
 static const uint8_t k_count_runs[2048] = {
+    [NV_NO_OPERATION / 4] = HLE_PB_RUN_NONINC,
     [0x0B00 / 4 ... 0x0FFC / 4] = HLE_PB_RUN_INC | HLE_PB_RUN_NONINC,
     [0x1800 / 4] = HLE_PB_RUN_NONINC,
     [0x1808 / 4] = HLE_PB_RUN_NONINC,
@@ -918,10 +1121,22 @@ static uint32_t count_run(void *opaque, unsigned subch, uint32_t m, bool noninc,
         return 0;
     }
     publish_get();
+    if (m == NV_NO_OPERATION) {
+        uint32_t k = 0;
+        while (k < n && !w[k]) {
+            k++;
+        }
+        return k;               /* a trap's word (not 0) is count_method's */
+    }
+    if (__builtin_expect(g_pbd_join_on, 0)) {
+        hle_pbd_join_check(m, 0, g_pb.obj_class[subch & 7] == 0x97);
+    }
     if (g_pb.obj_class[subch & 7] == 0x97) {
         hle_pbd_run(m, noninc, w, n);
     }
+#if XBASED_DIAG
     g_pb.hist[subch & 7][(m & 0x1FFFu) / 4] += n;    /* debug: a run counts at its first method */
+#endif
     return n;
 }
 
@@ -947,9 +1162,73 @@ static bool dma_object(uint32_t *base, uint32_t *limit, uint32_t *inst)
     return true;
 }
 
+/* A flip its trap's handler did: D3D's IMMEDIATE present (Swap with no
+ * vblank to wait for: the handler points the display at the frame and
+ * counts it flipped). The guest's CPU then waits only for the GPU, which on
+ * the console took as long as a frame took to draw; here it draws them at
+ * once, and a title that presents so ran at hundreds or thousands of frames
+ * a second at any frame rate setting: Total Immersion Racing 2140 on its
+ * loading screen, 90-110 racing; Star Wars Republic Commando 100 to 5800,
+ * its own speed with them (#154, #351). The early vblanks' limit (nv2a.c
+ * wait_vblank) holds only frames that wait for a flip. So the decoder goes
+ * on past such a trap no sooner than the least time between flips the
+ * options allow after the last (hle_host_flip_min_ns: a vblank at Original,
+ * the limit when lifted), on a grid of it while frames keep up, as a GPU
+ * that slow would: the guest's D3D waits on it as on the console's. A flip
+ * that comes later than that (a frame that took longer) holds nothing. */
+/* A flip later than its slot keeps the grid: it is on the slot it came in
+ * (its picture due there, the presenter's lead covering the rest) when that
+ * is less than half the pace behind it, else on the next. From where it came
+ * instead, the grid moved, and the next flip, on time, fell on the old one:
+ * two pictures in one period. Republic Commando (#395) flips as soon as each
+ * frame is drawn and now and then took 19 ms over one: due 16.7, then 11.6,
+ * then 5.1 ms apart, about once a second at Original, Up to 60 and Up to 30
+ * alike. The grid starts over after a long stop (a load). */
+#define PACE_RESTART 8
+
+/* A title that flips in a trap's handler flips a frame now and then outside
+ * one, in its vblank handler or its own code: that flip takes its slot too.
+ * Passed over, the frame after it went on at once and its trap's flip fell
+ * in the same slot: Republic Commando at Up to 60 ran at 60.6 to 61.4 fps,
+ * about one such flip a second, 1 to 2.5 ms past its slot (60.0 now). */
+static void pace_flip(void)
+{
+    const int64_t every = hle_host_flip_min_ns(), now = hle_now_ns();
+    g_pb.pace_flips = __atomic_load_n(&g_fl_flips, __ATOMIC_ACQUIRE);
+    if (every <= 0) {
+        g_pb.pace_slot = 0;
+        return;
+    }
+    const int64_t next = g_pb.pace_slot + every;
+    int64_t want = now;
+    if (g_pb.pace_slot && now < next) {
+        want = next;
+    } else if (g_pb.pace_slot && now - next < PACE_RESTART * every) {
+        want = next + (now - next) / every * every;
+        if (now - want > every / 2) {
+            want += every;
+        }
+    }
+    g_pb.pace_slot = hle_host_flip_slot(want, every);
+    /* (a flip less than an eighth of that early holds nothing: one on a
+     * vblank of its own, a little before the grid's, loses no time) */
+    if (g_pb.pace_slot - now > every / 8) {
+        g_pb.pace_until = g_pb.pace_slot;
+        static int64_t s_logged;
+        if (s_logged != every) {
+            s_logged = every;
+            hle_log("xbased-hle-pb", "flips in a trap's handler (IMMEDIATE presents): at most %.1f a second",
+                    1e9 / (double)every);
+        }
+        g_pb.paced++;
+    }
+}
+
 static void consume_pass(void)
 {
+#if XBASED_DIAG
     pblog_poll();
+#endif
     boundary_take();
     hle_pbd_front_serve();      /* before the stalls below: the guest's write waits on it */
     if (__atomic_exchange_n(&g_pb.disp_req, false, __ATOMIC_ACQ_REL)) {
@@ -969,21 +1248,41 @@ static void consume_pass(void)
         hle_pbd_gamma(g_pb.gamma);
     }
     if (g_pb.trap_wait) {
-        if (hle_host_gpu_reg(NV_PGRAPH_INTR) & PGRAPH_INTR_ERROR) {
-            return;                                 /* the ISR's clear comes back */
+        /* its handler done: the interrupt cleared and PGRAPH's FIFO access
+         * back. Taken at the clear, a decoder quick to wake (#429) went on
+         * before the handler flipped, the flip not its: Star Wars Republic
+         * Commando's IMMEDIATE presents unpaced, 430 fps at Original. */
+        if ((hle_host_gpu_reg(NV_PGRAPH_INTR) & PGRAPH_INTR_ERROR) || !fifo_open()) {
+            hle_pbd_keep_stalled();
+            return;                                 /* the ISR's clear and access come back */
         }
         g_pb.trap_wait = false;
         hle_host_gpu_trace(HLE_GTR_RESUME, 1);
+        if (__atomic_load_n(&g_fl_flips, __ATOMIC_ACQUIRE) != g_pb.trap_flips) {
+            pace_flip();                            /* its handler flipped */
+            __atomic_store_n(&g_trap_flip_ns, hle_now_ns(), __ATOMIC_RELAXED);
+        }
+    } else if (__atomic_load_n(&g_fl_flips, __ATOMIC_ACQUIRE) != g_pb.pace_flips && hle_pb_flips_in_traps()) {
+        pace_flip();                                /* a flip outside a trap (pace_flip) */
     }
     if (!fifo_open()) {
+        hle_pbd_keep_stalled();
         return;                                     /* the ISR's FIFO access comes back */
     }
     if (g_trel.pending) {
         g_trel.pending = false;
         trap_past(g_trel.held);
     }
+    if (g_pb.pace_until) {
+        if (hle_now_ns() < g_pb.pace_until) {
+            hle_pbd_keep_stalled();
+            return;                                 /* the decode thread wakes then (decode_thread) */
+        }
+        g_pb.pace_until = 0;
+    }
     if (g_pb.flip_wait) {
         if (!flip_done()) {
+            hle_pbd_keep_stalled();                 /* (a title rebooting on a flip still waited for) */
             return;                                 /* the next kick or flip comes back */
         }
         g_pb.flip_wait = false;
@@ -1022,6 +1321,7 @@ static void consume_pass(void)
         sub_take();
     }
     g_pb.in_run = true;
+    g_run_put = put;
     int e = hle_pb_pusher_run(p, put, fetch, NULL, &k_count);
     g_pb.in_run = false;
     if (e) {
@@ -1073,7 +1373,7 @@ static void catch_up_check(void)
         return;
     }
     const bool there = g_pb.p.get == g_cu.target;
-    if (!there && !g_pb.trap_wait && !g_pb.flip_wait && fifo_open()) {
+    if (!there && !g_pb.trap_wait && !g_pb.flip_wait && !g_pb.pace_until && fifo_open()) {
         return;
     }
     int one = 1;
@@ -1081,7 +1381,7 @@ static void catch_up_check(void)
         if (there) {
             g_cu.caught++;
         } else {
-            g_cu.gave_up[g_pb.trap_wait ? 0 : g_pb.flip_wait ? 1 : 2]++;
+            g_cu.gave_up[g_pb.trap_wait ? 0 : g_pb.flip_wait || g_pb.pace_until ? 1 : 2]++;
         }
         hle_sem_post(&g_cu.sem);
     }
@@ -1186,7 +1486,7 @@ static void scout_report(uint32_t v)
  * a frame), is noted as the words it will write. Read before the decoder
  * made it, the JUMP went back to the buffer's last run and the scout round
  * old commands to its budget at most PUTs: a third of Riddick's guest
- * thread on the RP5. */
+ * thread. */
 static void scout_blit(unsigned subch, uint32_t size)
 {
     static const uint8_t k_bpp[16] = { 0, 1, 2, 2, 2, 2, 4, 4, 4, 4, 4, 4 };
@@ -1383,7 +1683,371 @@ static uint32_t scout(void)
  * guest itself (the catch-up's reasons to give up) */
 static bool decoder_held(void)
 {
-    return g_pb.trap_wait || g_pb.flip_wait || !fifo_open();
+    return g_pb.trap_wait || g_pb.flip_wait || g_pb.pace_until || !fifo_open();
+}
+
+/* Frame latency. A title's CPU finishes frames ahead of the display
+ * while its GPU waits for the flip (FLIP_STALL), each in a push buffer
+ * that holds only so much: here the guest's CPU runs several times a
+ * console's, and finishes frames much sooner than its own console could.
+ * Ahead by more than the push buffer holds, D3D's next write waited for the
+ * GPU to free room, and the GPU frees it only after a flip, a whole frame
+ * at once: the CPU then went on wherever in its frame the room ran out.
+ * GTA Vice City writes some 390 KB a frame into its 512 KB push buffer:
+ * now and then a frame began 33 ms after the one before and the next 1.4 ms
+ * after it (at 30 fps, 67 and 1.3), the game's clock read as it began, so
+ * its world moved two steps in one picture and almost none in the next
+ * (turning the camera, a judder at any frame rate). A console's slower CPU
+ * never gets that far ahead.
+ *
+ * So the guest's thread that pushed a frame's end (FLIP_INCREMENT_WRITE,
+ * counted in what it pushed: its DMA_PUT) while another frame it finished
+ * still waits for the display waits for the next flip (the kernel's, from
+ * its next instruction: hle_host_frame_wait), as a slower CPU would have
+ * still been drawing: at a frame's end, not partway through one, and each
+ * frame then begins at a flip. Its vCPU goes on meanwhile (the vblank's
+ * ISR and DPC, and D3D's traps, which the flip comes by: holding the vCPU
+ * itself delayed them, and the flips, a frame or more). At most one hold a
+ * frame, of at most 50 ms. Counts that don't add up (a title that swaps
+ * another way, or a run started mid-stream) start over, and hold nothing. */
+
+static struct {
+    bool synced;
+    uint32_t pos;                       /* where the scan of the pushed words goes on (DMA offset) */
+    uint32_t ends;                      /* frames finished in what was pushed */
+    bool hold;                          /* the push holds its CPU (hle_pb_put) */
+    bool quick;                         /* the CPU quick enough to be held (hle_pb_pushed) */
+    uint64_t holds;
+} g_fl;
+
+/* flips: the last one's time and the time between the last two (any
+ * thread); the CPU's own time to make a frame (smoothed), from its frame's
+ * start (the last frame end or a flip since, whichever came later) */
+static int64_t g_fl_flip_ns, g_fl_every_ns, g_fl_end_ns, g_fl_work_ns;
+
+/* The titles held with the GPU a swap short of the frame before too (the
+ * test is otherwise the GPU through every frame but this one). Tony Hawk's
+ * Pro Skater 3 moves its world by the vblanks counted between its frames
+ * (its vblank callback's count, the last 4 averaged) and fills its push
+ * buffer until D3D waits for room, freed by the GPU's trap a little after
+ * each flip: its CPU then ends the frame some 0.05 ms before the GPU swaps
+ * the one before, and the hold went in one frame and not the next. Held, a
+ * frame began at the flip; unheld, the next began 1 ms later in the same
+ * vblank: steps of 2 and 0 vblanks, a judder at an even 60 fps (#645, its
+ * Foundry: 99 such pairs in 30 s; held this way too, 1). Every edition: the
+ * id and the certificate's title. */
+static uint32_t g_fl_lag;
+
+void hle_pb_title(uint32_t title_id, const char *name)
+{
+    static const struct {
+        uint32_t id;
+        const char *name;   /* in the certificate's title, any case (NULL: the id only) */
+    } k_lag[] = {
+        {0x41560004, "pro skater 3"},
+    };
+    char low[64] = "";
+    for (unsigned i = 0; name && name[i] && i < sizeof(low) - 1; i++) {
+        low[i] = (char)(name[i] >= 'A' && name[i] <= 'Z' ? name[i] + 32 : name[i]);
+    }
+    g_fl_lag = 0;
+    for (unsigned i = 0; i < ARRAY_SIZE(k_lag); i++) {
+        if (k_lag[i].id == title_id || (k_lag[i].name && strstr(low, k_lag[i].name))) {
+            g_fl_lag = 1;
+        }
+    }
+}
+
+/*
+ * What a hold costs the display. The hold is for a CPU much quicker than
+ * the display (the quick test, hle_pb_pushed), and costs nothing there: the
+ * frame begun at the flip is ready in time for its own. The quick test,
+ * though, is against the time between flips, which a hold that costs the
+ * display stretches itself, and it then keeps holding. Each frame begun
+ * after a hold is judged as it is shown (hle_pb_frame_shown), in steps of the
+ * game's pace (a vblank, or the limit's), against the game's own time
+ * between flips: the steps a frame that waited ready for its flip took (a
+ * presentation interval of 2: two), else one. Holds begin only once
+ * FL_OWN_ROW frames in a row waited the same steps (held from a savestate's
+ * first frames, Vice City at Original read as one step, its two as slowing
+ * down, and lost the hold).
+ *
+ * Held, each frame begins at a flip, so the time the game reads between its
+ * frames is the time between its flips: one step apart, a console's own
+ * rhythm, the least there is. Further apart it is the time the game chose,
+ * never less, and a title that sets its presentation interval by that time
+ * never sees room to go back, only to go up. Crazy Taxi 3 went in on a
+ * loading screen (frames of 0.3 ms, flips 2 steps apart) and played held,
+ * its frames ready and waiting 3 and 4 steps: 20 and 15 fps until the game
+ * was closed (#407). (Unheld it picks 30 at times by itself, its CPU idle
+ * and 3 frames queued, D3D's most: the game's own choice, not the hold's.)
+ * The steps alone can't tell it from a title that needs the hold there:
+ * Vice City at Original, 2 steps apart too, is the one the hold was made for
+ * (5326e7103a). What the game does once held can, three ways a hold costs:
+ *
+ * The game slows down held: three of the last 8 held frames that waited
+ * ready for more steps than the game's own when the hold went in, and there
+ * are no more holds until the push buffer's count syncs again (another
+ * stream, after a load). Crazy Taxi 3 so: off within its first holds into
+ * play (waited 3 steps, its own 2), and it goes on as unheld.
+ *
+ * Or held, a CPU and a GPU that worked side by side take turns: the GPU
+ * finishes the frame it has while the CPU waits, then waits itself for the
+ * CPU's next, and when the two no longer fit in the game's time, frames
+ * begun after a hold come a step or more late: suspect when one came later
+ * than the game's own time, the moment it was ready (not waiting ready), and
+ * late by no more than the hold lasted (later, the frame took that long by
+ * itself: a hitch, a load, not the hold). Three suspects in the last 8 held
+ * frames and the hold is left off for FL_PROBE frames, timed too: when they
+ * come half a step sooner than the suspects or more, the hold costs the
+ * display and stays off until a resync; else their time is the game's own,
+ * and the hold goes on.
+ *
+ * Or the flip waited for comes only once the hold ends (the game's thread,
+ * held right after its push, would do its own part of the flip after it):
+ * each hold runs to its longest, 50 ms. FL_TIMEOUTS holds in a row that end
+ * so, and no more holds until a resync. On time a hold ends at the game's
+ * next flip, never its longest.
+ */
+#define FL_RING 32
+#define FL_PROBE 12
+#define FL_PROBE_SKIP 3                 /* shown first in a probe: begun before it */
+#define FL_HOLD_MAX 50000000ll          /* a hold's longest (the kernel's FRAME_HOLD_MAX_NS) */
+#define FL_TIMEOUTS 2
+#define FL_HOLDS_APART 1000000000ll     /* holds this far apart: they go in anew */
+#define FL_OWN_ROW 4                    /* frames in a row that waited the same steps: the game's own */
+#define FL_GAP_MAX 250000000ll          /* flips further apart: a pause or a load, not judged */
+static struct {
+    int64_t req_ns;                     /* a hold asked for, its flip not yet come (fl_hold) */
+    uint32_t req_frame;                 /* ... the frame begun after it */
+    int64_t held_ns[FL_RING];           /* frames begun after a hold: how long it held */
+    uint32_t held_frame[FL_RING];
+    int64_t last_ns, step_ns;           /* the last frame shown; the pace's step */
+    int own;                            /* the game's own steps between flips (0: one) */
+    int own_row;                        /* ... the last frames that waited it, in a row */
+    bool own_known;                     /* FL_OWN_ROW so: holds may begin */
+    int own_in;                         /* ... as the holds went in (fl_hold) */
+    int64_t hold_ns;                    /* the last hold asked for */
+    uint8_t slow;                       /* the last 8 held frames shown: waited past own_in */
+    uint8_t hist;                       /* ... suspect (bit 0 the last) */
+    int susp_steps, susp_n;             /* the suspects' steps */
+    int probe;                          /* frames to show yet in a probe (no holds) */
+    int probe_steps, probe_n;
+    bool off;                           /* the hold costs the display: none till a resync */
+    uint32_t timeouts;                  /* the kernel's holds ended at their longest, as last seen */
+    int timeouts_row;                   /* ... the last holds' in a row */
+    unsigned logged;
+} g_flc;
+
+static void fl_cost_reset(void)
+{
+    const unsigned logged = g_flc.logged;
+    memset(&g_flc, 0, sizeof(g_flc));
+    g_flc.logged = logged;
+    g_flc.timeouts = hle_host_frame_holds_timed_out();
+}
+
+static int fl_own(void)
+{
+    return g_flc.own > 0 ? g_flc.own : 1;
+}
+
+void hle_pb_frame_shown(uint32_t frame, int64_t swap_ns)
+{
+    const int64_t now = hle_now_ns(), step = hle_host_flip_min_ns();
+    if (g_flc.req_ns) {
+        /* the flip that ends the hold asked for (or after its longest) */
+        const int64_t h = now - g_flc.req_ns;
+        g_flc.held_ns[g_flc.req_frame % FL_RING] = h < FL_HOLD_MAX ? h : FL_HOLD_MAX;
+        g_flc.held_frame[g_flc.req_frame % FL_RING] = g_flc.req_frame;
+        g_flc.req_ns = 0;
+    }
+    const uint32_t slot = frame % FL_RING;
+    const int64_t held = g_flc.held_frame[slot] == frame ? g_flc.held_ns[slot] : 0;
+    g_flc.held_frame[slot] = 0;
+    const int64_t last = g_flc.last_ns;
+    g_flc.last_ns = now;
+    if (step != g_flc.step_ns) {
+        /* another pace (the frame rate setting, fast forward): judged afresh */
+        const int64_t req = g_flc.req_ns;
+        const uint32_t req_frame = g_flc.req_frame;
+        fl_cost_reset();
+        g_flc.step_ns = step;
+        g_flc.last_ns = now;
+        g_flc.req_ns = req;
+        g_flc.req_frame = req_frame;
+        return;
+    }
+    if (step <= 0) {
+        g_flc.own_known = true;             /* no pace (Unlocked): no steps to judge by */
+        return;
+    }
+    if (!last || now - last > FL_GAP_MAX) {
+        return;                             /* a pause, a load */
+    }
+    const int64_t d = now - last;
+    const int steps = (int)((d + step / 2) / step);
+    const bool waited = swap_ns && now - swap_ns >= step * 3 / 4;
+    if (waited && steps >= 1 && steps <= 4) {
+        g_flc.own_row = steps == g_flc.own ? g_flc.own_row + 1 : 1;
+        g_flc.own = steps;                  /* ready, it waited for the game's own time */
+        g_flc.own_known |= g_flc.own_row >= FL_OWN_ROW;
+    } else if (steps >= 1 && steps < fl_own()) {
+        g_flc.own = steps;
+    }
+    if (g_flc.probe) {
+        if (g_flc.probe <= FL_PROBE - FL_PROBE_SKIP) {
+            g_flc.probe_steps += steps;
+            g_flc.probe_n++;
+        }
+        if (--g_flc.probe) {
+            return;
+        }
+        /* unheld half a step sooner or more: the hold cost the display */
+        const int sn = g_flc.susp_n, ss = g_flc.susp_steps, pn = g_flc.probe_n, ps = g_flc.probe_steps;
+        const bool cost = sn && pn && 2 * ps * sn <= (2 * ss - sn) * pn;
+        if (cost) {
+            g_flc.off = true;
+        } else if (sn) {
+            g_flc.own = (2 * ss + sn) / (2 * sn);       /* the game's own time, held or not */
+        }
+        if (g_flc.logged++ < 16) {
+            hle_log("xbased-hle-pb", "frame latency hold: frames %.1f steps apart held, %.1f without it: %s "
+                    "(steps of %.1f ms)", sn ? (double)ss / sn : 0.0, pn ? (double)ps / pn : 0.0,
+                    cost ? "no more holds till the push buffer syncs again" : "the game's own, holds go on",
+                    step / 1e6);
+        }
+        g_flc.hist = 0;
+        g_flc.susp_steps = g_flc.susp_n = g_flc.probe_steps = g_flc.probe_n = 0;
+        return;
+    }
+    if (!held || g_flc.off) {
+        return;
+    }
+    /* waited ready for more steps than the game's own as the holds went in:
+     * the hold slows the game down */
+    g_flc.slow = (uint8_t)(g_flc.slow << 1 | (waited && g_flc.own_in && steps > g_flc.own_in));
+    if (__builtin_popcount(g_flc.slow) >= 3) {
+        g_flc.off = true;
+        if (g_flc.logged++ < 16) {
+            hle_log("xbased-hle-pb", "frame latency hold: held frames waited %d steps for their flips, the game's "
+                    "own %d as the hold went in: the game slows down held, no more holds till the push buffer "
+                    "syncs again (steps of %.1f ms)", steps, g_flc.own_in, step / 1e6);
+        }
+        return;
+    }
+    const bool suspect = !waited && steps > fl_own() && d - (int64_t)fl_own() * step <= held + step / 2;
+    g_flc.hist = (uint8_t)(g_flc.hist << 1 | suspect);
+    if (suspect) {
+        g_flc.susp_steps += steps;
+        g_flc.susp_n++;
+    }
+    if (__builtin_popcount(g_flc.hist) >= 3) {
+        g_flc.probe = FL_PROBE;             /* the next frames unheld, to compare */
+        g_flc.probe_steps = g_flc.probe_n = 0;
+    }
+}
+
+void hle_pb_flip_read(void)
+{
+    __atomic_add_fetch(&g_fl_flips, 1, __ATOMIC_RELEASE);
+}
+
+void hle_pb_frame_flipped(void)
+{
+    const int64_t now = hle_now_ns(), last = __atomic_load_n(&g_fl_flip_ns, __ATOMIC_RELAXED);
+    if (last && now - last > 1000000 && now - last < 200000000) {
+        __atomic_store_n(&g_fl_every_ns, now - last, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&g_fl_flip_ns, now, __ATOMIC_RELEASE);
+    hle_host_frame_flipped();
+}
+
+/* The frame ends in the words from pos to put; pos where the next scan goes
+ * on. False: the words don't read as a push buffer. */
+static bool fl_count(uint32_t base, uint32_t limit, uint32_t *at, uint32_t put, uint32_t *ends)
+{
+    uint32_t pos = *at;
+    for (unsigned guard = 0; pos != put; guard++) {
+        const uint32_t *wp = guard < 262144 && pos <= limit ? (const uint32_t *)hle_pa_ptr(base + pos, 4) : NULL;
+        if (!wp) {
+            return false;
+        }
+        const uint32_t w = *wp;
+        const bool old_jump = (w & 0xE0000003u) == 0x20000000u;
+        if (old_jump || (w & 3) == 1) {
+            /* a jump: the ring's wrap, back to its start where the guest's PUT
+             * went on (PUT below pos, the target at or a little under it), is
+             * followed. Any other goes into a recorded buffer (a mesh's
+             * indices, RunPushBuffer), whose closing jump back to the word
+             * after this one is written only once the GPU reaches the trap
+             * before it (the guest's handler, run_record): read now, it still
+             * holds the last run's return and leads into old words. Such a
+             * buffer holds draws, never a frame's end, so the scan goes on
+             * where it returns. Ninja Gaiden Black jumps to its meshes'
+             * indices so: followed, the scan lost the push buffer every few
+             * frames and left its CPU unheld, two frames ahead of the display,
+             * where its own timing of the GPU and of its frames read a whole
+             * frame and it dropped the hero's shadow for a round one for half
+             * a second at a time (hanging from a ledge, his shadow on the wall
+             * came and went) */
+            const uint32_t to = old_jump ? w & 0x1FFFFFFCu : w & ~3u;
+            pos = put < pos && to <= put && put - to < 0x400000u ? to : pos + 4;
+            continue;
+        }
+        if ((w & 3) == 2 || w == 0x00020000u) {             /* call (a recorded buffer), return */
+            pos += 4;
+            continue;
+        }
+        const uint32_t kind = w & 0xE0030003u;
+        if (kind != 0 && kind != 0x40000000u) {
+            return false;
+        }
+        const uint32_t m = w & 0x1FFCu, n = (w >> 18) & 0x7FFu;
+        if (n && m <= NV097_FLIP_INCREMENT_WRITE && (kind ? m == NV097_FLIP_INCREMENT_WRITE
+                                                          : NV097_FLIP_INCREMENT_WRITE < m + 4 * n) &&
+            g_pb.obj_class[(w >> 13) & 7] == 0x97) {
+            *ends += kind ? n : 1;
+        }
+        const uint32_t next = pos + 4 * (n + 1);
+        if (pos < put && next > put) {
+            pos = next;                         /* its data comes in a later push */
+            break;
+        }
+        pos = next;
+    }
+    *at = pos;
+    return true;
+}
+
+/* Synced while the decoder waits at a FLIP_STALL (its GET published there,
+ * past its frame's end): the frames swapped, and those between GET and the
+ * push. */
+static void fl_scan(uint32_t put)
+{
+    uint32_t base, limit, inst;
+    if (!dma_object(&base, &limit, &inst)) {
+        g_fl.synced = false;
+        return;
+    }
+    if (!g_fl.synced) {
+        /* the decoder at the stall (its GET there), its flip come or not */
+        if (!__atomic_load_n(&g_pb.flip_wait, __ATOMIC_ACQUIRE)) {
+            return;
+        }
+        uint32_t pos = hle_host_gpu_reg(NV_PFIFO_CACHE1_DMA_GET), ends = hle_pbd_frames_swapped();
+        if (!__atomic_load_n(&g_pb.flip_wait, __ATOMIC_ACQUIRE) || !fl_count(base, limit, &pos, put, &ends)) {
+            return;
+        }
+        g_fl.pos = pos;
+        g_fl.ends = ends;
+        g_fl.synced = true;
+        fl_cost_reset();                        /* another stream: the hold judged afresh */
+        return;
+    }
+    if (!fl_count(base, limit, &g_fl.pos, put, &g_fl.ends)) {
+        g_fl.synced = false;                    /* lost: again at a later stall */
+    }
 }
 
 void hle_pb_pushed(uint32_t put)
@@ -1392,42 +2056,83 @@ void hle_pb_pushed(uint32_t put)
     if (__atomic_load_n(&g_sc_on, __ATOMIC_ACQUIRE)) {
         scout_to(put);
     }
+    if (!g_pb.on) {
+        return;
+    }
+    const uint32_t ends0 = g_fl.ends;
+    fl_scan(put);
+    const bool ended = g_fl.synced && g_fl.ends != ends0;   /* a frame's end in this push */
+    const uint32_t taken = hle_pbd_frames_taken();
+    const int32_t waiting = (int32_t)(g_fl.ends - taken);
+    if (g_fl.synced && (waiting < 0 || waiting > 6)) {
+        g_fl.synced = false;                    /* counts that don't add up: again at a stall */
+    }
+    /* only with the GPU through every frame but this one (its swaps): held
+     * while the GPU still drew the one before, the CPU's next frame waited
+     * on it and the two no longer ran side by side (GTA San Andreas, its GPU
+     * the busier: 30 fps down to 20; a swap short for the titles in g_fl_lag) */
+    const bool gpu_caught_up = (int32_t)(hle_pbd_frames_swapped() - (g_fl.ends - 1u - g_fl_lag)) >= 0;
+    /* ... and only a CPU that makes a frame in under a quarter of the time between
+     * flips: one nearer it (San Andreas' ~25 ms of 33), held to the flip,
+     * finished its next frame past the flip after (20 fps). Once held, it
+     * stays held until its frame takes half that time: Vice City at 60 fps
+     * makes its frames in 4 to 4.5 ms of 16.7, about the quarter, and was
+     * held one frame and not the next, its clock read at the flip or right
+     * after the frame before (4 then 29 ms: driving fast, the city moved
+     * 4 ms in one picture and 29 in the next, 235 times in 31 s); held or
+     * not throughout, every read is 16 to 17 ms after the last. (What the
+     * hold costs the display, whatever these say: hle_pb_frame_shown.) */
+    bool quick = false;
+    if (ended) {
+        const int64_t now = hle_now_ns(), flip = __atomic_load_n(&g_fl_flip_ns, __ATOMIC_ACQUIRE);
+        const int64_t start = flip > g_fl_end_ns ? flip : g_fl_end_ns;
+        if (g_fl_end_ns && now - start < 200000000) {
+            const int64_t w = now - start;
+            g_fl_work_ns = g_fl_work_ns ? g_fl_work_ns + (w - g_fl_work_ns) / 8 : w;
+        }
+        g_fl_end_ns = now;
+        const int64_t every = __atomic_load_n(&g_fl_every_ns, __ATOMIC_RELAXED);
+        g_fl.quick = every && g_fl_work_ns * (g_fl.quick ? 2 : 4) < every;
+        quick = g_fl.quick;
+    }
+    g_fl.hold = ended && g_fl.synced && waiting >= 2 && waiting <= 6 && gpu_caught_up && quick &&
+                g_flc.own_known && !g_flc.off && !g_flc.probe;
+}
+
+static void fl_hold(void)
+{
+    if (g_fl.hold) {
+        g_fl.hold = false;
+        /* the last hold (its thread runs again: this one): ended at its
+         * longest, no flip come */
+        const uint32_t to = hle_host_frame_holds_timed_out();
+        g_flc.timeouts_row = to != g_flc.timeouts ? g_flc.timeouts_row + 1 : 0;
+        g_flc.timeouts = to;
+        if (g_flc.timeouts_row >= FL_TIMEOUTS) {
+            g_flc.off = true;
+            if (g_flc.logged++ < 16) {
+                hle_log("xbased-hle-pb", "frame latency hold: %d holds in a row ended at %d ms, the flip not "
+                        "come (the title's thread does its part): no more holds till the push buffer syncs "
+                        "again", g_flc.timeouts_row, (int)(FL_HOLD_MAX / 1000000));
+            }
+            return;
+        }
+        g_fl.holds++;
+        const int64_t now = hle_now_ns();
+        if (!g_flc.hold_ns || now - g_flc.hold_ns > FL_HOLDS_APART) {
+            g_flc.own_in = fl_own();             /* the holds go in: the game's own time then */
+        }
+        g_flc.hold_ns = now;
+        g_flc.req_ns = now;
+        g_flc.req_frame = g_fl.ends + 1u;     /* the frame begun once it ends */
+        hle_host_frame_wait();
+    }
 }
 
 void hle_pb_get(void)
 {
     g_sc.synced = false;
-}
-
-/* After a pass: up to ~200 us waiting for the next kick in WFE on the kick
- * count (hle_pb_kick's increment clears the exclusive monitor; interrupts
- * and the timer event stream bound each WFE), before sleeping on the
- * semaphore. A software trap's round trip is three guest writes (FIFO off,
- * INTR cleared, FIFO on), each a kick: asleep, each cost the guest a futex
- * wake and the decoder a wake-up before it went on, and Crimson Sea traps
- * ~5900 times a second. */
-static bool kick_wait_brief(uint32_t seen)
-{
-#if defined(__aarch64__)
-    uint64_t f, t0, t;
-    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
-    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(t0));
-    for (;;) {
-        uint32_t k;
-        __asm__ volatile("ldaxr %w0, [%1]" : "=r"(k) : "r"(&g_pb.kicks) : "memory");
-        if (k != seen || g_pb.stop) {
-            return true;
-        }
-        __asm__ volatile("wfe" ::: "memory");
-        __asm__ volatile("mrs %0, cntvct_el0" : "=r"(t));
-        if (t - t0 > f / 5000) {
-            return false;
-        }
-    }
-#else
-    (void)seen;
-    return false;
-#endif
+    g_fl.synced = false;
 }
 
 /* Savestates (hle_pb_park): the decoder stops between passes, its state
@@ -1471,6 +2176,12 @@ bool hle_pb_park(bool at_flip, uint64_t timeout_ns)
         g_usleep(1000);
     }
     return true;
+}
+
+bool hle_pb_flips_in_traps(void)
+{
+    const int64_t t = __atomic_load_n(&g_trap_flip_ns, __ATOMIC_RELAXED);
+    return t && hle_now_ns() - t < 1000000000;
 }
 
 void hle_pb_unpark(void)
@@ -1572,25 +2283,54 @@ static void *decode_thread(void *opaque)
 {
     hle_hitch_thread(HLE_HT_DECODE);    /* the stutter / hang monitor's (hitch.h) */
     t_decoder = true;
+    uint32_t seen = hle_atomic_read(&g_pb.kicks);  /* the kicks the last pass covers */
     while (!g_pb.stop) {
         /* asleep until a kick: waiting for the guest, the flip it stalls on
          * (FLIP_STALL) or its interrupt handler (a trap); once a sleep, not
          * a method */
-        const uint32_t pa = hle_hitch_enter(g_pb.flip_wait ? HLE_ACT_FLIP :
+        const uint32_t pa = hle_hitch_enter(g_pb.flip_wait || g_pb.pace_until ? HLE_ACT_FLIP :
                                             g_pb.trap_wait ? HLE_ACT_TRAP : HLE_ACT_IDLE);
-        hle_sem_wait(&g_pb.kick);
-        hle_hitch_leave(pa);
-        while (!g_pb.stop) {
-            /* a pass reads the registers fresh: it covers every kick before it */
-            while (hle_sem_trywait(&g_pb.kick)) {
+        if ((g_pb.trap_wait || g_pb.flip_wait) && !g_pb.pace_until) {
+            /* A trap's handler or the flip's vblank comes in microseconds:
+             * watched for (the kick count's line) up to 100 us before
+             * sleeping, a wake from it taking longer than they do (007
+             * Everything or Nothing's courtyard: ~130 traps a frame, 8 us
+             * each, and its flips 2 ms a frame, #429) */
+            const int64_t t0 = hle_now_ns();
+            while (hle_atomic_read(&g_pb.kicks) == seen && !g_pb.stop && hle_now_ns() - t0 < 100000) {
+                hle_wait_line(&g_pb.kicks, seen);
             }
-            const uint32_t seen = __atomic_load_n(&g_pb.kicks, __ATOMIC_ACQUIRE);
+        }
+        /* Asleep only with no kick since the last pass read the registers,
+         * and posted only then (hle_pb_kick): a post at every kick was a
+         * system call at each of the guest's PUT writes, and a wake seen
+         * while watching still waited on the semaphore and drained it (007
+         * Everything or Nothing: ~125 traps a frame, #429). */
+        if (g_pb.pace_until) {
+            /* a paced flip's hold: until it ends (whole ms, up; the grid
+             * keeps the rate) or a kick */
+            const int64_t left = g_pb.pace_until - hle_now_ns();
+            if (left > 0) {
+                __atomic_store_n(&g_pb.sleeping, 1, __ATOMIC_SEQ_CST);
+                if (__atomic_load_n(&g_pb.kicks, __ATOMIC_SEQ_CST) == seen && !g_pb.stop) {
+                    hle_sem_timedwait(&g_pb.kick, (int)((left + 999999) / 1000000));
+                }
+                __atomic_store_n(&g_pb.sleeping, 0, __ATOMIC_RELEASE);
+            }
+        } else if (hle_atomic_read(&g_pb.kicks) == seen) {
+            __atomic_store_n(&g_pb.sleeping, 1, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&g_pb.kicks, __ATOMIC_SEQ_CST) == seen && !g_pb.stop) {
+                hle_sem_wait(&g_pb.kick);
+            }
+            __atomic_store_n(&g_pb.sleeping, 0, __ATOMIC_RELEASE);
+        }
+        hle_hitch_leave(pa);
+        if (!g_pb.stop) {
+            /* a pass reads the registers fresh: it covers every kick before it */
+            seen = __atomic_load_n(&g_pb.kicks, __ATOMIC_ACQUIRE);
             consume();
             if (park_due()) {
                 park();
-            }
-            if (!kick_wait_brief(seen)) {
-                break;
             }
         }
     }
@@ -1606,8 +2346,10 @@ void hle_pb_debug_pos(uint32_t *get, uint32_t *put)
 void hle_pb_kick(void)
 {
     if (g_pb.on) {
-        hle_atomic_inc(&g_pb.kicks);
-        hle_sem_post(&g_pb.kick);
+        hle_atomic_inc(&g_pb.kicks);    /* (a full barrier: against the sleeper's flag, then its look) */
+        if (__atomic_load_n(&g_pb.sleeping, __ATOMIC_SEQ_CST)) {
+            hle_sem_post(&g_pb.kick);
+        }
     }
 }
 
@@ -1628,6 +2370,7 @@ void hle_pb_put(void)
             catch_up();
         }
     }
+    fl_hold();                          /* the decoder kicked first: it works meanwhile */
 }
 
 void hle_pb_start(void)
@@ -1687,23 +2430,21 @@ void hle_pb_stop(void)
 
 void hle_pb_diag(void)
 {
-    if (!g_pb.on) {
+    if (!XBASED_DIAG || !g_pb.on) {
         return;
     }
     if (g_pb.flip_wait && !g_pb.dumped && hle_now_ns() - g_pb.flip_wait_ns > 100000000) {
         g_pb.dumped = true;                 /* once a run */
         hle_host_gpu_trace_dump("flip stall over 100 ms", g_pb.flip_mark);
     }
-#if defined(__ANDROID__) || defined(_WIN32) || defined(NC_DESKTOP)
     {   /* debug: a new value of debug.xbased.pbtrace dumps the last GPU events */
         static HleProp prop;
-        char v[PROP_VALUE_MAX];
+        char v[NC_PROP_VALUE_MAX];
         if (hle_prop_new(&prop, "debug.xbased.pbtrace", v)) {
             uint32_t now = hle_host_gpu_trace_mark();
             hle_host_gpu_trace_dump("on demand", now > 2000 ? now - 2000 + 150 : 0);
         }
     }
-#endif
     static uint32_t prev[8][PB_METHODS];
     static uint64_t prev_words, prev_heads;
     static uint32_t prev_kicks;
@@ -1741,8 +2482,8 @@ void hle_pb_diag(void)
     uint64_t vis_tests, vis_kicks;
     hle_pbd_vis_counts(&vis_tests, &vis_kicks);
     const HleDispStats ds = hle_disp_stats();
-    uint64_t vb_place, vb_copied, bnd_kicks, unindexed;
-    hle_pbd_vb_counts(&vb_place, &vb_copied, &bnd_kicks, &unindexed);
+    uint64_t vb_copied, bnd_kicks, unindexed;
+    hle_pbd_vb_counts(&vb_copied, &bnd_kicks, &unindexed);
     char wp[64] = "";
     {
         uint32_t pg[4];
@@ -1793,8 +2534,8 @@ void hle_pb_diag(void)
             "swaps %llu draws %llu ff %llu skipped %llu (%s) textures %llu rt uploads %llu blits %llu "
             "m2mf %llu copies "
             "skipped %llu vis %llu (kicks %llu) overlays %llu repeats %llu const reuses %llu "
-            "vb in place %llu copied %llu (barrier kicks %llu) unindexed %llu first writes %llu (armed %llu, waits %llu, "
-            "%.0f ms, pages%s) cache cleans %llu pages writebacks %llu "
+            "vb copied %llu (barrier kicks %llu) unindexed %llu first writes %llu (armed %llu, waits %llu, "
+            "%.0f ms, pages%s) writebacks %llu "
             "display written %llu presented %llu dropped %llu waits %llu%s | top%s", kicks - prev_kicks,
             (unsigned long long)(words - prev_words), (unsigned long long)(heads - prev_heads),
             (unsigned long long)total, g_pb.faults, g_pb.last_get,
@@ -1810,11 +2551,10 @@ void hle_pb_diag(void)
             (unsigned long long)vis_tests, (unsigned long long)vis_kicks,
             (unsigned long long)hle_pbd_overlays(),
             (unsigned long long)hle_pbd_display_repeats(),
-            (unsigned long long)hle_pbd_const_reuses(), (unsigned long long)vb_place,
+            (unsigned long long)hle_pbd_const_reuses(),
             (unsigned long long)vb_copied, (unsigned long long)bnd_kicks, (unsigned long long)unindexed,
             (unsigned long long)hle_barrier_stats().traps, (unsigned long long)hle_barrier_stats().armed,
             (unsigned long long)hle_barrier_stats().waits, hle_barrier_stats().wait_ns / 1e6, wp,
-            (unsigned long long)hle_barrier_stats().cleaned,
             (unsigned long long)hle_pbd_writebacks(), (unsigned long long)ds.written,
             (unsigned long long)ds.presented, (unsigned long long)ds.dropped,
             (unsigned long long)ds.write_waits, state, buf);

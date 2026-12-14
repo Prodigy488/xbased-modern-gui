@@ -1,5 +1,5 @@
 /*
- * xbased HLE GPU — on-disk shader and pipeline caches (P3 Task 13).
+ * xbased HLE GPU — on-disk shader and pipeline caches.
  * - SPIR-V: <base>/hle_spirv/<title id>.pack, the title's shaders in one file,
  *   each keyed by the GLSL's fnv64 with its length and a second hash so a
  *   collision reads as a miss; legacy.pack, the loose files of before
@@ -17,7 +17,7 @@
  *   with). A pipeline compiled since the last write and lost with the
  *   process is built again by the next start's prebuild (its record,
  *   pipeasync.c, is written apart). One cache for every title (until
- *   1.0.0's) grew to 515 MB on the RP5 over 45 titles: each game held all of
+ *   1.0.0's) grew to 515 MB over 45 titles: each game held all of
  *   it in memory and wrote all of it back.
  */
 #include "hw/xbox/hle/base.h"
@@ -43,11 +43,11 @@ static struct {
     uint64_t spv_hits, spv_misses;
     HleThread th;
     HleSem go;
+    HleMutex wmu;                   /* one write at a time: the worker's, the app's at the end */
     bool started, busy, stop;       /* busy: a write in flight */
 } g_pc;
 
 static void spv_packs_open(void);
-static void spv_packs_close(void);
 
 static uint64_t fnv64(const void *p, size_t n, uint64_t h)
 {
@@ -80,6 +80,7 @@ void hle_pcache_init(void)
                     "title now", (long long)sb.st_size);
         }
     }
+    hle_mutex_init(&g_pc.wmu);
     VkPipelineCacheCreateInfo ci = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
         .initialDataSize = data ? len : 0, .pInitialData = data };
@@ -105,11 +106,20 @@ void hle_pcache_compiled(void)
     hle_atomic_inc(&g_pc.added);       /* the render thread and the pipeline workers */
 }
 
+static void write_blob_locked(void);
+
 static void write_blob(void)
 {
     if (!g_pc.blob) {
         return;
     }
+    hle_mutex_lock(&g_pc.wmu);
+    write_blob_locked();
+    hle_mutex_unlock(&g_pc.wmu);
+}
+
+static void write_blob_locked(void)
+{
     /* a copy to serialize (Mesa's merge takes references to the entries):
      * the live cache is locked for the merge alone */
     const int64_t t0 = g_get_monotonic_time();
@@ -155,50 +165,36 @@ static void *save_thread(void *opaque)
 
 /* Render thread (swaps): a write when pipelines were added since the last
  * one, at most every SAVE_EVERY_US, on the worker; force: now, here, after
- * the worker is done (destroy). */
+ * any write of the worker's (the process about to end, hle_back_save_caches). */
 void hle_pcache_save(bool force)
 {
     int64_t now = g_get_monotonic_time();
-    if (!g_pc.cache || g_pc.added == g_pc.saved ||
-        (!force && now - g_pc.last_save < SAVE_EVERY_US)) {
+    if (force && g_pc.cache && g_pc.blob) {
+        hle_mutex_lock(&g_pc.wmu);      /* (after the worker's write, if one is going) */
+        if (g_pc.added != g_pc.saved) {
+            g_pc.saved = g_pc.added;
+            write_blob_locked();
+        }
+        hle_mutex_unlock(&g_pc.wmu);
         return;
     }
-    if (force) {
-        write_blob();
-    } else {
-        if (hle_atomic_read(&g_pc.busy)) {
-            return;                     /* the previous write is still going */
-        }
-        if (!g_pc.started) {
-            hle_sem_init(&g_pc.go, 0);
-            hle_thread_create(&g_pc.th, "hle.pcache", save_thread, NULL,
-                               HLE_THREAD_JOINABLE);
-            g_pc.started = true;
-        }
-        hle_atomic_set(&g_pc.busy, true);
-        hle_sem_post(&g_pc.go);
+    if (!g_pc.cache || g_pc.added == g_pc.saved || force ||
+        now - g_pc.last_save < SAVE_EVERY_US) {
+        return;
     }
+    if (hle_atomic_read(&g_pc.busy)) {
+        return;                         /* the previous write is still going */
+    }
+    if (!g_pc.started) {
+        hle_sem_init(&g_pc.go, 0);
+        hle_thread_create(&g_pc.th, "hle.pcache", save_thread, NULL,
+                           HLE_THREAD_JOINABLE);
+        g_pc.started = true;
+    }
+    hle_atomic_set(&g_pc.busy, true);
+    hle_sem_post(&g_pc.go);
     g_pc.saved = g_pc.added;
     g_pc.last_save = now;
-}
-
-void hle_pcache_destroy(void)
-{
-    if (g_pc.started) {
-        hle_atomic_set(&g_pc.stop, true);
-        hle_sem_post(&g_pc.go);
-        hle_thread_join(&g_pc.th);
-        g_pc.started = false;
-    }
-    hle_pcache_save(true);
-    if (g_pc.cache) {
-        T.vkDestroyPipelineCache(g_hvk.dev, g_pc.cache, NULL);
-        g_pc.cache = VK_NULL_HANDLE;
-    }
-    spv_packs_close();
-    g_free(g_pc.dir);
-    g_free(g_pc.blob);
-    g_pc.dir = g_pc.blob = NULL;
 }
 
 /* ---- SPIR-V packs ----
@@ -365,18 +361,6 @@ static void pack_add(Pack *p, uint64_t key, uint64_t check, uint32_t src_len, co
     }
 }
 
-static void pack_close(Pack *p)
-{
-    if (p->f) {
-        fclose(p->f);
-    }
-    g_free(p->data);
-    g_free(p->keys);
-    g_free(p->offs);
-    g_free(p->path);
-    memset(p, 0, sizeof(*p));
-}
-
 /* The loose files of before into legacy.pack, once (removed as they go in) */
 static void spv_migrate(const char *dir)
 {
@@ -432,14 +416,6 @@ static void spv_packs_open(void)
     pack_open(&g_title_pack, title);
     hle_log("xbased-hle-pipe", "spirv packs: %s %zu shaders, legacy %zu", title, g_title_pack.n,
             g_legacy_pack.n);
-}
-
-static void spv_packs_close(void)
-{
-    hle_mutex_lock(&g_pack_mx);
-    pack_close(&g_title_pack);
-    pack_close(&g_legacy_pack);
-    hle_mutex_unlock(&g_pack_mx);
 }
 
 /* src's SPIR-V from the packs, or NULL */

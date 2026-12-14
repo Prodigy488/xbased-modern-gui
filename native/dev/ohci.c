@@ -9,10 +9,21 @@
  *
  * Topology (the 1.0 console's): the front panel hub on root port 1, and on
  * its ports 3, 4, 1, 2 one controller per player — a 3-port hub with the
- * gamepad on port 1.
+ * gamepad on port 1 and its two slots on ports 2 and 3 (with voice=1, the
+ * Communicator in player 1's first slot: communicator.c; with mu=1, a
+ * memory unit in the first slot free: xmu.c).
+ *
+ * Isochronous endpoints (the Communicator's) take one packet a frame from
+ * their head TD: the packet the frame's number falls on, its status word
+ * written back, and the TD retired after its last frame (or at once, its
+ * frames gone by, as the controller's DATAOVERRUN).
  */
 #include <stdio.h>
 #include "native/dev/usb.h"
+#include "native/arcade/baseboard.h"
+#include "native/arcade/chihiro.h"
+#include "native/arcade/jvs.h"
+#include "native/arcade/profiles.h"
 #include "native/core/irq.h"
 #include "native/core/mmio.h"
 #include "native/core/vm.h"
@@ -109,6 +120,11 @@
 #define CC_DATAOVERRUN       8
 #define CC_DATAUNDERRUN      9
 
+/* Isochronous transfer descriptor (32 bytes): starting frame, frame count - 1 */
+#define ITD_SF(x)  ((x) & 0xffffu)
+#define ITD_FC(x)  (((x) >> 24) & 7u)
+#define ITD_PTR    0xffffffe0u
+
 typedef struct Ohci {
     NcVm *vm;
     pthread_mutex_t lock;
@@ -137,9 +153,23 @@ static bool g_trace; /* NC_TRACE_USB: every transfer but NAKed polls */
 static const unsigned k_port_map[4] = {3, 4, 1, 2};
 static NcUsbDev *g_pad_hub[4];
 static bool g_front_hub;
+static bool g_chihiro;                  /* a Chihiro's base board on the ports, no controllers */
 static bool g_ready;                    /* nc_dev_ohci_init done */
-static bool g_sbc;                      /* player 1's controller: the Steel Battalion one */
-static bool g_voice;                    /* a headset (Xbox Live Communicator) in player 1's controller's slot */
+
+/* The devices a title finds as its USB stack starts answer their control
+ * reads late: from the first start after a controller reset (XInitDevices)
+ * they NAK them for BOOT_HOLD_NS, as if still powering up. The stack waits
+ * its own fixed times (100 ms per connection, the resets) and the devices
+ * here answer at once, so a controller was ready 300 ms after XInitDevices;
+ * on the console the XDK gives enumeration "on the order of a second", and a
+ * title's first XGetDevices usually misses it. Call of Duty: Finest Hour
+ * opens the controllers that call finds before it set up what reading them
+ * needs (#725): its first frame came in time on a fast PC, not on the Xbox.
+ * NAK is a device's own answer, so the stack stays busy enumerating
+ * (XGetDeviceEnumerationStatus) and its transfers wait 5 s before failing. */
+#define BOOT_HOLD_NS 600000000ull
+static bool g_hold_armed;               /* a reset since the stack last started */
+static uint64_t g_hold_until;           /* control reads NAK until then */
 static int g_early_mask = -1;           /* nc_dev_ohci_set_pads before it: the boot's */
 
 static uint64_t now_ns(void)
@@ -152,7 +182,7 @@ static uint64_t now_ns(void)
 /* Guest physical memory, bounds-checked. */
 static uint8_t *phys(Ohci *o, uint32_t pa, uint32_t len)
 {
-    if ((uint64_t)pa + len > o->vm->ram_size) {
+    if ((uint64_t)pa + len > o->vm->phys_end) {
         return NULL;
     }
     return o->vm->phys + pa;
@@ -222,6 +252,7 @@ static void roothub_reset(Ohci *o)
 
 static void soft_reset(Ohci *o)
 {
+    g_hold_armed = !g_chihiro;          /* a Chihiro's base board answers at once */
     o->ctl = (o->ctl & CTL_IR) | HCFS_SUSPEND;
     o->status = 0;
     o->intr_status = 0;
@@ -272,7 +303,7 @@ static void port_write(Ohci *o, unsigned i, uint32_t val)
             o->port[i] = (o->port[i] & ~PORT_PSS) | PORT_PSSC;
         }
     }
-    if (port_set_if_connected(o, i, val & PORT_PRS)) {
+    if (port_set_if_connected(o, i, val & PORT_PRS) && o->dev[i]) {
         nc_usb_reset(o->dev[i]);
         o->port[i] &= ~PORT_PRS;
         o->port[i] |= PORT_PES | PORT_PRSC;
@@ -364,6 +395,8 @@ static bool service_td(Ohci *o, uint32_t ed_pa, uint32_t ed[4])
     int r;
     if (!d) {
         r = -100;
+    } else if (ep == 0 && pid == PID_IN && g_hold_until && now_ns() < g_hold_until) {
+        r = NC_USB_NAK;                     /* still powering up (BOOT_HOLD_NS) */
     } else if (ep == 0) {
         r = pid == PID_SETUP ? (len == 8 ? nc_usb_setup(d, buf) : NC_USB_STALL)
           : pid == PID_IN    ? nc_usb_ep0_in(d, buf, (int)len)
@@ -438,78 +471,101 @@ static bool service_td(Ohci *o, uint32_t ed_pa, uint32_t ed[4])
     return !(ed[2] & ED_H);
 }
 
-/* Service the head isochronous TD of an ED (OpenHCI 4.3.2): one packet per frame, the one for the frame number
- * now (PSW[frame - SF]). Its place in the buffer is the packet's offset (bit 12: in BE's page, else BP0's) up to the
- * next packet's, the last one to BE. Each packet's PSW gets its condition code and the bytes moved; the TD is
- * retired after its last packet, or at once when the frame it wants is already past. Returns false: nothing more
- * for this ED this frame. */
-static bool service_iso_td(Ohci *o, uint32_t ed_pa, uint32_t ed[4])
+/* An isochronous TD's 13-bit offset (bit 12: BE's page, else BP0's) as an address */
+static uint32_t iso_pa(const uint32_t td[8], uint32_t off)
 {
-    const uint32_t td_pa = ed[2] & PTR_MASK;
+    return ((off & 0x1000u) ? (td[3] & ~0xfffu) : (td[1] & ~0xfffu)) | (off & 0xfffu);
+}
+
+/* An isochronous packet's bytes from (to_guest false) or to the guest: from
+ * 13-bit offset s, n bytes, its part in BP0's page then BE's */
+static void iso_copy(Ohci *o, const uint32_t td[8], uint32_t s, uint8_t *buf, uint32_t n, bool to_guest)
+{
+    while (n) {
+        const uint32_t room = 0x1000u - (s & 0xfffu), k = n < room ? n : room;
+        uint8_t *p = phys(o, iso_pa(td, s), k);
+        if (p) {
+            to_guest ? memcpy(p, buf, k) : memcpy(buf, p, k);
+        }
+        buf += k;
+        n -= k;
+        s = (s & 0x1000u) ? s + k : 0x1000u;   /* past BP0's page: BE's */
+    }
+}
+
+/* The frame's packet of an isochronous ED's head TD. */
+static void service_iso(Ohci *o, uint32_t ed_pa, uint32_t ed[4])
+{
+    const uint32_t td_pa = ed[2] & ITD_PTR;
     uint32_t td[8];
     if (!rd_words(o, td_pa, td, 8)) {
         ed[2] |= ED_H;
-        return false;
+        wr_words(o, ed_pa + 8, &ed[2], 1);
+        return;
     }
-    const unsigned fc = (td[0] >> 24) & 7;
-    const int rel = (int16_t)(uint16_t)(o->frame_number - (td[0] & 0xffff));
+    const int rel = (int16_t)(uint16_t)(o->frame_number - ITD_SF(td[0]));
+    const unsigned fc = ITD_FC(td[0]);
     if (rel < 0) {
-        return false;                       /* its frame has not come */
+        return;                                 /* its first frame still to come */
     }
     uint32_t cc = CC_NOERROR;
-    if (rel > (int)fc) {
-        cc = CC_DATAOVERRUN;                /* it was not reached in time: retired whole */
+    bool retire = true;
+    if ((unsigned)rel > fc) {
+        cc = CC_DATAOVERRUN;                    /* its frames went by */
     } else {
-        const unsigned i = (unsigned)rel;
-        const uint32_t psw = (td[4 + i / 2] >> (16 * (i & 1))) & 0xffff;
-        const uint32_t start = ((psw & 0x1000) ? (td[3] & ~0xfffu) : (td[1] & ~0xfffu)) + (psw & 0xfff);
-        uint32_t end = td[3];               /* BE: the last byte */
-        if (i < fc) {
-            const uint32_t nx = (td[4 + (i + 1) / 2] >> (16 * ((i + 1) & 1))) & 0xffff;
-            end = ((nx & 0x1000) ? (td[3] & ~0xfffu) : (td[1] & ~0xfffu)) + (nx & 0xfff) - 1;
+        const unsigned r = (unsigned)rel;
+        uint16_t psw[8];
+        for (unsigned i = 0; i < 8; i++) {
+            psw[i] = (uint16_t)(td[4 + i / 2] >> (16 * (i & 1)));
         }
-        const uint32_t len = end >= start && end - start < 1023 ? end - start + 1 : 0;
-        static uint8_t buf[1024];
-        const bool in = ED_D(ed[0]) == 2;
+        /* the packet: from its offset to the next one's (the last, to BE) */
+        const uint32_t be13 = ((td[3] ^ td[1]) & ~0xfffu) ? 0x1000u | (td[3] & 0xfffu) : (td[3] & 0xfffu);
+        const uint32_t s13 = psw[r] & 0x1fffu;
+        const uint32_t e13 = r == fc ? be13 : (uint32_t)((psw[r + 1] & 0x1fffu) - 1u);
+        const uint32_t size = e13 >= s13 && e13 - s13 < 1023 ? e13 - s13 + 1 : 0;
+        uint8_t buf[1024];
+        const bool out = ED_D(ed[0]) == 1;
+        if (out && size) {
+            iso_copy(o, td, s13, buf, size, false);
+        }
         NcUsbDev *d = find_device(o, (uint8_t)ED_FA(ed[0]));
-        const int ep = (int)ED_EN(ed[0]);
-        int r = -100;
-        if (d && d->data && ep) {
-            if (!in && len) {
-                td_copy(o, start, end, buf, len, false);
+        int n = !d ? -100 : d->data ? d->data(d, !out, (int)ED_EN(ed[0]), buf, (int)size) : NC_USB_STALL;
+        n = n == NC_USB_NAK ? 0 : n;
+        uint32_t pcc = CC_NOERROR, got = 0;
+        if (n < 0) {
+            pcc = n == NC_USB_STALL ? CC_STALL : CC_DEVICENOTRESPONDING;
+        } else if (!out) {
+            got = (uint32_t)n < size ? (uint32_t)n : size;
+            if (got) {
+                iso_copy(o, td, s13, buf, got, true);
             }
-            r = d->data(d, in, ep, buf, (int)len);
-            if (in && r > 0 && (uint32_t)r <= len) {
-                td_copy(o, start, end, buf, (uint32_t)r, true);
-            }
+            pcc = got < size ? CC_DATAUNDERRUN : CC_NOERROR;
         }
-        uint32_t pcc = r >= 0 ? ((uint32_t)r == len ? CC_NOERROR : CC_DATAUNDERRUN)
-                     : r == NC_USB_NAK ? CC_DATAUNDERRUN : r == NC_USB_STALL ? CC_STALL : CC_DEVICENOTRESPONDING;
-        const uint32_t out = (pcc << 12) | (uint32_t)(r > 0 ? r : 0);
-        const unsigned sh = 16 * (i & 1);
-        td[4 + i / 2] = (td[4 + i / 2] & ~(0xffffu << sh)) | (out << sh);
+        psw[r] = (uint16_t)((pcc << 12) | (got & 0x7ffu));     /* an OUT's size is 0 */
+        for (unsigned i = 0; i < 4; i++) {
+            td[4 + i] = (uint32_t)psw[2 * i] | ((uint32_t)psw[2 * i + 1] << 16);
+        }
         o->tds++;
-        if (i < fc) {
-            wr_words(o, td_pa + 16 + 4 * (i / 2), &td[4 + i / 2], 1);
-            return false;                   /* the next packet is the next frame's */
+        retire = r == fc;
+        if (g_trace) {
+            nc_log("xbased-native-usb", "iso td %08x addr %u ep %u %s frame %u of %u: %u bytes -> %d", td_pa,
+                   (unsigned)ED_FA(ed[0]), (unsigned)ED_EN(ed[0]), out ? "OUT" : "IN", r, fc + 1, size, n);
         }
     }
-    /* Retire: the TD goes onto the done queue with its code (NoError: every packet was tried; each one's own is in
-     * its PSW). */
+    if (!retire) {
+        wr_words(o, td_pa + 16, &td[4], 4);     /* the packet's status word */
+        return;
+    }
     td[0] = (td[0] & ~(0xfu << TD_CC_SHIFT)) | (cc << TD_CC_SHIFT);
-    ed[2] = (td[2] & PTR_MASK) | (ed[2] & (ED_H | ED_C));
+    ed[2] = (td[2] & ITD_PTR) | (ed[2] & (ED_H | ED_C));
     td[2] = o->done;
     o->done = td_pa;
     const int di = (int)TD_DI(td[0]);
     if (di < o->done_count) {
         o->done_count = di;
     }
-    if (cc != CC_NOERROR) {
-        o->done_count = 0;
-    }
     wr_words(o, td_pa, td, 8);
     wr_words(o, ed_pa + 8, &ed[2], 1);
-    return true;
 }
 
 /* Walk an ED list; returns whether any ED had TDs queued. */
@@ -522,16 +578,13 @@ static bool service_list(Ohci *o, uint32_t head, bool periodic)
         if (!rd_words(o, pa, ed, 4)) {
             break;
         }
-        if ((ed[0] & ED_F) && !(ed[0] & ED_K) && periodic) {
-            /* isochronous: one packet of the head TD, and when that was its last, the next TD's for this frame
-             * too (a TD may start at the frame the one before ended on) */
-            for (unsigned n = 0; n < 2 && !(ed[2] & ED_H) && (ed[2] & PTR_MASK) != (ed[1] & PTR_MASK); n++) {
+        if (!(ed[0] & ED_K) && (ed[0] & ED_F)) {
+            /* isochronous: in the periodic list, with the controller's isochronous enable */
+            if (periodic && (o->ctl & CTL_IE) && !(ed[2] & ED_H) && (ed[2] & PTR_MASK) != (ed[1] & PTR_MASK)) {
                 active = true;
-                if (!service_iso_td(o, pa, ed)) {
-                    break;
-                }
+                service_iso(o, pa, ed);
             }
-        } else if (!(ed[0] & (ED_K | ED_F))) {
+        } else if (!(ed[0] & ED_K)) {
             unsigned tds = 0;
             while (!(ed[2] & ED_H) && (ed[2] & PTR_MASK) != (ed[1] & PTR_MASK) && tds < 64) {
                 active = true;
@@ -695,6 +748,12 @@ static void ohci_write(void *opaque, uint32_t off, uint64_t value, unsigned size
             nc_log("xbased-native-usb", "ohci: state %u -> %u", old >> 6, (v & CTL_HCFS) >> 6);
             if ((v & CTL_HCFS) == HCFS_OPERATIONAL) {
                 o->frame_t0_ns = now_ns();
+                if (g_hold_armed) {
+                    g_hold_armed = false;
+                    g_hold_until = o->frame_t0_ns + BOOT_HOLD_NS;
+                    nc_log("xbased-native-usb", "ohci: devices answer in %llu ms, as they power up",
+                           BOOT_HOLD_NS / 1000000ull);
+                }
                 pthread_cond_signal(&o->run);
             }
         }
@@ -772,9 +831,6 @@ void nc_dev_ohci_init(struct NcVm *vm)
     if (g_early_mask >= 0) {
         mask = (unsigned)g_early_mask;      /* the controllers changed while the core started */
     }
-    if (g_sbc) {
-        mask |= 1;                          /* the Steel Battalion controller is always in */
-    }
     unsigned players = 0;
     for (unsigned p = 0; p < 4; p++) {
         players += (mask >> p) & 1;
@@ -787,15 +843,32 @@ void nc_dev_ohci_init(struct NcVm *vm)
     const bool front_hub = fh && atoi(fh) != 0;
     g_front_hub = front_hub;
     NcUsbDev *front = front_hub && players ? nc_usb_hub_new(4) : NULL;
+    const char *voice = getenv("NC_VOICE");
+    const char *mu = getenv("NC_MU");
+    g_chihiro = nc_chihiro_on();
+    if (g_chihiro) {
+        /* a Chihiro: its base board's two controllers on root ports 1 and 2,
+         * the players' controls behind the first (its JVS I/O board) */
+        const NcChihiroBootId *id = nc_chihiro_game();
+        const NcArcGame *g = id ? nc_arc_game_boot(id->game_id) : NULL;
+        nc_jvs_start(g);
+        o->dev[0] = nc_baseboard_jvs_new(vm);
+        o->dev[1] = nc_baseboard_serial_new();
+        mask = 0;
+        players = 0;
+    }
     for (unsigned p = 0; p < 4; p++) {
         g_pad_hub[p] = nc_usb_hub_new(3);
-        nc_usb_hub_attach(g_pad_hub[p], 1, p == 0 && g_sbc ? nc_xid_sbc_new() : nc_xid_gamepad_new(p));
-        if (p == 0 && g_voice) {
-            NcUsbDev *hs = nc_xid_xblc_new();
-            if (hs) {
-                nc_usb_hub_attach(g_pad_hub[0], 2, hs);     /* the first memory unit slot */
-                nc_xblc_audio_install();
-                nc_log("xbased-native-usb", "headset: in player 1's controller (slot 1), the PC's microphone and sound");
+        nc_usb_hub_attach(g_pad_hub[p], 1, nc_xid_gamepad_new(p));
+        const bool comm = p == 0 && voice && atoi(voice);
+        if (comm) {
+            nc_usb_hub_attach(g_pad_hub[p], 2, nc_comm_new());     /* slot A: the Communicator */
+        }
+        if (p == 0 && mu && atoi(mu)) {
+            /* the memory unit: slot A, or B beside the Communicator */
+            NcUsbDev *x = nc_xmu_new();
+            if (x) {
+                nc_usb_hub_attach(g_pad_hub[p], comm ? 3 : 2, x);
             }
         }
         if (!((mask >> p) & 1)) {
@@ -834,16 +907,6 @@ void nc_dev_ohci_init(struct NcVm *vm)
            front_hub ? " behind the front panel hub" : "");
 }
 
-void nc_dev_ohci_use_voice(bool on)
-{
-    g_voice = on;
-}
-
-void nc_dev_ohci_use_sbc(bool on)
-{
-    g_sbc = on;
-}
-
 /* A controller plugged in or pulled out, as on the console: its root port
  * shows the connection change and the title's USB stack finds the gamepad,
  * or sees it go. Only the controllers the players have are plugged in; one
@@ -860,7 +923,7 @@ void nc_dev_ohci_set_pads(unsigned mask)
         pthread_mutex_unlock(&o->lock);
         return;
     }
-    if (g_front_hub) {
+    if (g_front_hub || g_chihiro) {
         pthread_mutex_unlock(&o->lock);
         return;
     }
@@ -908,8 +971,10 @@ bool nc_usb_state_save(NcBuf *b)
             continue;
         }
         nc_rec_put(b, &nc_rec_NcUsbDev, hub);
-        NcUsbHubState hs;
-        nc_usb_hub_state(hub, &hs);
+        NcUsbHubState hs = {0};
+        if (!g_chihiro) {
+            nc_usb_hub_state(hub, &hs);     /* a Chihiro's base board: no ports of its own */
+        }
         nc_rec_put(b, &nc_rec_NcUsbHubState, &hs);
         for (unsigned p = 1; p <= hs.nports; p++) {
             NcUsbDev *c = nc_usb_hub_child(hub, p);
@@ -921,6 +986,23 @@ bool nc_usb_state_save(NcBuf *b)
     }
     pthread_mutex_unlock(&o->lock);
     return true;
+}
+
+/* A state's device: the endpoint 0 transfer it was in the middle of has to
+ * fit its buffer. A state is a file that may come from anywhere, and the
+ * transfer's length and position are where its next packets are copied from
+ * and to (usb.c): outside the buffer, what the title sent landed in the
+ * emulator's own memory. */
+static bool dev_fits(NcUsbDev *d)
+{
+    if (d->len >= 0 && d->len <= (int)sizeof(d->buf) && d->pos >= 0 && d->pos <= d->len && d->pending_addr >= -1 &&
+        d->pending_addr <= 127) {
+        return true;
+    }
+    d->len = d->pos = 0;
+    d->data_stage = false;
+    d->pending_addr = -1;
+    return false;
 }
 
 bool nc_usb_state_load(NcRd *r, unsigned v)
@@ -945,29 +1027,42 @@ bool nc_usb_state_load(NcRd *r, unsigned v)
          * stored fields only (descriptors and callbacks stay) */
         NcUsbDev scratch;
         NcUsbHubState hs = {0};
+        NcUsbDev *const as_hub = g_chihiro ? NULL : hub;    /* a Chihiro's base board isn't one */
         nc_rec_get(r, &nc_rec_NcUsbDev, hub ? hub : &scratch, v);
         nc_rec_get(r, &nc_rec_NcUsbHubState, &hs, v);
-        if (hs.nports > 4) {
+        if (hs.nports > 4 || !dev_fits(hub ? hub : &scratch)) {
             pthread_mutex_unlock(&o->lock);
             return false;
         }
-        if (hub) {
-            nc_usb_hub_state_set(hub, &hs);
-        } else {
+        if (as_hub) {
+            nc_usb_hub_state_set(as_hub, &hs);
+        } else if (!hub) {
             /* unplugged since: the guest sees it go */
             o->port[i] = (o->port[i] & ~(PORT_CCS | PORT_PES | PORT_LSDA)) | PORT_CSC;
             changes++;
         }
         for (unsigned p = 1; p <= hs.nports; p++) {
-            NcUsbDev *c = hub ? nc_usb_hub_child(hub, p) : NULL;
+            NcUsbDev *c = as_hub ? nc_usb_hub_child(as_hub, p) : NULL;
             const bool had = nc_rd_u8(r);
             if (had) {
                 nc_rec_get(r, &nc_rec_NcUsbDev, c ? c : &scratch, v);
+                if (!dev_fits(c ? c : &scratch)) {
+                    pthread_mutex_unlock(&o->lock);
+                    return false;
+                }
             }
-            if (hub && had != (c != NULL)) {
-                nc_usb_hub_port_changed(hub, p);    /* plugged in or out since */
+            if (as_hub && had != (c != NULL)) {
+                nc_usb_hub_port_changed(as_hub, p);     /* plugged in or out since */
                 changes++;
             }
+        }
+    }
+    for (unsigned i = 0; i < ROOT_PORTS; i++) {
+        if (!o->dev[i]) {
+            /* nothing on the port in this run, whatever the state's register
+             * says: a port told connected with no device behind it was reset
+             * through a null device */
+            o->port[i] &= ~(PORT_CCS | PORT_PES | PORT_PSS | PORT_PRS | PORT_LSDA);
         }
     }
     if (changes) {
@@ -975,9 +1070,12 @@ bool nc_usb_state_load(NcRd *r, unsigned v)
         nc_log("xbased-native-state", "usb: %u port(s) changed since the state (controllers plugged in or out)",
                changes);
     }
+    nc_xid_resend();                    /* the pads' next polls report (xid.c sends only changes) */
     o->irq = !((o->intr & INT_MIE) && (o->intr_status & o->intr & ~INT_MIE));
     update_irq(o);                          /* the line as the registers say, set either way */
     o->frame_t0_ns = now_ns();
+    g_hold_armed = false;                   /* the state's stack is past its start */
+    g_hold_until = 0;
     pthread_cond_broadcast(&o->run);
     pthread_mutex_unlock(&o->lock);
     return !r->fail;

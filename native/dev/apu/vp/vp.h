@@ -91,6 +91,14 @@ typedef struct MCPXAPUVoiceFilter {
     int16_t adpcm_pcm[65 * 2];
     uint32_t adpcm_raw_len;     /* 0: none */
     uint8_t adpcm_channels;
+    /* HRTF filtering off (vp.c voice_process): the voice's last samples and
+     * its autocorrelation (lags 0-30, kept over frames), the level each ear
+     * had, the last frame's to move from. Not saved: a load starts them
+     * again. */
+    float ear_hist[31];
+    float ear_acf[31];
+    float ear_level[2];
+    bool ear_level_set;
 } MCPXAPUVoiceFilter;
 
 typedef struct VoiceWorkItem {
@@ -177,7 +185,6 @@ uint64_t mcpx_apu_vp_read(void *opaque, uint32_t addr, unsigned int size);
 void mcpx_apu_vp_write(void *opaque, uint32_t addr, uint64_t val, unsigned int size);
 
 void mcpx_apu_vp_init(MCPXAPUState *d);
-void mcpx_apu_vp_finalize(MCPXAPUState *d);
 void mcpx_apu_vp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_PER_FRAME]);
 /* The guest's VOICE_OFFs whose notification waits (vp.c voice_off): any, and
  * all of them notified now, for a frame thread stopped for the guest that

@@ -9,7 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/system_properties.h>
+#include "native/core/props.h"
 
 #define SYM(s) (1u << (s))
 #define ANY (SYM(AF_SYM_DEADLOCK) | SYM(AF_SYM_SPIN) | SYM(AF_SYM_GPU) | SYM(AF_SYM_NOFRAME))
@@ -91,7 +91,7 @@ bool af_apply(const char *id, NcOptions *opt)
         setenv(f->env_name, f->env_val, 1);
     }
     if (f->prop_name) {
-        nc_win_prop_set(f->prop_name, f->prop_val);
+        nc_prop_set(f->prop_name, f->prop_val);
     }
     return true;
 }

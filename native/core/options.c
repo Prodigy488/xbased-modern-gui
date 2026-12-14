@@ -1,6 +1,6 @@
 /*
- * xbased native core — a run's options (options.h), shared by the app's front
- * end (native/app/app_main.c) and xboxrun (native/run/xboxrun.c).
+ * xbased native core — a run's options (options.h), from the app's front end
+ * (native/app/win_main.c).
  */
 #include "native/core/options.h"
 #include "native/core/core.h"
@@ -16,6 +16,7 @@
 #include <string.h>
 
 void nc_audio_set_channels(int n);  /* dev/apu/out.c */
+void nc_apu_set_hrtf(bool on);      /* dev/apu/apu.c */
 
 void nc_options_init(NcOptions *o)
 {
@@ -23,8 +24,11 @@ void nc_options_init(NcOptions *o)
      * with the caches cleared (Fable, Burnout 3, Vice City, The Two Thrones),
      * built in place stuttered no more than asynchronously, and asynchronous
      * building skipped the draws waiting for theirs (5 to 88 in a minute:
-     * objects missing or flickering for a frame) */
-    *o = (NcOptions){ .prebuild = false, .video = -1, .av_pack = NC_AV_PACK_HDTV };
+     * objects missing or flickering for a frame); asynchronous shaders stay a
+     * setting, off unless turned on (its warning says what they can break) */
+    /* (1.1.2: the cached shaders built before the game by default, in both
+     * precisions: a game's second run starts without its first one's builds) */
+    *o = (NcOptions){ .shaders = NC_SHADERS_HYBRID, .prebuild = true, .video = -1, .av_pack = NC_AV_PACK_HDTV };
 }
 
 static const char *value(const char *arg, const char *name)
@@ -62,6 +66,8 @@ bool nc_option(NcOptions *o, const char *arg)
         }
     } else if ((v = value(arg, "fpscap="))) {
         o->fps_cap = atoi(v) > 0 ? atoi(v) : 0;
+    } else if ((v = value(arg, "xbe="))) {
+        nc_core_set_xbe(v);                     /* another of the disc's programs (#632) */
     } else if ((v = value(arg, "loadstate="))) {
         nc_core_set_loadstate(v);
         nc_log("xbased-app", "savestate %s", v);
@@ -94,22 +100,48 @@ bool nc_option(NcOptions *o, const char *arg)
     } else if ((v = value(arg, "scale="))) {
         nc_hle_set_render_scale(atoi(v));
         nc_log("xbased-app", "render scale %sx", v);
+    } else if ((v = value(arg, "shaders="))) {
+#ifndef XBASED_UWP
+        o->shaders = !strcmp(v, "async") ? NC_SHADERS_ASYNC : !strcmp(v, "sync") ? NC_SHADERS_SYNC : NC_SHADERS_HYBRID;
+#endif
+        /* (the Xbox: hybrid whatever an older setting says, its one mode:
+         * asynchronous builds skipped draws, sync ones stalled every frame) */
     } else if ((v = value(arg, "asyncpipe="))) {
-        (void)v;                                /* asynchronous shaders: none (1.0.74), an old line ignored */
+#ifndef XBASED_UWP
+        if (atoi(v) != 0) {
+            o->shaders = NC_SHADERS_ASYNC;  /* (0: the mode as it is) */
+        }
+#endif
+    } else if ((v = value(arg, "precision="))) {
+        (void)v;                        /* (taken and left: the GPU has one form here) */
     } else if ((v = value(arg, "prebuild="))) {
         o->prebuild = atoi(v) != 0;
     } else if ((v = value(arg, "devtime="))) {
-        nc_io_set_device_time(atoi(v));         /* console timing (native/kernel/io.c): 0, 1, 2 */
+        nc_io_set_device_time(atoi(v) ? 2 : 0); /* console timing (native/kernel/io.c): 0 fast, 2 the drive's
+                                                 * (1, a quarter of it, gone in 1.0.80: the drive's) */
     } else if ((v = value(arg, "pads="))) {
         setenv("NC_PAD_MASK", v, 1);            /* read by the USB at boot (ohci.c) */
+    } else if ((v = value(arg, "voice="))) {
+        /* the Communicator in player 1's controller (dev/communicator.c), read at boot */
+        if (atoi(v) != 0) {
+            setenv("NC_VOICE", "1", 1);
+        } else {
+            unsetenv("NC_VOICE");
+        }
+    } else if ((v = value(arg, "mu="))) {
+        /* a memory unit in player 1's controller (dev/xmu.c), read at boot */
+        if (atoi(v) != 0) {
+            setenv("NC_MU", "1", 1);
+        } else {
+            unsetenv("NC_MU");
+        }
     } else if ((v = value(arg, "video="))) {
         o->video = (int64_t)strtoul(v, NULL, 16);
     } else if ((v = value(arg, "avpack="))) {
         o->av_pack = !strcmp(v, "standard") ? NC_AV_PACK_STANDARD
                      : !strcmp(v, "svideo") ? NC_AV_PACK_SVIDEO
                      : !strcmp(v, "scart")  ? NC_AV_PACK_SCART
-                     : !strcmp(v, "vga")    ? NC_AV_PACK_VGA
-                                            : NC_AV_PACK_HDTV;
+                                            : NC_AV_PACK_HDTV;  /* vga too: a Chihiro's own only (kernel/ex.c av_pack) */
     } else if ((v = value(arg, "audio="))) {
         /* stereo, or 5.1: the console set to Dolby Digital and the games'
          * six channels out (dev/apu/out.c) */
@@ -117,6 +149,9 @@ bool nc_option(NcOptions *o, const char *arg)
         nc_kernel_set_audio(surround);
         nc_audio_set_channels(surround ? 6 : 2);
         nc_log("xbased-app", "audio %s", surround ? "5.1 (Dolby Digital)" : "stereo");
+    } else if ((v = value(arg, "hrtf="))) {
+        nc_apu_set_hrtf(atoi(v) != 0);          /* the 3D voices' HRTF filters (on by default) */
+        nc_log("xbased-app", "HRTF filtering %s", atoi(v) ? "on" : "off");
     } else if ((v = value(arg, "pal60="))) {
         nc_kernel_set_pal60(atoi(v) != 0);      /* PAL titles at 60 Hz (default) or 50 */
     } else if ((v = value(arg, "lang="))) {
@@ -125,9 +160,9 @@ bool nc_option(NcOptions *o, const char *arg)
     } else if ((v = value(arg, "langfixed="))) {
         nc_kernel_set_language_fixed(atoi(v) != 0);     /* the game's own: kept on any disc */
     } else if ((v = value(arg, "clock="))) {
-        nc_kernel_set_clock(strtoll(v, NULL, 10));  /* none: the phone's time */
+        nc_kernel_set_clock(strtoll(v, NULL, 10));  /* none: the computer's time */
     } else if ((v = value(arg, "tz="))) {
-        nc_kernel_set_time_zone(atoi(v));           /* none: the phone's zone */
+        nc_kernel_set_time_zone(atoi(v));           /* none: the computer's zone */
     } else {
         return false;
     }
@@ -155,9 +190,9 @@ void nc_options_apply(const NcOptions *o)
     } else {
         unsetenv("XBASED_HLE_FPSCAP");
     }
-    /* shaders are built when first drawn, never in the background: a draw
-     * whose shader was being built was skipped (flickering, missing
-     * graphics), and timed in-game it stuttered no less (1.0.73) */
-    nc_hle_set_pipeline_options(false, o->prebuild);
-    nc_log("xbased-app", "shaders: cached ones built before the game %s", o->prebuild ? "on" : "off");
+    nc_hle_set_pipeline_options(o->shaders == NC_SHADERS_ASYNC, o->prebuild, o->shaders == NC_SHADERS_HYBRID);
+    nc_log("xbased-app", "shaders: new ones %s, cached ones built before the game %s",
+           o->shaders == NC_SHADERS_ASYNC ? "built asynchronously (their draws skipped meanwhile)" :
+           o->shaders == NC_SHADERS_SYNC ? "waited for" : "drawn by the interpreters while they build",
+           o->prebuild ? "on" : "off");
 }

@@ -25,28 +25,32 @@
 enum {
     RS_ZFUNC = 57, RS_ALPHAFUNC = 58, RS_ALPHABLENDENABLE = 59, RS_ALPHATESTENABLE = 60,
     RS_ALPHAREF = 61, RS_SRCBLEND = 62, RS_DESTBLEND = 63, RS_ZWRITEENABLE = 64,
-    RS_SHADEMODE = 66, RS_COLORWRITEENABLE = 67, RS_STENCILZFAIL = 68,
+    RS_DITHERENABLE = 65, RS_SHADEMODE = 66, RS_COLORWRITEENABLE = 67, RS_STENCILZFAIL = 68,
     RS_STENCILPASS = 69, RS_STENCILFUNC = 70, RS_STENCILREF = 71, RS_STENCILMASK = 72,
     RS_STENCILWRITEMASK = 73, RS_BLENDOP = 74, RS_BLENDCOLOR = 75,
     RS_ZSLOPESCALE = 77, RS_ZOFFSET = 78, RS_POINTOFFSETENABLE = 79,
     RS_WIREFRAMEOFFSETENABLE = 80, RS_SOLIDOFFSETENABLE = 81,
     RS_FOGENABLE = 92, RS_FOGTABLEMODE = 93, RS_FOGSTART = 94, RS_FOGEND = 95,
     RS_FOGDENSITY = 96, RS_SPECULARENABLE = 103, RS_POINTSPRITEENABLE = 118,
-    RS_FOGCOLOR = 138, RS_ZENABLE = 143, RS_STENCILENABLE = 144, RS_STENCILFAIL = 145,
+    RS_FOGCOLOR = 138, RS_TWOSIDEDLIGHTING = 141, RS_ZENABLE = 143, RS_STENCILENABLE = 144, RS_STENCILFAIL = 145,
     RS_FRONTFACE = 146, RS_CULLMODE = 147, RS_SHADOWFUNC = 156,
+    /* not D3D's: the NV2A's polygon modes and line width as pushed (vk/draw.c) */
+    RS_NV_FRONTMODE = 160, RS_NV_BACKMODE = 161, RS_NV_LINEWIDTH = 162,
 };
 enum {
     TSS_ADDRESSU = 0, TSS_ADDRESSV, TSS_ADDRESSW, TSS_MAGFILTER, TSS_MINFILTER,
     TSS_MIPFILTER, TSS_MIPMAPLODBIAS, TSS_MAXMIPLEVEL, TSS_MAXANISOTROPY,
     TSS_COLORKEYOP, TSS_COLORSIGN, TSS_ALPHAKILL,
     TSS_BUMPENVMAT00 = 22,              /* .. 11, then LSCALE, LOFFSET */
-    TSS_BORDERCOLOR = 29,
+    TSS_BORDERCOLOR = 29, TSS_COLORKEYCOLOR = 30,
 };
 
 static struct {
     uint32_t r[KV_REGS];
     uint32_t w[KV_REGS / 32];           /* written (bit per register) */
     uint32_t sgen;                      /* bumped when one hle_kelvin_state reads may change */
+    bool volumes_dark;                  /* the title's shadow volumes write no colour (hle_kelvin_title) */
+    bool swz_no_z;                      /* no depth test into swizzled targets (hle_kelvin_title) */
 } g_kv;
 
 static bool state_method(uint32_t m)
@@ -158,6 +162,12 @@ static void tss(uint32_t *t, unsigned s)
     unsigned min = (filt >> 16) & 7, aniso = (ctl0 >> 4) & 3;
     t[TSS_MAGFILTER] = (filt >> 24) & 0xF;
     t[TSS_MINFILTER] = aniso && k_min[min][0] == 2 ? 3 : k_min[min][0];
+    /* the convolution filters (MIN 7, MAG 4: D3D's QUINCUNX and GAUSSIANCUBIC, the
+     * antialiased surfaces' swap filter): 7 kept, the kernel (bits 15:13, 1 quincunx,
+     * 2 Gaussian) in bits 4-6 (vk/draw.c, psh.c nvconv) */
+    if (min == 7 || ((filt >> 24) & 0xF) == 4) {
+        t[TSS_MINFILTER] = (min == 7 ? 7u : t[TSS_MINFILTER]) | ((filt >> 13) & 7u) << 4;
+    }
     t[TSS_MIPFILTER] = k_min[min][1];
     t[TSS_MAXANISOTROPY] = 1u << aniso;
     int32_t lod = (int32_t)(filt << 19) >> 19;          /* signed 5.8 */
@@ -168,7 +178,8 @@ static void tss(uint32_t *t, unsigned s)
     t[TSS_ALPHAKILL] = (ctl0 >> 2) & 1;
     t[TSS_COLORSIGN] = filt & 0xF0000000u;
     t[TSS_BORDERCOLOR] = R(b + 0x24);
-    /* SET_TEXTURE_SET_BUMP_ENV_MAT 00 01 11 10 (the NV2A's order, as LLE
+    t[TSS_COLORKEYCOLOR] = R(0x0AE0 + 4 * s);           /* SET_COLOR_KEY_COLOR */
+    /* SET_TEXTURE_SET_BUMP_ENV_MAT 00 01 11 10 (the NV2A's order, as xemu
      * takes it), SCALE, OFFSET, where written; the stage keeps 00 01 10 11.
      * Read as 00 01 10 11, D3D's 0.5 x identity was (0.5, 0, 0.5, 0): every
      * offset along u, by du + dv, and Burnout 3's lake and Fable's water
@@ -193,10 +204,13 @@ static const struct { uint16_t m, rs; } k_rs_map[] = {
     { 0x0374, RS_STENCILZFAIL }, { 0x0378, RS_STENCILPASS }, { 0x0330, RS_POINTOFFSETENABLE },
     { 0x0334, RS_WIREFRAMEOFFSETENABLE }, { 0x0338, RS_SOLIDOFFSETENABLE },
     { 0x0384, RS_ZSLOPESCALE }, { 0x0388, RS_ZOFFSET }, { 0x02A4, RS_FOGENABLE },
+    { 0x038C, RS_NV_FRONTMODE }, { 0x0390, RS_NV_BACKMODE }, { 0x0380, RS_NV_LINEWIDTH },
     { 0x03B8, RS_SPECULARENABLE },
     /* SET_SHADOW_COMPARE_FUNC (D3DCMP_*: NEVER put Fable's whole world in
      * shadow), SET_POINT_SMOOTH_ENABLE (point sprites) */
     { 0x1E6C, RS_SHADOWFUNC }, { 0x031C, RS_POINTSPRITEENABLE },
+    { 0x0310, RS_DITHERENABLE },        /* SET_DITHER_ENABLE (vk/draw.c dither_mode) */
+    { 0x17C4, RS_TWOSIDEDLIGHTING },    /* SET_LIGHT_TWO_SIDE_ENABLE (vk/draw.c two_side) */
 };
 
 void hle_kelvin_state(HleCmdState *st)
@@ -216,15 +230,19 @@ void hle_kelvin_state(HleCmdState *st)
         rs[RS_FRONTFACE] = ff;
         rs[RS_CULLMODE] = !R(0x0308) ? 0 : R(0x039C) == 0x404 ? ff : (ff ^ 1);
     }
-    if (W(0x029C)) {                    /* 0x100: an _ABS mode (0x802 .. 0x804) */
-        uint32_t m = R(0x029C);
+    if (W(0x029C) || W(0x09C0) || W(0x09C4)) {
+        /* 0x100: an _ABS mode (0x802 .. 0x804). Never pushed: the NV2A's
+         * own, CONTROL_3's fog mode field at 0, linear. Whiplash pushes only
+         * a linear fog's parameters (10000 .. 95000), its D3D leaving the
+         * mode as it is; taken as no table, its far sky got no fog (#531). */
+        uint32_t m = W(0x029C) ? R(0x029C) : 0x2601;
         rs[RS_FOGTABLEMODE] = (m == 0x2601 || m == 0x804 ? 3 : m == 0x801 || m == 0x803 ? 2 : 1) |
                               (m >= 0x802 && m <= 0x804 ? 0x100 : 0);
     }
     if (W(0x09C0) || W(0x09C4)) {
         /* SET_FOG_PARAMS as pushed (Conker's meshes: their own fog): the
          * NV2A's linear factor is p0 - 1 + p1 d, exp / exp2 take the density
-         * from p1 (D3D's encoding, as LLE decodes it). The back end's fog
+         * from p1 (D3D's encoding, as xemu decodes it). The back end's fog
          * takes start / end / density: the parameters go back to those. */
         float p0, p1, st, en, dens;
         uint32_t r0 = R(0x09C0), r1 = R(0x09C4);
@@ -275,6 +293,8 @@ void hle_kelvin_state(HleCmdState *st)
     for (unsigned s = 0; s < HLE_TSS_STAGES; s++) {
         if (W(0x1B0C + 64 * s)) {
             tss(st->tss[s], s);
+        } else if (W(0x0AE0 + 4 * s)) {
+            st->tss[s][TSS_COLORKEYCOLOR] = R(0x0AE0 + 4 * s);
         }
     }
     if (W(0x03B8)) {
@@ -283,6 +303,50 @@ void hle_kelvin_state(HleCmdState *st)
     if (W(0x1D78)) {                    /* SET_ZMIN_MAX_CONTROL: ZCLAMP_EN (bits 4..7) CLAMP */
         st->zclamp = ((R(0x1D78) >> 4) & 0xF) == 1;
     }
+    /* Sonic Riders' cutscenes (#591): a character's shadow volume is drawn
+     * twice, a stencil test NOT_EQUAL 0xFF counting the faces in front of
+     * the ground (INCR_WRAP, then DECR_WRAP), and a screen quad darkens
+     * what is left at 0xFF by 30 %. The volumes' own colour is lit grey at
+     * alpha 1 with blending and every channel written, as the methods say
+     * (xemu and the Xbox 360's emulator draw the same opaque grey disc):
+     * the GameCube version shows the darkened ground only, and so do the
+     * races' volumes (blend ZERO, ONE). The volumes write the stencil
+     * alone here. */
+    if (g_kv.volumes_dark && rs[RS_STENCILENABLE] && rs[RS_STENCILFUNC] == 0x205 &&
+        (rs[RS_STENCILPASS] == 0x8507 || rs[RS_STENCILPASS] == 0x8508)) {
+        rs[RS_COLORWRITEENABLE] = 0;
+    }
+    /* Silent Scope 2 draws its scope's zoomed view into a 256 x 256
+     * swizzled texture over a linear depth surface of its own, tested
+     * LESSEQUAL and written, and clears that depth surface nowhere (no
+     * clear, no 2D fill, no CPU write; its memory is nothing else's): the
+     * scope's draws left the nearest depths of every place it had swept
+     * over, the scene behind them failed, and only its sky (ALWAYS, first)
+     * was left, a white disc (#640). The console shows the scene, so the
+     * depth doesn't carry over there. The scope's scene is drawn back to
+     * front and blended: without the test a frame is the one drawn over a
+     * fresh depth buffer (the same pixels after a load, and a clear each
+     * time the target is bound draws the same). Burnout 3's cube faces,
+     * Forza's, Fable's and XIII's swizzled passes depth test and clear
+     * theirs (Burnout 3's car reflects the sky in a tunnel without it):
+     * this title only. */
+    if (g_kv.swz_no_z && ((R(0x0208) >> 8) & 0xF) == 2) {   /* SET_SURFACE_FORMAT: TYPE SWIZZLE */
+        rs[RS_ZENABLE] = 0;
+        rs[RS_ZWRITEENABLE] = 0;
+    }
+}
+
+void hle_kelvin_title(uint32_t title_id, const char *name)
+{
+    char low[64] = "";
+    for (unsigned i = 0; name && name[i] && i < sizeof(low) - 1; i++) {
+        low[i] = (char)(name[i] >= 'A' && name[i] <= 'Z' ? name[i] + 32 : name[i]);
+    }
+    g_kv.volumes_dark = title_id == 0x53450087u || strstr(low, "sonic riders") != NULL;
+    /* Silent Scope Complete's ss2.xbe (its launcher and the other two
+     * share the id 4B4E001A, each with its own name) */
+    g_kv.swz_no_z = title_id == 0x4B4E001Au && strcmp(low, "silent scope 2") == 0;
+    g_kv.sgen++;
 }
 
 /* ---- savestates (pb/pbstate.h) ------------------------------------------------------ */

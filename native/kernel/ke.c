@@ -50,17 +50,15 @@ enum {
 #define BOOT_FILETIME 0x01C0739BEB8F8000ull
 
 static uint64_t g_boot_ns;
-/* The console's clock at boot past BOOT_FILETIME (the phone's time, moved by
+/* The console's clock at boot past BOOT_FILETIME (the computer's time, moved by
  * the settings: clock_boot), and what NtSetSystemTime moved it since; 100 ns
  * (wraps for negative). A savestate keeps it. */
 static uint64_t g_time_offset;
 static int64_t g_clock_ms;      /* nc_kernel_set_clock */
 
-/* One clock read per kernel entry. On the RP5 a read traps to the host
- * kernel, which emulates the counter (~160 ns, CLOCK_MONOTONIC and
- * cntvct_el0 alike: a coarse read is 8 ns), and an entry made about a dozen
- * (timers, the slice, DPC and IRQ bookkeeping): a fifth of Crimson Sea's
- * guest thread in push-buffer mode. Within nc_kernel_sysop, on the guest's
+/* One clock read per kernel entry: an entry made about a dozen (timers, the
+ * slice, DPC and IRQ bookkeeping), a fifth of Crimson Sea's guest thread in
+ * push-buffer mode where a read was dear. Within nc_kernel_sysop, on the guest's
  * thread, the first read is kept for the entry; a wait that blocked drops it
  * (nc_ke_update_time follows each), and so does a tick of the coarse clock,
  * which bounds a blocking wait this misses to one tick (4 ms). Other threads
@@ -302,7 +300,7 @@ void nc_ke_publish_time(uint64_t guest_ns)
 }
 
 /* The published time, or 0 when there is none or the coarse clock says it
- * is stale (more than its tick, 4 ms on the RP5, without a publish: the
+ * is stale (more than its tick, a few ms, without a publish: the
  * clock thread held off). */
 uint64_t nc_ke_published_ns(void)
 {
@@ -342,7 +340,7 @@ void nc_ke_update_time(NcKernel *k)
 }
 
 /* A kernel entry's: the times from the published clock when it moved, as
- * nc_ke_update_time without its clock read (~160 ns on the RP5, one each
+ * nc_ke_update_time without its clock read (one each
  * entry). */
 void nc_ke_tick_time(NcKernel *k)
 {
@@ -403,6 +401,7 @@ static void acquire(NcKernel *k, uint32_t obj, const NcThread *t)
     case OBJ_MUTANT:
         set_signal_state(k, obj, signal_state(k, obj) - 1);
         nc_vm_wr32(k->vm, obj + MUTANT_OWNER, t->ethread);
+        nc_ob_mutant_owned(obj);
         break;
     default:
         break; /* notification objects and threads stay signaled */
@@ -472,14 +471,32 @@ static void boost(NcThread *t, int inc)
 }
 
 /* Ends the waits that are satisfied (inc: the signal's increment, 0 for a
- * timer's or none) or timed out; the earliest timeout left. */
+ * timer's or none) or timed out; the earliest timeout left. A suspended
+ * thread's wait is left as it is until it is resumed (nc_ps resume): on NT
+ * its suspend APC took it out of the wait, and the signal goes to another
+ * waiter or stays. Satisfied here, a suspended thread took the object and
+ * kept it: AMF Bowling 2004 suspends its cache copier while it waits on the
+ * game's file lock, the copier got the lock as the main thread let it go,
+ * and the main thread waited on it for ever at its first load. */
+/* Frame latency: flips so far (any thread), and a hold asked for (the
+ * flips then, plus one; 0: none) */
+static volatile uint32_t g_frame_flips, g_frame_req;
+static volatile uint64_t g_frame_flip_ns;   /* the last flip's time (raw_ns) */
+/* a flip hold's thread (nc_ke_flip_hold): its timeout isn't a frame latency
+ * hold's */
+static NcThread *g_flip_hold_thread;
+/* ... and the holds that ended at their deadline, no flip come
+ * (nc_ke_frame_holds_timed_out) */
+static volatile uint32_t g_frame_timeouts;
+#define FRAME_HOLD_MAX_NS 50000000ull
+
 static uint64_t check_waits(NcKernel *k, int inc)
 {
     const uint64_t now = nc_ke_now_ns();
     uint64_t earliest = 0;
     for (unsigned i = 0; i < NC_MAX_THREADS; i++) {
         NcThread *t = &k->threads[i];
-        if (t->state != NC_T_WAITING) {
+        if (t->state != NC_T_WAITING || t->suspend) {
             continue;
         }
         int idx = satisfied(k, t, &t->wait);
@@ -488,6 +505,22 @@ static uint64_t check_waits(NcKernel *k, int inc)
             nc_context_set_gpr(&t->ctx, NC_EAX, (uint32_t)idx);
             t->state = NC_T_READY;
             boost(t, inc);
+        } else if (t->wait.hold) {
+            /* a frame latency hold: until a flip, or its deadline; the
+             * thread was between two instructions, its registers stay */
+            if (__atomic_load_n(&g_frame_flips, __ATOMIC_ACQUIRE) != t->wait.flip_seq) {
+                t->state = NC_T_READY;
+            } else if (now >= t->wait.deadline_ns) {
+                t->state = NC_T_READY;
+                if (t != g_flip_hold_thread) {
+                    __atomic_add_fetch(&g_frame_timeouts, 1, __ATOMIC_RELEASE);
+                }
+            } else if (!earliest || t->wait.deadline_ns < earliest) {
+                earliest = t->wait.deadline_ns;
+            }
+            if (t->state == NC_T_READY && t == g_flip_hold_thread) {
+                g_flip_hold_thread = NULL;
+            }
         } else if (t->wait.deadline_ns && now >= t->wait.deadline_ns) {
             /* A delay ends successfully; a wait times out. */
             nc_context_set_gpr(&t->ctx, NC_EAX, t->wait.count ? NC_STATUS_TIMEOUT : NC_STATUS_SUCCESS);
@@ -503,6 +536,88 @@ static uint64_t check_waits(NcKernel *k, int inc)
 uint64_t nc_ke_check_waits(NcKernel *k)
 {
     return check_waits(k, 0);
+}
+
+uint32_t nc_ke_frame_holds_timed_out(void)
+{
+    return __atomic_load_n(&g_frame_timeouts, __ATOMIC_ACQUIRE);
+}
+
+void nc_ke_frame_flipped(void)
+{
+    __atomic_store_n(&g_frame_flip_ns, raw_ns(), __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_frame_flips, 1, __ATOMIC_ACQ_REL);
+}
+
+uint32_t nc_ke_frame_flips(uint64_t *last_ns, uint64_t *now_ns)
+{
+    const uint32_t n = __atomic_load_n(&g_frame_flips, __ATOMIC_ACQUIRE);
+    *last_ns = __atomic_load_n(&g_frame_flip_ns, __ATOMIC_RELAXED);
+    *now_ns = raw_ns();
+    return n;
+}
+
+void nc_ke_frame_wait_request(NcKernel *k)
+{
+    __atomic_store_n(&g_frame_req, __atomic_load_n(&g_frame_flips, __ATOMIC_ACQUIRE) + 1u, __ATOMIC_RELEASE);
+    if (k->cpu) {
+        nc_cpu_request_interrupt(k->cpu);   /* at the next block's start */
+    }
+}
+
+static uint8_t *irql(NcKernel *k);
+
+/* The hold asked for: the running thread waits, if it is a thread's own
+ * code at passive or APC level (not an ISR's or a DPC's, nor a thread that
+ * holds a spin lock: the flip it waits for comes by the vblank's ISR and
+ * DPC) and the flip hasn't come meanwhile. */
+void nc_ke_frame_take(NcKernel *k)
+{
+    if (!__atomic_load_n(&g_frame_req, __ATOMIC_RELAXED)) {
+        return;
+    }
+    const uint32_t req = __atomic_exchange_n(&g_frame_req, 0u, __ATOMIC_ACQ_REL);
+    if (!req) {
+        return;
+    }
+    const uint32_t seq = req - 1u;
+    NcThread *t = k->current;
+    if (!t || t->state != NC_T_RUNNING || t->suspend || k->in_isr || k->in_dpc || t == k->isr_thread ||
+        t == k->dpc_thread || k->redirected || *irql(k) >= 2 ||
+        __atomic_load_n(&g_frame_flips, __ATOMIC_ACQUIRE) != seq) {
+        return;
+    }
+    memset(&t->wait, 0, sizeof(t->wait));
+    t->wait.hold = true;
+    t->wait.flip_seq = seq;
+    t->wait.deadline_ns = nc_ke_now_ns() + FRAME_HOLD_MAX_NS;
+    if (!k->wait_due_ns || t->wait.deadline_ns < k->wait_due_ns) {
+        k->wait_due_ns = t->wait.deadline_ns;
+        nc_kernel_clock_arm(k);
+    }
+    t->state = NC_T_WAITING;
+    k->resched = true;
+}
+
+bool nc_ke_flip_hold(NcKernel *k, uint32_t seq, uint64_t max_ns)
+{
+    NcThread *t = k->current;
+    if (!t || t->state != NC_T_RUNNING || t->suspend || k->in_isr || k->in_dpc || t == k->isr_thread ||
+        t == k->dpc_thread || k->redirected || *irql(k) >= 2) {
+        return false;
+    }
+    memset(&t->wait, 0, sizeof(t->wait));
+    t->wait.hold = true;
+    t->wait.flip_seq = seq;
+    t->wait.deadline_ns = nc_ke_now_ns() + max_ns;
+    if (!k->wait_due_ns || t->wait.deadline_ns < k->wait_due_ns) {
+        k->wait_due_ns = t->wait.deadline_ns;
+        nc_kernel_clock_arm(k);
+    }
+    g_flip_hold_thread = t;
+    t->state = NC_T_WAITING;
+    k->resched = true;
+    return true;
 }
 
 /* After something was signaled (inc: its priority increment): wake waiters,
@@ -624,6 +739,22 @@ void nc_ke_block(NcKernel *k)
 
 /* Ends t's nc_ke_block: status in its EAX, ready, ahead of the running
  * thread if its priority is higher. */
+bool nc_ke_object_waited(NcKernel *k, uint32_t object)
+{
+    for (unsigned i = 0; i < k->threads_hi; i++) {
+        const NcThread *t = &k->threads[i];
+        if (t->state != NC_T_WAITING) {
+            continue;
+        }
+        for (unsigned j = 0; j < t->wait.count; j++) {
+            if (t->wait.objects[j] == object) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void nc_ke_wake(NcKernel *k, NcThread *t, uint32_t status)
 {
     nc_context_set_gpr(&t->ctx, NC_EAX, status);
@@ -736,7 +867,11 @@ static uint64_t NtCreateEvent(NcKernel *k, NcFrame *f, const uint32_t *a)
     if (name[0]) {
         nc_ob_name(k, ev, NC_OB_EVENT, name);
     }
-    nc_vm_wr32(k->vm, a[0], nc_ob_handle(k, ev, NC_OB_EVENT));
+    const uint32_t h = nc_ob_handle(k, ev, NC_OB_EVENT);
+    if (!h) {
+        return NC_STATUS_INSUFFICIENT_RESOURCES;  /* the handle table full */
+    }
+    nc_vm_wr32(k->vm, a[0], h);
     return NC_STATUS_SUCCESS;
 }
 
@@ -837,7 +972,11 @@ static uint64_t NtCreateSemaphore(NcKernel *k, NcFrame *f, const uint32_t *a)
     if (name[0]) {
         nc_ob_name(k, sem, NC_OB_SEMAPHORE, name);
     }
-    nc_vm_wr32(k->vm, a[0], nc_ob_handle(k, sem, NC_OB_SEMAPHORE));
+    const uint32_t h = nc_ob_handle(k, sem, NC_OB_SEMAPHORE);
+    if (!h) {
+        return NC_STATUS_INSUFFICIENT_RESOURCES;  /* the handle table full */
+    }
+    nc_vm_wr32(k->vm, a[0], h);
     return NC_STATUS_SUCCESS;
 }
 
@@ -860,6 +999,14 @@ static void init_mutant(NcKernel *k, uint32_t m, bool owned)
 {
     init_header(k, m, OBJ_MUTANT, 8, owned ? 0 : 1);
     nc_vm_wr32(k->vm, m + MUTANT_OWNER, owned && k->current ? k->current->ethread : 0);
+    if (owned && k->current) {
+        nc_ob_mutant_owned(m);
+    }
+}
+
+uint32_t nc_ke_mutant_owner(NcKernel *k, uint32_t mutant)
+{
+    return nc_vm_rd32(k->vm, mutant + MUTANT_OWNER);
 }
 
 static uint32_t release_mutant(NcKernel *k, uint32_t m, int inc)
@@ -902,7 +1049,11 @@ static uint64_t NtCreateMutant(NcKernel *k, NcFrame *f, const uint32_t *a)
     if (name[0]) {
         nc_ob_name(k, m, NC_OB_MUTANT, name);
     }
-    nc_vm_wr32(k->vm, a[0], nc_ob_handle(k, m, NC_OB_MUTANT));
+    const uint32_t h = nc_ob_handle(k, m, NC_OB_MUTANT);
+    if (!h) {
+        return NC_STATUS_INSUFFICIENT_RESOURCES;  /* the handle table full */
+    }
+    nc_vm_wr32(k->vm, a[0], h);
     return NC_STATUS_SUCCESS;
 }
 
@@ -1018,7 +1169,11 @@ static uint64_t NtCreateIoCompletion(NcKernel *k, NcFrame *f, const uint32_t *a)
     init_header(k, obj, OBJ_QUEUE, 10, 0);
     p->obj = obj;
     g_ports[g_nports++] = p;
-    nc_vm_wr32(k->vm, a[0], nc_ob_handle(k, obj, NC_OB_IOCOMPLETION));
+    const uint32_t h = nc_ob_handle(k, obj, NC_OB_IOCOMPLETION);
+    if (!h) {
+        return NC_STATUS_INSUFFICIENT_RESOURCES;  /* the handle table full */
+    }
+    nc_vm_wr32(k->vm, a[0], h);
     return NC_STATUS_SUCCESS;
 }
 
@@ -1167,14 +1322,6 @@ static uint64_t KeDelayExecutionThread(NcKernel *k, NcFrame *f, const uint32_t *
             nc_irq_idle_wait(0, 20000);
             nc_ke_update_time(k);
         } else {
-#if defined(__aarch64__)
-            /* Polling: a pause of a few ISBs (a fraction of a microsecond)
-             * before the guest looks again, as a spin-wait hint, instead of
-             * re-entering the kernel back to back. */
-            for (int i = 0; i < 8; i++) {
-                __asm__ __volatile__("isb" ::: "memory");
-            }
-#endif
         }
         s_last = cur;
         s_last_ns = nc_ke_now_ns();
@@ -1182,11 +1329,15 @@ static uint64_t KeDelayExecutionThread(NcKernel *k, NcFrame *f, const uint32_t *
     return st;
 }
 
-/* NtYieldExecution() */
+/* NtYieldExecution(): to any ready thread, a lower priority one too, or
+ * STATUS_NO_YIELD_PERFORMED with none ready (SwitchToThread's FALSE). Nightmare
+ * Before Christmas: Oogie's Revenge polls its loader's event while
+ * SwitchToThread finds another thread to run, until its stream worker has
+ * suspended itself; told a yield was done every time, its boot looped on
+ * "Now Loading" for good whenever the event wasn't set before (1 boot in 8). */
 static uint64_t NtYieldExecution(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
-    nc_ps_yield(k);         /* to any ready thread, a lower priority one too */
-    return NC_STATUS_SUCCESS;
+    return nc_ps_yield(k) ? NC_STATUS_SUCCESS : 0x40000024u;
 }
 
 /* ----------------------------------------------------- critical sections */
@@ -1513,7 +1664,7 @@ void nc_kernel_set_clock(int64_t offset_ms)
     g_clock_ms = offset_ms;
 }
 
-/* The console's clock at boot: the phone's time moved by the settings'
+/* The console's clock at boot: the computer's time moved by the settings'
  * offset, never before BOOT_FILETIME. */
 static void clock_boot(void)
 {
@@ -1527,7 +1678,7 @@ static void clock_boot(void)
     gmtime_r(&s, &tm);
     nc_log("xbased-native", "ke: console clock %04d-%02d-%02d %02d:%02d:%02d UTC, %s", tm.tm_year + 1900,
            tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec,
-           g_clock_ms ? "as set in the settings" : "the phone's time");
+           g_clock_ms ? "as set in the settings" : "the computer's time");
 }
 
 /* KeQueryInterruptTime() -> 100 ns since boot */
@@ -1563,18 +1714,30 @@ static NcThread *thread_arg(NcKernel *k, uint32_t kthread)
 
 #define BASE_PRIORITY 8
 
-/* KeSetBasePriorityThread(Thread, Increment) -> old increment. An increment of
- * +-16 saturates to the top or bottom of the dynamic range. */
+/* A thread's base priority as an increment over the process's: +-16 when
+ * saturated (KeSetBasePriorityThread). */
+static int base_increment(const NcThread *t)
+{
+    return t->saturation ? 16 * t->saturation : t->priority - BASE_PRIORITY;
+}
+
+/* KeSetBasePriorityThread(Thread, Increment) -> old increment. As on NT, the
+ * title's threads stay in the variable range: an increment of +-16 saturates
+ * to its top or bottom (15, 1), and any other lands in it, clamped to 1..15.
+ * Angelic Concert gives its idle counter +14: at 22 it ran above the main
+ * thread, which had raised itself to 15 to measure it and never ran again,
+ * a black screen. */
 static uint64_t KeSetBasePriorityThread(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
     NcThread *t = thread_arg(k, a[0]);
     if (!t) {
         return 0;
     }
-    int old = t->priority - BASE_PRIORITY;
-    int inc = (int32_t)a[1];
-    int p = inc >= 16 ? 15 : inc <= -16 ? 1 : BASE_PRIORITY + inc;
-    t->priority = p < 1 ? 1 : p > 31 ? 31 : p;
+    const int old = base_increment(t);
+    const int inc = (int32_t)a[1];
+    t->saturation = inc >= 16 ? 1 : inc <= -16 ? -1 : 0;
+    const int p = t->saturation ? (t->saturation > 0 ? 15 : 1) : BASE_PRIORITY + inc;
+    t->priority = p < 1 ? 1 : p > 15 ? 15 : p;
     t->boost = 0;
     k->resched = true;
     return (uint32_t)old;
@@ -1584,7 +1747,7 @@ static uint64_t KeSetBasePriorityThread(NcKernel *k, NcFrame *f, const uint32_t 
 static uint64_t KeQueryBasePriorityThread(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
     const NcThread *t = thread_arg(k, a[0]);
-    return t ? (uint32_t)(t->priority - BASE_PRIORITY) : 0;
+    return t ? (uint32_t)base_increment(t) : 0;
 }
 
 /* KeSetPriorityThread(Thread, Priority) -> old priority */

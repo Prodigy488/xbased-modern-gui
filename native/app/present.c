@@ -1,8 +1,8 @@
 /*
  * xbased native core, app front end — presenting the HLE GPU's front image.
  *
- * Once per display refresh the window's thread hands its Android window to
- * the HLE GPU's presenter (hw/xbox/hle/vk/swapchain.h), which draws the
+ * Once per display refresh the window's thread hands its window to the HLE
+ * GPU's presenter (hw/xbox/hle/vk/swapchain.h), which draws the
  * front frame into it through a Vulkan swapchain: here, the frame's place in
  * the window (letterboxed to the chosen shape) and the anti-aliasing chosen
  * (nc_present_set_fxaa, nc_present_set_upscale).
@@ -11,22 +11,20 @@
 #include "native/dev/dev.h"
 #include "hw/xbox/hle/vk/display.h"
 #include "hw/xbox/hle/vk/swapchain.h"
-#include "hw/xbox/hle/host.h"
 
-#include <math.h>
 #include <string.h>
-#include <sys/system_properties.h>
+#include "native/core/props.h"
 #include "hw/xbox/hle/prop.h"
 #include <time.h>
 
 static int g_aspect = NC_ASPECT_AUTO;
 static bool g_widescreen;
+static bool g_ws_patch;     /* a widescreen patch on: auto's SD frames 16:9 (#532) */
 static int g_overscan;          /* percent: > 0 the edges cut off, < 0 a border */
-static bool g_fxaa, g_smaa, g_interp, g_integer;
-static int g_vidfx = 2;        /* 0 off, 1 light, 2 medium, 3 strong: the movie (FMV) cleanup */
-static int g_sharpen;           /* 0 off, 1 to 3: sharpening when no upscaler does it */
+static int g_crop_h, g_crop_v;  /* console pixels off each side, off the top and bottom */
+static bool g_fxaa;
 static int g_upscale = NC_UPSCALE_BILINEAR;
-static int g_nis_sharp = 50;
+static int g_down;              /* downsampling: the console's resolution times it (0 off) */
 static bool g_shown;
 
 /* Frame rate from the HLE GPU's presented frames. */
@@ -41,27 +39,20 @@ static struct {
     bool average;
 } g_dbg = {-1, -1, true};
 
-static bool g_show_fps;
-
-void nc_present_set_show_fps(bool on)
-{
-    g_show_fps = on;
-}
-
 int nc_upscale_from_name(const char *v)
 {
-    return !v                                         ? NC_UPSCALE_BILINEAR
-           : (!strcmp(v, "fsr") || !strcmp(v, "sgsr")) ? NC_UPSCALE_FSR
-           : !strcmp(v, "nearest")                     ? NC_UPSCALE_NEAREST
-           : !strcmp(v, "nis")                         ? NC_UPSCALE_NIS
-                                                       : NC_UPSCALE_BILINEAR;
+    return v && (!strcmp(v, "fsr") || !strcmp(v, "sgsr")) ? NC_UPSCALE_FSR
+           : v && !strcmp(v, "nearest")                     ? NC_UPSCALE_NEAREST
+           : v && !strcmp(v, "integer")                     ? NC_UPSCALE_INTEGER
+                                                            : NC_UPSCALE_BILINEAR;
 }
 
 bool nc_present_init(void)
 {
     hle_disp_gamma_by_consumer(true); /* before the core starts: frames come without it */
     nc_log("xbased-app", "present: Vulkan; FXAA %s, upscaling %s", g_fxaa ? "on" : "off",
-           g_upscale == NC_UPSCALE_FSR ? "FSR" : g_upscale == NC_UPSCALE_NIS ? "NIS" : g_upscale == NC_UPSCALE_NEAREST ? "nearest" : "bilinear");
+           g_upscale == NC_UPSCALE_FSR ? "FSR" : g_upscale == NC_UPSCALE_NEAREST ? "nearest" :
+           g_upscale == NC_UPSCALE_INTEGER ? "integer" : "bilinear");
     return true;
 }
 
@@ -70,44 +61,14 @@ void nc_present_set_fxaa(bool on)
     g_fxaa = on;
 }
 
-void nc_present_set_smaa(bool on)
-{
-    g_smaa = on;
-}
-
-void nc_present_set_interp(bool on)
-{
-    g_interp = on;
-}
-
-void nc_present_set_sharpen(int level)
-{
-    g_sharpen = level < 0 ? 0 : level > 3 ? 3 : level;
-}
-
-void nc_present_set_vidfx(int level)
-{
-    g_vidfx = level < 0 ? 0 : level > 3 ? 3 : level;
-}
-
-void nc_present_set_integer(bool on)
-{
-    g_integer = on;
-}
-
-void nc_present_set_refresh(float hz)
-{
-    hle_present_set_refresh(hz);
-}
-
 void nc_present_set_upscale(int mode)
 {
     g_upscale = mode;
 }
 
-void nc_present_set_nis_sharpness(int pct)
+void nc_present_set_down(int k)
 {
-    g_nis_sharp = pct < 0 ? 0 : pct > 100 ? 100 : pct;
+    g_down = k == 1 || k == 2 || k == 4 ? k : 0;
 }
 
 void nc_present_set_aspect(int mode)
@@ -118,6 +79,26 @@ void nc_present_set_aspect(int mode)
 void nc_present_set_widescreen(bool on)
 {
     g_widescreen = on;
+}
+
+void nc_present_set_widescreen_patch(bool on)
+{
+    g_ws_patch = on;
+}
+
+void nc_present_set_crop(int h, int v)
+{
+    g_crop_h = h < 0 ? 0 : h > 96 ? 96 : h;
+    g_crop_v = v < 0 ? 0 : v > 72 ? 72 : v;
+}
+
+/* How much overscan and the crop grow the frame, each axis: what's past
+ * the frame's place is cut off (hle_present_set_clip) */
+static void growth(float *kx, float *ky)
+{
+    const float k = g_overscan > 0 ? 100.0f / (100.0f - (float)g_overscan) : 1.0f + (float)g_overscan / 100.0f;
+    *kx = k * 640.0f / (640.0f - 2.0f * (float)g_crop_h);
+    *ky = k * 480.0f / (480.0f - 2.0f * (float)g_crop_v);
 }
 
 void nc_present_set_overscan(int pct)
@@ -136,6 +117,7 @@ static void count_frames(void)
 {
     const uint64_t now = now_ns();
     const uint64_t presented = hle_disp_stats().presented;
+    nc_osd_tick(presented);
     if (!g_win_start_ns) {
         g_win_start_ns = now;
         g_win_presented = g_seen_presented = presented;
@@ -184,16 +166,20 @@ static void debug_poll(void)
     if (n++ % 64) {
         return;
     }
-    char v[PROP_VALUE_MAX] = "";
+    char v[NC_PROP_VALUE_MAX] = "";
     hle_prop_get("debug.xbased.present", v);
     g_dbg.fxaa = strstr(v, "nofxaa") ? 0 : strstr(v, "fxaa") ? 1 : -1;
-    g_dbg.upscale = strstr(v, "fsr") ? NC_UPSCALE_FSR : strstr(v, "bilinear") ? NC_UPSCALE_BILINEAR : -1;
+    g_dbg.upscale = strstr(v, "fsr")        ? NC_UPSCALE_FSR
+                    : strstr(v, "integer")  ? NC_UPSCALE_INTEGER
+                    : strstr(v, "nearest")  ? NC_UPSCALE_NEAREST
+                    : strstr(v, "bilinear") ? NC_UPSCALE_BILINEAR
+                                            : -1;
     g_dbg.average = !strstr(v, "noaverage");
 }
 
 /* The frame's half size in the window (clip space): letterboxed to the
- * chosen shape, the frame's own (4:3 for 640x480), 4:3, 16:9, or the
- * window's (stretched). */
+ * chosen shape: auto (a TV's for standard definition, HD frames their
+ * own), 4:3, 16:9, or the window's (stretched). */
 static void place(uint32_t fw, uint32_t fh, uint32_t ww, uint32_t wh, float *sx, float *sy)
 {
     const float wa = (float)ww / (float)wh;
@@ -209,12 +195,40 @@ static void place(uint32_t fw, uint32_t fh, uint32_t ww, uint32_t wh, float *sx,
         fa = wa;
         break;
     default:
-        /* A standard-definition frame (640x480, 720x480: under 16:10) from a
-         * console set to widescreen is anamorphic 16:9. */
-        if (g_widescreen && fa < 1.6f) {
-            fa = 16.0f / 9.0f;
+        /* A standard-definition frame (640x480, 720x480, 640x576, 720x576:
+         * under 16:10) is the TV's whole 4:3 picture, whatever its pixel
+         * count (the XDK's video modes: all four are native resolutions of
+         * one picture; 720x480 at its own 3:2 was 12 % too wide, PAL's
+         * 576 lines 6 to 17 % too narrow), or anamorphic 16:9: 16:9 only
+         * for a title that draws it, 4:3 for one that doesn't, whatever
+         * the console's setting. The title's own D3DPRESENTFLAG_WIDESCREEN
+         * (native/kernel/ex.c nc_kernel_av_title_scan: the one choice that
+         * holds at 480p, whose AV mode is the same for both shapes); else,
+         * on a standard-definition output, the AV mode's WSS flag (bit 28,
+         * which D3D sets from it); else the console's setting. A frame
+         * fills its shape: the 10x11 pixel modes
+         * (D3DPRESENTFLAG_10X11PIXELASPECTRATIO, which on a TV leave 32
+         * pixels of black at each side) take the whole of it too. A
+         * widescreen patch's picture is 16:9 whatever the title says: Bloody
+         * Roar Extreme's and Rayman 3's still tell D3D 4:3, and their 16:9
+         * came out squeezed into a 4:3 box (#532). */
+        if (fa < 1.6f) {
+            const uint32_t t = nc_dev_nv2a_av_title(), m = nc_dev_nv2a_av_mode();
+            const bool wide = g_ws_patch ? true
+                              : t        ? t == 2
+                              : m && !(m & 0x80000000u) ? (m & 0x10000000u) != 0
+                                                        : g_widescreen;
+            fa = wide ? 16.0f / 9.0f : 4.0f / 3.0f;
         }
         break;
+    }
+    /* the crop cuts the frame, it doesn't stretch it: the place takes the
+     * shape of what is left (Metal Gear Solid 2's 640 x 448 picture inside
+     * its 480 lines, 16 cut off the top and the bottom: 1.43, not 4:3 with
+     * the picture stretched 7 % taller), and the frame, grown each way by
+     * what is cut off that way (growth), keeps its own */
+    if (g_aspect != NC_ASPECT_STRETCH) {
+        fa *= (640.0f - 2.0f * (float)g_crop_h) / 640.0f * 480.0f / (480.0f - 2.0f * (float)g_crop_v);
     }
     *sx = *sy = 1.0f;
     if (wa > fa) {
@@ -225,22 +239,10 @@ static void place(uint32_t fw, uint32_t fh, uint32_t ww, uint32_t wh, float *sx,
     /* overscan as a TV's: that much of the frame hidden past its place's
      * edges (the frame grown: 10% hidden, 90% shown), or underscan, that
      * much border; the same shape */
-    const float k = g_overscan > 0 ? 100.0f / (100.0f - (float)g_overscan) : 1.0f + (float)g_overscan / 100.0f;
-    *sx *= k;
-    *sy *= k;
-    /* Integer scaling: the picture's height a whole number of times the console's lines (the frame's over the
-     * render scale), the largest that fits, its shape kept; a window lower than the console's picture is left
-     * as it is. Each line is then as many window rows as every other. */
-    if (g_integer) {
-        const int rs = hle_host_render_scale();
-        const float lines = (float)fh / (float)(rs > 0 ? rs : 1), tall = *sy * (float)wh;
-        const float n = floorf((float)wh / lines + 0.001f);
-        if (lines >= 1.0f && n >= 1.0f && tall > 0.0f) {
-            const float m = n * lines / tall;
-            *sx *= m;
-            *sy *= m;
-        }
-    }
+    float kx, ky;
+    growth(&kx, &ky);
+    *sx *= kx;
+    *sy *= ky;
 }
 
 /* A change of the shape chosen (Settings, the in-game menu's over the
@@ -252,7 +254,7 @@ static int g_shape = -1;
 
 static void tween(float *sx, float *sy)
 {
-    const int shape = g_aspect | (int)g_widescreen << 4 | (g_overscan + 64) << 8;
+    const int shape = g_aspect | (int)g_widescreen << 4 | (g_overscan + 64) << 8 | g_crop_h << 16 | g_crop_v << 24;
     const uint64_t now = now_ns();
     if (g_cur_sx < 0.0f) {
         g_shape = shape;
@@ -276,6 +278,9 @@ static void tween(float *sx, float *sy)
     g_cur_sy = *sy;
 }
 
+static uint64_t g_presented_ns;     /* the last picture's present */
+static uint64_t g_fresh_ns;         /* the last one with a new frame of the game's */
+
 /* With nothing new to show, the refresh goes by: the panel keeps the image,
  * and the loop waits for the next vsync, as acquiring an image paced it. */
 static void wait_next_vsync(void)
@@ -297,7 +302,6 @@ static void wait_next_vsync(void)
  * 120 Hz), the presents keep to the vsyncs as before: shown as they came
  * there, they were a little less even (0.8 to 1.1 ms of jitter, 0.7 to
  * 0.95 before). */
-#ifdef NC_DESKTOP
 static void wait_next_frame(uint32_t seen)
 {
     const uint64_t now = now_ns(), next = nc_dev_nv2a_next_vsync(now);
@@ -305,60 +309,38 @@ static void wait_next_frame(uint32_t seen)
     const int ms = until > now ? (int)((until - now + 999999ull) / 1000000ull) : 1;
     hle_disp_wait_front(seen, ms);
 }
-#else
-static void wait_next_frame(uint32_t seen)
-{
-    (void)seen;
-}
-#endif
 
-/* An in-between frame is up (frame interpolation) and the frame itself is due at `due`: wait until then, or
- * (desktop) until another frame comes. */
-static void wait_due(uint32_t seen, int64_t due)
+bool nc_present_frame(HleWindow *win)
 {
-    const int64_t left = due - (int64_t)now_ns();
-    if (left <= 0) {
-        return;
-    }
-#ifdef NC_DESKTOP
-    if (left >= 1000000) {
-        hle_disp_wait_front(seen, (int)(left / 1000000));   /* whole milliseconds; the rest the next time round */
-        return;
-    }
-#else
-    (void)seen;
-#endif
-    const struct timespec ts = {(time_t)(due / 1000000000ll), (long)(due % 1000000000ll)};
-    clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
-}
-
-bool nc_present_frame(struct ANativeWindow *win)
-{
-#ifdef NC_DESKTOP
     const uint32_t fronts = hle_disp_fronts();     /* before the look: one coming meanwhile ends the wait */
-#else
-    const uint32_t fronts = 0;
-#endif
     count_frames();
     debug_poll();
     const bool fxaa = g_dbg.fxaa < 0 ? g_fxaa : g_dbg.fxaa != 0;
     const int upscale = g_dbg.upscale < 0 ? g_upscale : g_dbg.upscale;
     /* what places and filters the frame, beside it and the window */
     const uint64_t key = (uint64_t)fxaa | (uint64_t)upscale << 1 | (uint64_t)g_dbg.average << 4 |
-                         (uint64_t)g_widescreen << 5 | (uint64_t)(uint32_t)g_aspect << 8 |
-                         (uint64_t)(uint32_t)(g_overscan + 64) << 16 | (uint64_t)(uint32_t)g_nis_sharp << 32 |
-                         (uint64_t)g_smaa << 40 | (uint64_t)g_interp << 41 |
-                         (uint64_t)g_integer << 42 | (uint64_t)g_sharpen << 43 | (uint64_t)g_vidfx << 45;
-#ifdef NC_DESKTOP
-    const bool as_they_come = !nc_dev_nv2a_vblank_locked();
-#else
-    const bool as_they_come = false;
-#endif
-    if (!g_tween_t0 && hle_present_unchanged(win, key)) {
-        const int64_t due = hle_present_due_ns();
-        if (due) {
-            wait_due(fronts, due);
-        } else if (as_they_come) {
+                         (uint64_t)g_widescreen << 5 | (uint64_t)(g_down == 4 ? 3 : g_down) << 6 |
+                         (uint64_t)(uint32_t)g_aspect << 8 |
+                         (uint64_t)(uint32_t)(g_overscan + 64) << 16 | (uint64_t)(uint32_t)g_crop_h << 24 |
+                         (uint64_t)(uint32_t)g_crop_v << 32 | (uint64_t)(nc_dev_nv2a_av_mode() >> 16) << 40 |
+                         (uint64_t)nc_dev_nv2a_av_title() << 56;
+    const bool as_they_come = !nc_dev_nv2a_vblank_locked() || nc_dev_nv2a_vblank_timed();
+    /* Without a new frame of the game's, the overlay's changes (a notice
+     * fading in or out, a menu's) go out with its next one while it sends
+     * them (one in the last 50 ms), and at most once a refresh when it
+     * doesn't. Presented each time the loop came round, each picture the
+     * frame filtered and scaled down from its render size again, up to 360
+     * a second beside the game's 60, the game's own frames waited behind
+     * them on the GPU: Dead or Alive 2 Ultimate at 5x on a GTX 1060 dropped
+     * frames as the notice of a screenshot faded (#628). */
+    const bool fresh = hle_present_front_new();
+    bool again = false;
+    if (g_presented_ns && !fresh && !hle_present_each_refresh()) {
+        const uint64_t now = now_ns(), next = nc_dev_nv2a_next_vsync(g_presented_ns);
+        again = now < (next ? next : g_presented_ns + 4000000ull) || now - g_fresh_ns < 50000000ull;
+    }
+    if (again || (!g_tween_t0 && hle_present_unchanged(win, key))) {
+        if (as_they_come) {
             wait_next_frame(fronts);
         } else {
             nc_dev_nv2a_display_pickup(now_ns()); /* it looked: the vblank keeps clear of it */
@@ -377,11 +359,28 @@ bool nc_present_frame(struct ANativeWindow *win)
     if (hle_present_frame(&fw, &fh)) {
         place(fw, fh, ww, wh, &sx, &sy);
         tween(&sx, &sy);
+        /* grown (overscan, the crop): what's past the frame's place is cut
+         * off there, as a TV's frame does, not shown over the bars beside
+         * it (a 4:3 game's edges in a wide window stayed in sight) */
+        float kx, ky;
+        growth(&kx, &ky);
+        hle_present_set_clip(kx > 1.0f ? sx / kx : 1.0f, ky > 1.0f ? sy / ky : 1.0f);
+        hle_present_set_growth(kx, ky);
         __atomic_store_n(&g_shown, true, __ATOMIC_RELAXED);
     }
-    hle_present_set_osd(g_show_fps ? (g_fps > 0 ? g_fps : 0.01f) : 0);
-    hle_present_end(sx, sy, fxaa, upscale | (g_nis_sharp << 8) | (g_smaa ? 1 << 16 : 0) | (g_interp ? 1 << 17 : 0) |
-                    (g_sharpen << 19) | (g_vidfx << 21),
-                    g_dbg.average, key);
+    const float fps = nc_osd_fps();
+    hle_present_set_osd(nc_osd_level() ? (fps > 0 ? fps : 0.01f) : 0);
+    hle_present_end(sx, sy, fxaa, upscale, g_dbg.average, g_down, key);
+    g_presented_ns = now_ns();
+    if (fresh) {
+        g_fresh_ns = g_presented_ns;
+    }
+#ifdef XBASED_UWP
+    static uint32_t s_fronts;
+    if (fronts != s_fronts) {
+        s_fronts = fronts;
+        nc_vsync_presented(now_ns());   /* a new frame's (its lead after its vblank) */
+    }
+#endif
     return true;
 }

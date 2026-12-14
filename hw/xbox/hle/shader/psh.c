@@ -28,7 +28,7 @@ typedef struct Buf {
     const char *half;                   /* the bias mappings' 0.5 (hle_psh_glsl) */
 } Buf;
 
-static void put(Buf *b, const char *fmt, ...)
+static __attribute__((format(printf, 2, 3))) void put(Buf *b, const char *fmt, ...)
 {
     va_list ap;
     va_start(ap, fmt);
@@ -228,9 +228,28 @@ static const char *k_cmp[8] = {
     "false", "a < r", "a == r", "a <= r", "a > r", "a != r", "a >= r", "true",
 };
 
+/* A linear texture kept to its own size (ff.h HLE_NVRECT_GLSL): the code that
+ * keeps uv, stage s's texel coordinates, inside it, "" for a key that has
+ * none */
+static const char *rect_text(const HlePshKey *k)
+{
+    return k->vol & HLE_PSH_RECT4 ?
+            /* vertex programs: each stage's own (pc.scr, its word; 0 none) */
+            "  { uint r = floatBitsToUint(pc.scr[s]);\n"
+            "    if (r != 0u)\n"
+            "      uv = nvrectr(uv, r, (pc.flags & (256u << s)) != 0u ? 0.5 / float(pc.flags >> 24) : 0.5); }\n"
+            : k->vol & HLE_PSH_RECT ?
+            "  { uint r = floatBitsToUint(pc.fog.w);\n"
+            "    if (r != 0u && s == ((r >> 28 & 1u) | (r >> 30 & 2u)))\n"
+            "      uv = nvrect(uv, (pc.flags & (256u << s)) != 0u ? 0.5 / float(pc.flags >> 24) : 0.5); }\n"
+            : "";
+}
+
 /* Shadow buffer at stage s: the stored depth compared with the r coordinate
  * (depth FUNC r, both in the format's range; PROJECT2D compares with 0),
- * the four results bilinearly weighted (percentage-closer filtering). */
+ * the four results bilinearly weighted (percentage-closer filtering). Its
+ * texel coordinates kept to the texture's own size first, as samp() keeps a
+ * colour stage's (vk/draw.c lin_rect). */
 static void shadow_sample(Buf *b, const HlePshKey *k, unsigned s, bool project3d)
 {
     static const char *const k_max[4] = { "1.0", "16777215.0", "65535.0", "511.9375" };
@@ -242,20 +261,34 @@ static void shadow_sample(Buf *b, const HlePshKey *k, unsigned s, bool project3d
         return;
     }
     const char *r = project3d ? "clamp(pq.z, 0.0, m)" : "0.0";
-    put(b, "  vec4 t%u;\n  { uint ti = pc.tex[%u] & 0xFFFFu, si = pc.tex[%u] >> 16;\n"
+    put(b, "  vec4 t%u;\n  { uint ti = pc.tex[%u] & 0xFFFFu, si = (pc.tex[%u] >> 16) & 0x7FFFu;\n"
            "    vec3 pq = nvproj(vTex%u);\n"
-           "    vec2 uv = pq.xy;\n"
-           "    vec2 sz = vec2(textureSize(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[0]), 0));\n"
+           "    vec2 uv = pq.xy;\n", s, s, s, s);
+    if (*rect_text(k)) {
+        put(b, "    { const uint s = %uu;\n%s    }\n", s, rect_text(k));
+    }
+    put(b, "    vec2 sz = vec2(textureSize(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[0]), 0));\n"
            "    if ((pc.flags & (1u << %uu)) != 0u)\n"
            /* a scaled surface's texel coordinates: sz / the resolution scale */
            "      uv /= sz / ((pc.flags & (256u << %uu)) != 0u ? float(pc.flags >> 24) : 1.0);\n"
-           "    float m = %s, r = %s;\n"
-           "    vec4 d = textureGather(sampler2D(uTex2D[nonuniformEXT(ti)], "
-           "uSmp[nonuniformEXT(si)]), uv) * m;\n"
-           "    vec4 p = vec4(%s(d, vec4(r)));\n"
+           "    float m = %s, r = %s;\n",
+        s, s, k_max[fmt], r);
+    if ((k->shadow_col >> s) & 1) {
+        /* a colour target holding D24S8 words: the depth its A, R and G bytes */
+        put(b, "    vec4 d = floor(textureGather(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), "
+               "uv, 3) * 255.0 + 0.5) * 65536.0 +\n"
+               "        floor(textureGather(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), "
+               "uv, 0) * 255.0 + 0.5) * 256.0 +\n"
+               "        floor(textureGather(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), "
+               "uv, 1) * 255.0 + 0.5);\n");
+    } else {
+        put(b, "    vec4 d = textureGather(sampler2D(uTex2D[nonuniformEXT(ti)], "
+               "uSmp[nonuniformEXT(si)]), uv) * m;\n");
+    }
+    put(b, "    vec4 p = vec4(%s(d, vec4(r)));\n"
            "    vec2 f = fract(uv * sz - 0.5);\n"
            "    t%u = vec4(mix(mix(p.w, p.z, f.x), mix(p.x, p.y, f.x), f.y));\n",
-        s, s, s, s, s, s, k_max[fmt], r, k_op[func], s);
+        k_op[func], s);
     if (k->debug == 17) {               /* debug view 17: stored depth, r, result */
         put(b, "    shdbg = vec4(d.x / m, r / m, t%u.x, 1.0);\n", s);
     }
@@ -271,6 +304,27 @@ static void alpha_kill(Buf *b, const HlePshKey *k, unsigned s, unsigned m)
         m != HLE_PST_CLIPPLANE && m != HLE_PST_DOTPRODUCT) {
         put(b, "  if (t%u.a == 0.0) discard;\n", s);
     }
+}
+
+/* The colour key (SET_COLOR_KEY_COLOR, the mode in SET_TEXTURE_CONTROL0): a
+ * stage's fetched texel, as eight bits a channel, equal to the stage's key
+ * is made transparent or is not drawn at all. The titles that use it cut
+ * sprites out of a flat background with it (Top Spin's crowd, each
+ * spectator a quad in a block of the key's colour). After the fetch and the
+ * alpha kill, for the modes that fetch (as the NV2A, by xemu's tests on a
+ * console). */
+static void color_key(Buf *b, const HlePshKey *k, unsigned s, unsigned m)
+{
+    static const char *const k_act[4] = { "", "t%u.a = 0.0;", "t%u = vec4(0.0);", "discard;" };
+    const unsigned op = HLE_PSH_CKEY(k, s);
+    if (!op || m == HLE_PST_NONE || m == HLE_PST_PASSTHRU || m == HLE_PST_CLIPPLANE ||
+        m == HLE_PST_DOTPRODUCT) {
+        return;
+    }
+    put(b, "  if (ckey(t%u, 0x%08xu, 0x%08xu)) { ", s, (unsigned)k->ckey[s],
+        HLE_PSH_CKEY_NOALPHA(k, s) ? 0x00FFFFFFu : 0xFFFFFFFFu);
+    put(b, k_act[op], s);
+    put(b, " }\n");
 }
 
 /* Stage s's texture has channels the texture unit gives as signed bytes
@@ -346,16 +400,7 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
     for (unsigned s = 0; s < 3; s++) {
         hilo1 |= ((k->dot_map >> (4 * s)) & 7) == 4;
     }
-    const char *rect_code = k->vol & HLE_PSH_RECT4 ?
-            /* vertex programs: each stage's own (pc.scr, its word; 0 none) */
-            "  { uint r = floatBitsToUint(pc.scr[s]);\n"
-            "    if (r != 0u)\n"
-            "      uv = nvrectr(uv, r, (pc.flags & (256u << s)) != 0u ? 0.5 / float(pc.flags >> 24) : 0.5); }\n"
-            : k->vol & HLE_PSH_RECT ?
-            "  { uint r = floatBitsToUint(pc.fog.w);\n"
-            "    if (r != 0u && s == ((r >> 28 & 1u) | (r >> 30 & 2u)))\n"
-            "      uv = nvrect(uv, (pc.flags & (256u << s)) != 0u ? 0.5 / float(pc.flags >> 24) : 0.5); }\n"
-            : "";
+    const char *rect_code = rect_text(k);
     /* Signed channels (signed_stage): converted, then filtered, as the
      * texture unit does. Blended as bytes and converted after, two texels
      * either side of 0 (0x01, 0xFF) gave 0x80, -1: Fable's pond, whose
@@ -364,7 +409,11 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
      * and blended here; a mipmapped or point-sampled one converted as
      * sampled. Only in the shaders that have such a stage: the others'
      * text, and their cached SPIR-V, stay. */
-    static char sfun[2600];
+    /* (one a thread: the workers' shaders are made at the same time, and a
+     * buffer shared by them emptied another's before it was used: Panzer
+     * Dragoon Orta's signed stages built without the function, failed; and
+     * room for a program's own rectangles beside it, Conker's) */
+    static _Thread_local char sfun[8192];
     sfun[0] = 0;
     for (unsigned s = 0; s < 4; s++) {
         if (signed_stage(k, s)) {
@@ -374,14 +423,44 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
                 "  return max(mix(v, v - 256.0, greaterThanEqual(v, vec4(128.0))) / 127.0, -1.0);\n"
                 "}\n"
                 "float bil(vec4 c, vec2 w) { return mix(mix(c.w, c.z, w.x), mix(c.x, c.y, w.x), w.y); }\n"
+                /* (the same at level l of a target's mipmapped image, pb/pbdraw.c
+                 * mips_of_targets: its four texels read at their centres through the
+                 * stage's sampler, its addressing with them) */
+                "vec4 sbilod(uint ti, uint si, vec2 uv, int l) {\n"
+                "  vec2 sz = vec2(textureSize(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[0]), l));\n"
+                "  vec2 p = uv * sz - 0.5, i = floor(p), w = p - i;\n"
+                "  float lv = float(l);\n"
+                "  vec4 t00 = sgn4(textureLod(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), (i + vec2(0.5, 0.5)) / sz, lv));\n"
+                "  vec4 t10 = sgn4(textureLod(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), (i + vec2(1.5, 0.5)) / sz, lv));\n"
+                "  vec4 t01 = sgn4(textureLod(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), (i + vec2(0.5, 1.5)) / sz, lv));\n"
+                "  vec4 t11 = sgn4(textureLod(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), (i + vec2(1.5, 1.5)) / sz, lv));\n"
+                "  mat4 c = transpose(mat4(t01, t11, t10, t00));\n"
+                "  return vec4(bil(c[0], w), bil(c[1], w), bil(c[2], w), bil(c[3], w));\n"
+                "}\n"
                 "vec4 samps(uint s, vec2 uv, vec4 f, bvec4 m, bool pt) {\n"
-                "  uint ti = pc.tex[s] & 0xFFFFu, si = pc.tex[s] >> 16;\n"
+                "  uint ti = pc.tex[s] & 0xFFFFu, si = (pc.tex[s] >> 16) & 0x7FFFu;\n"
                 "%s"
                 "  if ((pc.flags & (1u << s)) != 0u)\n"
                 "    uv /= vec2(textureSize(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[0]), 0)) /\n"
                 "          ((pc.flags & (256u << s)) != 0u ? float(pc.flags >> 24) : 1.0);\n"
-                "  if (pt || textureQueryLevels(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)])) > 1)\n"
+                "  int nl = textureQueryLevels(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]));\n"
+                "  if (pt)\n"
                 "    return mix(f, sgn4(f), m);\n"
+                /* (a target's image with levels, its texture's levels' targets (pb/pbdraw.c
+                 * mips_of_targets): the sampler's own filter blends its bytes unsigned, and
+                 * where a channel crosses 0 (0x7F to 0x80) that is its far end read signed.
+                 * Fable's pond reads its ripple map so, all four channels signed: as the
+                 * sampler's texel, fine bright lines along every crossing. Each level the
+                 * sampler would take, its texels signed then blended, then the two levels
+                 * by the sampler's level of detail) */
+                "  if (nl > 1) {\n"
+                "    float lx = textureQueryLod(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), uv).x;\n"
+                "    int l0 = min(int(floor(lx)), nl - 1);\n"
+                "    float lf = lx - float(l0);\n"
+                "    vec4 v = sbilod(ti, si, uv, l0);\n"
+                "    if (lf > 0.0 && l0 + 1 < nl) v = mix(v, sbilod(ti, si, uv, l0 + 1), lf);\n"
+                "    return mix(f, v, m);\n"
+                "  }\n"
                 "  vec2 w = fract(uv * vec2(textureSize(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[0]), 0)) - 0.5);\n"
                 "  vec4 r = sgn4(textureGather(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), uv, 0));\n"
                 "  vec4 g = sgn4(textureGather(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), uv, 1));\n"
@@ -400,27 +479,28 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
             "layout(set = 0, binding = 3) uniform texture3D uTex3D[];\n"
             "layout(location = 0) %sin vec4 vDiffuse;\n"
             "layout(location = 1) %sin vec4 vSpecular;\n"
-            "layout(location = 2) in vec4 vTex0;\n"
-            "layout(location = 3) in vec4 vTex1;\n"
-            "layout(location = 4) in vec4 vTex2;\n"
+            "layout(location = 2) in vec4 vTex0i;\n"
+            "layout(location = 3) in vec4 vTex1i;\n"
+            "layout(location = 4) in vec4 vTex2i;\n"
             "layout(location = 5) in vec4 vTex3i;\n"
             "layout(location = 6) in float vFog;\n"
             "%s%s%s"
             "layout(location = 0) out vec4 oColor;\n"
             "vec4 col(uint c) { return unpackUnorm4x8(c).zyxw; }\n"
             HLE_NVPROJ_GLSL
-            "%s"
+            "%s%s"
             /* Xbox linear (non-swizzled) textures use texel coordinates */
             "vec4 samp(uint s, vec2 uv) {\n"
-            "  uint ti = pc.tex[s] & 0xFFFFu, si = pc.tex[s] >> 16;\n"
+            "  uint ti = pc.tex[s] & 0xFFFFu, si = (pc.tex[s] >> 16) & 0x7FFFu;\n"
             "%s"
             "  if ((pc.flags & (1u << s)) != 0u)\n"
             "    uv /= vec2(textureSize(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[0]), 0)) /\n"
             "          ((pc.flags & (256u << s)) != 0u ? float(pc.flags >> 24) : 1.0);\n"
+            HLE_NEAREST_GLSL("ti")
             "  return texture(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), uv);\n"
             "}\n"
             "vec4 samp3(uint s, vec3 uvw) {\n"
-            "  uint ti = pc.tex[s] & 0xFFFFu, si = pc.tex[s] >> 16;\n"
+            "  uint ti = pc.tex[s] & 0xFFFFu, si = (pc.tex[s] >> 16) & 0x7FFFu;\n"
             "  return texture(sampler3D(uTex3D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), "
             "uvw);\n"
             "}\n"
@@ -432,7 +512,7 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
              * to the frame's, which a later pass reads: 0 there hid him. */
             "vec4 sampc(uint s, vec3 dir) {\n"
             "  if (dir == vec3(0.0)) return vec4(0.0, 0.0, 0.0, 1.0);\n"
-            "  uint ti = pc.tex[s] & 0xFFFFu, si = pc.tex[s] >> 16;\n"
+            "  uint ti = pc.tex[s] & 0xFFFFu, si = (pc.tex[s] >> 16) & 0x7FFFu;\n"
             "  return texture(samplerCube(uTexCube[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), "
             "dir);\n"
             "}\n"
@@ -451,14 +531,21 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
             "  vec2 v = floor(c * 255.0 + 0.5);\n"
             "  return mix(v, v - 256.0, greaterThanEqual(v, vec2(128.0))) / 127.0;\n"
             "}\n"
-            "%s"
+            "%s%s%s"
             "void main() {\n"
-            "  vec4 v0 = vDiffuse, v1 = vSpecular;\n"
+            "%s"
+            "%s"
             "  vec4 vTex3 = %s;\n", interp, interp, k->wbuf ? HLE_WBUF_IN_GLSL : "",
-        (k->fbfetch & ~HLE_FB_ZEQ) || k->sblend ?
+        k->fbfetch || k->sblend == 1 || k->sblend == 2 ?
             "layout(input_attachment_index = 0, set = 2, binding = 0) "
             "uniform subpassInput uFb;\n" : "",
-        k->fbfetch & HLE_FB_ZEQ ? HLE_ZEQ_DECL_GLSL : "",
+        /* two-sided lighting: the back colours the vertex stage writes (vsh.c) */
+        !k->two_side ? "" : k->flat ? "layout(location = 7) flat in vec4 vBack0;\n"
+                                      "layout(location = 8) flat in vec4 vBack1;\n"
+                                    : "layout(location = 7) in vec4 vBack0;\n"
+                                      "layout(location = 8) in vec4 vBack1;\n",
+        /* a 2D draw's coordinates where the console reads them (ff.h): its shaders alone have the code */
+        k->two_d ? HLE_UNSNAP_GLSL : "",
         /* a linear texture kept to its own size (ff.h HLE_NVRECT_GLSL): the stage fog.w names */
         k->vol & (HLE_PSH_RECT | HLE_PSH_RECT4) ? HLE_NVRECT_GLSL : "",
         rect_code,
@@ -466,7 +553,47 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
          * stage maps so: other shaders' text, and their cached SPIR-V, stay) */
         hilo1 ? "  if (m == 4u) { uvec4 i = uvec4(c * 255.0 + 0.5);\n"
                 "    return vec3(float(i.a << 8 | i.r), float(i.g << 8 | i.b), 65535.0) / 65535.0; }\n" : "",
-        sfun, k->point_sprite ? "vec4(gl_PointCoord, 1.0, 1.0)" : "vTex3i");
+        sfun,
+        /* a texture of another kind than its stage's mode fetches (HLE_PSH_TKIND), as the NV2A
+         * reads it (xemu's tests on a console): a 2D one under a cube mode at the direction's
+         * two minor coordinates over the major one, -1..1, as they are (cube2d; samp2: by
+         * normalised coordinates whatever its layout); a cube under PROJECT2D along
+         * (1, t, -s) (sampc) */
+        (k->compare >> 16) & 0xFu ?
+            "vec2 cube2d(vec3 d) {\n"
+            "  vec3 a = abs(d);\n"
+            "  if (a.x > a.y && a.x > a.z) return vec2(d.x > 0.0 ? -d.z : d.z, d.y) / a.x;\n"
+            "  if (a.y > a.x && a.y > a.z) return vec2(d.x, d.y > 0.0 ? -d.z : d.z) / a.y;\n"
+            "  return vec2(d.z > 0.0 ? d.x : -d.x, d.y) / a.z;\n"
+            "}\n"
+            "vec4 samp2(uint s, vec2 uv) {\n"
+            "  uint ti = pc.tex[s] & 0xFFFFu, si = (pc.tex[s] >> 16) & 0x7FFFu;\n"
+            "  return texture(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), uv);\n"
+            "}\n" : "",
+        /* the colour key's test (color_key), in the shaders that have one */
+        (k->tex_modes >> 20) & 0xFFu ?
+            "bool ckey(vec4 t, uint key, uint mask) {\n"
+            "  uvec4 c = uvec4(clamp(t, 0.0, 1.0) * 255.0 + 0.5);\n"
+            "  return (((c.a << 24) | (c.r << 16) | (c.g << 8) | c.b) & mask) == (key & mask);\n"
+            "}\n" : "",
+        k->two_side ? "  vec4 v0 = gl_FrontFacing ? vDiffuse : vBack0, v1 = gl_FrontFacing ? vSpecular : vBack1;\n"
+                    : "  vec4 v0 = vDiffuse, v1 = vSpecular;\n",
+        k->two_d ? "  vec4 vTex0 = unsnap(vTex0i), vTex1 = unsnap(vTex1i), vTex2 = unsnap(vTex2i);\n"
+                 : "  vec4 vTex0 = vTex0i, vTex1 = vTex1i, vTex2 = vTex2i;\n",
+        k->point_sprite ? "vec4(gl_PointCoord, 1.0, 1.0)" : k->two_d ? "unsnap(vTex3i)" : "vTex3i");
+    /* the plain 2D stages' coordinates over a 2D quad, read at the console
+     * pixel's centre (ff.h snap2d), before any stage can discard */
+    for (unsigned s = 0; s < 4; s++) {
+        if (((k->tex_modes >> (5 * s)) & 0x1F) == HLE_PST_PROJECT2D && !HLE_PSH_TKIND(k, s) &&
+            !((k->vol >> s) & 1) && !((k->shadow >> s) & 1) && !((k->fbfetch >> s) & 1) &&
+            !(s == 3 && k->point_sprite)) {
+            if (k->two_d) {
+                put(&b, "  vec4 vTex%uS = snap2d(%uu, vTex%u);\n", s, s, s);
+            } else {
+                put(&b, "  vec4 vTex%uS = vTex%u;\n", s, s);
+            }
+        }
+    }
     if (k->wbuf) {
         put(&b, HLE_WBUF_CALC_GLSL);
     }
@@ -517,11 +644,13 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
              * (an 8-bit target holds blue: back to its colour) */
             put(&b, "  vec4 t%u = subpassLoad(uFb)%s;\n", s, k->out_bgra ? ".bgra" : "");
             alpha_kill(&b, k, s, m);
+            color_key(&b, k, s, m);
             continue;
         }
         if (((k->shadow >> s) & 1) && (m == HLE_PST_PROJECT2D || m == HLE_PST_PROJECT3D)) {
             shadow_sample(&b, k, s, m == HLE_PST_PROJECT3D);
             alpha_kill(&b, k, s, m);
+            color_key(&b, k, s, m);
             continue;
         }
         switch (m) {
@@ -543,14 +672,24 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
             }
             break;
         case HLE_PST_PROJECT2D:
-            put(&b, (k->vol >> s) & 1 ? "  vec4 t%u = samp3(%uu, vec3(nvproj(vTex%u).xy, 0.0));\n"
-                                      : "  vec4 t%u = samp(%uu, nvproj(vTex%u).xy);\n", s, s, s);
+            if (HLE_PSH_TKIND(k, s)) {          /* a cube: along (1, t, -s) */
+                put(&b, "  vec4 t%u;\n  { vec2 p = nvproj(vTex%u).xy;\n"
+                        "    t%u = sampc(%uu, normalize(vec3(1.0, p.y, -p.x))); }\n", s, s, s, s);
+                break;
+            }
+            if ((k->vol >> s) & 1) {
+                put(&b, "  vec4 t%u = samp3(%uu, vec3(nvproj(vTex%u).xy, 0.0));\n", s, s, s);
+            } else {
+                put(&b, "  vec4 t%u = samp(%uu, nvproj(vTex%u%s).xy);\n", s, s, s,
+                    s == 3 && k->point_sprite ? "" : "S");
+            }
             break;
         case HLE_PST_PROJECT3D:
             put(&b, "  vec4 t%u = samp3(%uu, nvproj(vTex%u));\n", s, s, s);
             break;
         case HLE_PST_CUBEMAP:
-            put(&b, "  vec4 t%u = sampc(%uu, vTex%u.xyz);\n", s, s, s);
+            put(&b, HLE_PSH_TKIND(k, s) ? "  vec4 t%u = samp2(%uu, cube2d(vTex%u.xyz));\n"
+                                        : "  vec4 t%u = sampc(%uu, vTex%u.xyz);\n", s, s, s);
             break;
         case HLE_PST_BUMPENVMAP:
         case HLE_PST_BUMPENVMAP_LUM: {
@@ -570,12 +709,20 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
             put(&b, "  vec4 t%u;\n"
                     "  { vec2 d = mat2(unpackHalf2x16(%s), unpackHalf2x16(%s)) * "
                     "%s;\n", s, mat[s][0], mat[s][1], bump_in(k, in, tn));
+            /* (s, t) as they come, not divided by q: the NV2A's offset texture
+             * isn't projective (NV_texture_shader's OFFSET_TEXTURE_2D, whose
+             * projective form only NV_texture_shader3 added; xemu the same).
+             * Pirates: The Legend of Black Kat's sea reads its 256 x 256
+             * reflection at screen coordinates with q = 1/w: divided, they
+             * were the screen's times w, past the texture's edge, and the sea
+             * showed its white border colour and the edge's texels, changing
+             * as the camera moved */
             if ((k->vol >> s) & 1) {            /* a volume: r passes through (Conker's
                                                  * electricity, animated along r) */
-                put(&b, "    t%u = samp3(%uu, vec3(nvproj(vTex%u).xy + d, vTex%u.z));\n",
+                put(&b, "    t%u = samp3(%uu, vec3(vTex%u.xy + d, vTex%u.z));\n",
                     s, s, s, s);
             } else {
-                put(&b, "    t%u = samp(%uu, nvproj(vTex%u).xy + d);\n", s, s, s);
+                put(&b, "    t%u = samp(%uu, vTex%u.xy + d);\n", s, s, s);
             }
             if (m == HLE_PST_BUMPENVMAP_LUM) {
                 put(&b, "    vec2 l = unpackHalf2x16(pc.bumpl[%u]);\n"
@@ -600,14 +747,15 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
                 break;
             }
             put(&b, "  vec4 t%u;\n"
-                    "  { uint ti = pc.tex[%u] & 0xFFFFu, si = pc.tex[%u] >> 16;\n"
+                    "  { uint ti = pc.tex[%u] & 0xFFFFu, si = (pc.tex[%u] >> 16) & 0x7FFFu;\n"
                     "    t%u = texture(sampler2D(uTex2D[nonuniformEXT(ti)], "
                     "uSmp[nonuniformEXT(si)]), %s.%s); }\n",
                 s, s, s, s, tex_in(k, in, tn), m == HLE_PST_DPNDNT_AR ? "ar" : "gb");
             break;
         }
         case HLE_PST_DOT_STR_3D:                    /* stage 3: (dot1, dot2, dot3) */
-            put(&b, "  vec4 t%u = samp3(%uu, vec3(dot1, dot2, dot3));\n", s, s);
+            put(&b, HLE_PSH_TKIND(k, s) ? "  vec4 t%u = samp2(%uu, vec2(dot1, dot2));\n"
+                                        : "  vec4 t%u = samp3(%uu, vec3(dot1, dot2, dot3));\n", s, s);
             break;
         case HLE_PST_DOTPRODUCT:
             put(&b, "  vec4 t%u = vec4(0.0);\n", s);
@@ -622,17 +770,18 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
             put(&b, "  vec4 t%u = samp(%uu, vec2(dot%u, dot%u));\n", s, s, s - 1, s);
             break;
         case HLE_PST_DOT_STR_CUBE:                  /* stage 3: N */
-            put(&b, "  vec4 t%u = sampc(%uu, vec3(dot1, dot2, dot3));\n", s, s);
-            break;
         case HLE_PST_DOT_RFLCT_DIFF:                /* stage 2: N */
-            put(&b, "  vec4 t%u = sampc(%uu, vec3(dot1, dot2, dot3));\n", s, s);
+            put(&b, HLE_PSH_TKIND(k, s) ? "  vec4 t%u = samp2(%uu, cube2d(vec3(dot1, dot2, dot3)));\n"
+                                        : "  vec4 t%u = sampc(%uu, vec3(dot1, dot2, dot3));\n", s, s);
             break;
         case HLE_PST_DOT_RFLCT_SPEC:                /* stage 3: N reflected about E */
         case HLE_PST_DOT_RFLCT_SPEC_CONST:          /* (E = the eye vector: q coordinates) */
             put(&b, "  vec4 t%u;\n  { vec3 n = vec3(dot1, dot2, dot3), "
                     "e = vec3(vTex1.w, vTex2.w, vTex3.w);\n"
-                    "    t%u = sampc(%uu, 2.0 * n * dot(n, e) / max(dot(n, n), 1e-8) - e); }\n",
-                s, s, s);
+                    "    vec3 rv = 2.0 * n * dot(n, e) / max(dot(n, n), 1e-8) - e;\n"
+                    "    t%u = %s; }\n",
+                s, s, HLE_PSH_TKIND(k, s) ? (s == 3 ? "samp2(3u, cube2d(rv))" : "samp2(2u, cube2d(rv))")
+                                          : (s == 3 ? "sampc(3u, rv)" : "sampc(2u, rv)"));
             if (m == HLE_PST_DOT_RFLCT_SPEC_CONST) {
                 unsup |= 1u << m;
             }
@@ -668,6 +817,7 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
             }
         }
         alpha_kill(&b, k, s, m);
+        color_key(&b, k, s, m);
     }
     put(&b, "  vec4 r0 = vec4(0.0, 0.0, 0.0, t0.a), r1 = vec4(0.0);\n"
             "  vec4 t0s = t0, t3s = t3;\n");      /* as sampled (debug views 15, 16) */
@@ -678,18 +828,21 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
     final_combiner(&b, k);
     put(&b, "  outc = clamp(outc, 0.0, 1.0);\n");
     if (k->alpha_test && k->alpha_func < 8) {
-        put(&b, "  { float a = outc.a, r = pc.alpha_ref; if (!(%s)) discard; }\n",
+        /* bytes, as the NV2A's 8-bit alpha against its 8-bit reference: in
+         * floats a constant alpha of 1 came out of the triangle's
+         * interpolation a hair below it at scattered pixels. Bloody Roar
+         * Extreme draws its fighters' hair with ALPHAFUNC EQUAL 255, and the
+         * strands broke up into scattered pixels (#461). */
+        put(&b, "  { float a = floor(outc.a * 255.0 + 0.5), r = floor(pc.alpha_ref * 255.0 + 0.5);\n"
+                "    if (!(%s)) discard; }\n",
             k_cmp[k->alpha_func]);
-    }
-    if (k->fbfetch & HLE_FB_ZEQ) {
-        put(&b, "%s", HLE_ZEQ_TEST_GLSL(k->fbfetch));
     }
     static const char *const k_dbg[17] = {
         "outc", "t0", "v0", "r0", "vec4(vec3(fogf), 1.0)", "v1", "t3", "vec4(vec3(r0.a), 1.0)",
         "t2",
         /* 16-pixel bands: stage 1 (a shadow compare), its r / 65535 */
-        "((int(gl_FragCoord.y) & 16) == 0 ? t1 : "
-        "vec4(vec3(clamp(vTex1.z / vTex1.w / 65535.0, 0.0, 1.0)), 1.0))",
+        ("((int(gl_FragCoord.y) & 16) == 0 ? t1 : "
+         "vec4(vec3(clamp(vTex1.z / vTex1.w / 65535.0, 0.0, 1.0)), 1.0))"),
         "vec4(vec3(vSpecular.a), 1.0)", "vec4(vec3(t0.a), 1.0)", "vec4(vec3(t3.a), 1.0)",
         "vec4(fract(vTex3.xy / vTex3.w), 0.0, 1.0)", "vec4(clamp(abs(vTex3.xyz) * 0.25, 0.0, 1.0), 1.0)",
         "t3s", "t0s" };
@@ -706,14 +859,26 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
                                        "any(isinf(vTex2)) ? 1.0 : 0.0, 0.0, 1.0)" :
                       k->debug == 24 ? "sampc(2u, vec3(0.3, 0.5, 0.8))" : "outc";
     put(&b, "  oColor = %s;\n%s", dbg, k->out_bgra ? "  oColor = oColor.bgra;\n" : "");
-    if (k->sblend) {
-        put(&b, "  { ivec4 sv = ivec4(floor(clamp(%s, 0.0, 1.0) * 255.0 + 0.5));\n"
+    if (k->sblend >= 3) {
+        /* one pass of a signed blend the GPU blends (draw.c sblend_two_pass):
+         * the output as a two's-complement byte, its positive part (3) or
+         * its negative part's size (4) */
+        put(&b, "  { ivec4 sv = ivec4(floor(clamp(oColor, 0.0, 1.0) * 255.0 + 0.5));\n"
+        "    sv -= 256 * (sv >> 7);\n"
+        "    oColor = vec4(max(%ssv, ivec4(0))) / 255.0; }\n", k->sblend == 3 ? "" : "-");
+    } else if (k->sblend) {
+        /* the NV2A's (draw.c signed_blend): the target's byte as it is, the
+         * output's two's complement, from 0 to 255 */
+        put(&b, "  { ivec4 sv = ivec4(floor(clamp(oColor, 0.0, 1.0) * 255.0 + 0.5));\n"
         "    ivec4 dv = ivec4(floor(clamp(subpassLoad(uFb), 0.0, 1.0) * 255.0 + 0.5));\n"
-        "    sv -= 256 * (sv >> 7); dv -= 256 * (dv >> 7);\n"
-        "    ivec4 r = clamp(dv %s sv, ivec4(-128), ivec4(127));\n"
-        "    oColor = vec4(r & 255) / 255.0; }\n", "oColor", k->sblend == 1 ? "+" : "-");
+        "    sv -= 256 * (sv >> 7);\n"
+        "    oColor = vec4(clamp(dv %s sv, ivec4(0), ivec4(255))) / 255.0; }\n", k->sblend == 1 ? "+" : "-");
     }
-    put(&b, "%s}\n", k->wbuf ? HLE_WBUF_STORE_GLSL : "");
+    put(&b, "%s}\n", k->wbuf ? HLE_WBUF_STORE_GLSL :
+        k->vol & HLE_PSH_ZCUT ? "  { float zo = uintBitsToFloat(pc.psc[18]) + uintBitsToFloat(pc.psc[19]) *\n"
+        "        max(abs(dFdx(gl_FragCoord.z)), abs(dFdy(gl_FragCoord.z))) * 16777215.0;\n"
+        "    float zd = clamp(floor(gl_FragCoord.z * 16777215.0 + zo), 0.0, 16777215.0);\n"
+        HLE_D24_STEP_GLSL("zd", "gl_FragDepth") "  }\n" : "");
     if (unsupported) {
         *unsupported = unsup;
     }

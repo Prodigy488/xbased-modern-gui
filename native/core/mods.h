@@ -1,6 +1,6 @@
 /*
  * xbased native core — mods and cheats for the title (mods/README.md), from
- * the manifest the app writes for the run (NativeCoreActivity, "mods=<file>"):
+ * the manifest the front end writes for the run (app/win_mods.c, "mods=<file>"):
  *
  *   file  <TAB> <disc path> <TAB> <host file>      a disc file replaced or added
  *   patch <TAB> <XBE on the disc> <TAB> <mod> <TAB> <line of its mod.txt section>
@@ -45,6 +45,14 @@ void nc_mods_poll(void);
  * code, the mods' space there is cleared and the memory its code of then
  * allocated freed. */
 void nc_mods_after_load(struct NcKernel *k, const char *image_path);
+
+#ifdef XBASED_DEVCTL
+/* (dev builds: the dev control, app/win_devctl.c) called at each vblank on the
+ * guest CPU's thread; n bytes written at guest VA va as the cheats write them
+ * (the GPU's tracking told, code translated again), false where unmapped */
+extern void (*nc_mods_vblank_hook)(void);
+bool nc_mods_write(uint32_t va, const void *buf, unsigned n);
+#endif
 
 #ifdef __cplusplus
 }

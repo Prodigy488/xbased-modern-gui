@@ -9,9 +9,11 @@
  * Xbox names are ANSI: OBJECT_ATTRIBUTES { RootDirectory, ObjectName
  * (ANSI_STRING*), Attributes }; FILE_DIRECTORY_INFORMATION carries ANSI
  * names. I/O completes synchronously: IoStatusBlock and the event are set
- * before the call returns; APC completion routines are not delivered yet.
+ * before the call returns; an APC completion routine is queued to the
+ * caller's thread, a completion port's packet to its port.
  */
 #include "native/kernel/kernel.h"
+#include "native/arcade/chihiro.h"
 #include "native/core/irq.h"
 #include "native/core/xdvdfs.h"
 
@@ -27,10 +29,7 @@
 #include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
-#if defined(__ANDROID__) || defined(_WIN32) || defined(NC_DESKTOP)
 #include "hw/xbox/hle/prop.h"
-
-#endif
 
 #define STATUS_NO_MORE_FILES          0x80000006u
 #define STATUS_INVALID_DEVICE_REQUEST 0xC0000010u
@@ -71,7 +70,11 @@
 
 #define DISC_TIME 0x01C0739BEB8F8000ull /* 2001-01-01 */
 
-enum FileKind { F_DISC, F_HOST, F_VOLUME, F_LINK };
+/* F_MBCOM: a Chihiro's media board communication area (\??\mbcom:), its
+ * offsets the board's registers and mailboxes (arcade/chihiro.c) */
+enum FileKind { F_DISC, F_HOST, F_VOLUME, F_LINK, F_MBCOM };
+#define DEV_MBCOM (-3)
+#define MBCOM_DEVICE "\\Device\\MediaBoard\\Partition1"
 struct DirEntry;
 
 typedef struct NcFile {
@@ -162,11 +165,13 @@ static uint8_t share_granted(uint32_t access)
     return g;
 }
 
-/* Open files at once: the handle table's size. Fatal Frame opens most of its
- * disc's 1821 files as it boots and keeps them open; at 1024 the rest failed
- * (insufficient resources), and the load waited for one forever. Untouched
- * slots cost nothing: a slot is cleared as it is taken (file_new). */
-#define MAX_FILES NC_MAX_HANDLES
+/* Open files at once: as many as the handle table's fixed part (a file's
+ * slot isn't its handle: the object keeps it, FO_INDEX). Fatal Frame opens
+ * most of its disc's 1821 files as it boots and keeps them open; at 1024 the
+ * rest failed (insufficient resources), and the load waited for one
+ * forever. Untouched slots cost nothing: a slot is cleared as it is taken
+ * (file_new). */
+#define MAX_FILES NC_HANDLES_FIXED
 #define MAX_LINKS 64
 /* FILE_OBJECT as the Xbox lays it out: Type +0, FsContext +8, Lock (a
  * KEVENT) +0x28, Event (a KEVENT, NC_FO_EVENT) +0x38; past its 0x48 bytes,
@@ -208,8 +213,22 @@ static char g_hdd_root[256] = "/data/local/tmp/native/hdd";
  * config area, 1 the data drive (E:), 2 the system drive (C:), 3-5 the
  * title cache drives. Offset and length per partition. */
 #define HDD_BYTES 0x1DD156000ull
-/* Sectors per cluster a partition was last formatted with (its FATX superblock). */
-static uint32_t g_cluster_sectors[6];
+/* Sectors per cluster a partition was last formatted with (its FATX
+ * superblock): one for each number a path can name (device_of: Partition0
+ * to Partition9, the retail disk's six and a larger disk's F: and G:). With
+ * six, a superblock written to Partition6 and up stored its cluster size
+ * past the table. */
+#define PART_NUMBERS 10
+/* A memory unit in a controller (#533): \Device\MU_n, XAPI's name for it
+ * (one for each slot), the folder mu beside the hard disk's (part_dir) and
+ * this number past the partitions'. Only with mu=1 (NC_MU), as its USB
+ * device is plugged in (dev/xmu.c): one unit, whichever n the title opens.
+ * 8 MB, as FATX lays it out: the superblock and the FAT in the first 8 KB,
+ * 511 clusters of 16 KB after them, one the root folder's. */
+#define PART_MU PART_NUMBERS
+#define MU_BYTES 0x800000ull
+#define MU_CLUSTERS 511u
+static uint32_t g_cluster_sectors[PART_NUMBERS + 1];
 static const uint64_t k_partitions[6][2] = {
     {0x00000000ull, 0x00080000ull},  {0xABE80000ull, 0x1312D6000ull}, {0x8CA80000ull, 0x1F400000ull},
     {0x00080000ull, 0x2EE00000ull}, {0x2EE80000ull, 0x2EE00000ull},  {0x5DC80000ull, 0x2EE00000ull},
@@ -247,9 +266,36 @@ static uint64_t part_size(int part)
     return k_partitions[part][1];
 }
 
+static bool mu_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("NC_MU");
+        on = e && atoi(e) != 0;
+    }
+    return on;
+}
+
+/* A partition's folder (Partition<n> in the hard disk's), or the memory
+ * unit's. */
+static void part_dir(int part, char *out, size_t cap)
+{
+    if (part == PART_MU) {
+        snprintf(out, cap, "%s/../mu", g_hdd_root);
+    } else {
+        snprintf(out, cap, "%s/Partition%d", g_hdd_root, part);
+    }
+}
+
+static void part_prescan(void);
+
 void nc_io_set_hdd_root(const char *path)
 {
+#ifdef XBASED_UWP
+    nc_io_raw_forget();
+#endif
     snprintf(g_hdd_root, sizeof(g_hdd_root), "%s", path);
+    part_prescan();
 }
 
 const char *nc_io_hdd_root(void)
@@ -297,6 +343,19 @@ static bool wildcard(const char *pat, const char *s)
             if (!*s) {
                 return false;
             }
+        }
+    }
+    /* A dot followed only by stars also matches the end of a name without
+     * one, as on the console: 50 Cent: Bulletproof finds its save data
+     * (~P49E71C1B, no extension) with "~*.*", and a plain glob showed every
+     * save as damaged. */
+    if (*pat == '.' && !*s) {
+        const char *q = pat + 1;
+        while (*q == '*') {
+            q++;
+        }
+        if (!*q) {
+            return true;
         }
     }
     return *s && (*pat == '?' || toupper((unsigned char)*pat) == toupper((unsigned char)*s)) &&
@@ -352,11 +411,28 @@ static bool canon(const char *in, char *out, size_t cap)
         char joined[512];
         snprintf(joined, sizeof(joined), "%s\\%s", g_links[l].target, tmp + 6);
         snprintf(tmp, sizeof(tmp), "%s", joined);
+    } else if (prefix_ci(tmp, "\\??\\")) {
+        /* a longer link's name, any case, as the object manager takes it:
+         * \??\CdRom0: (XAPI's own), which Xbox Music Mixer probes as
+         * \??\CDROM0:\default.xbe, track01.cda and the like to see what disc
+         * is in the drive; unresolved it found none and asked again */
+        const char *comp = tmp + 4, *end = strchr(comp, '\\');
+        const size_t n = end ? (size_t)(end - comp) : strlen(comp);
+        char name[64];
+        if (n && n < sizeof(name) - 4) {
+            snprintf(name, sizeof(name), "\\??\\%.*s", (int)n, comp);
+            const int l = link_find(name);
+            if (l >= 0) {
+                char joined[512];
+                snprintf(joined, sizeof(joined), "%s%s", g_links[l].target, end ? end : "");
+                snprintf(tmp, sizeof(tmp), "%s", joined);
+            }
+        }
     }
     /* Fold components. */
-    char *parts[64];
+    char *parts[64], *save = NULL;
     int n = 0;
-    for (char *tok = strtok(tmp, "\\"); tok; tok = strtok(NULL, "\\")) {
+    for (char *tok = strtok_r(tmp, "\\", &save); tok; tok = strtok_r(NULL, "\\", &save)) {
         if (!strcmp(tok, ".")) {
             continue;
         }
@@ -381,12 +457,28 @@ static bool canon(const char *in, char *out, size_t cap)
     return true;
 }
 
-/* Which device a canonical path is on: -1 the disc, 0..7 a partition, -2
- * unknown. rel receives the path inside the device ("" for its root). */
+/* Which device a canonical path is on: -1 the disc, 0..9 a partition,
+ * PART_MU the memory unit, DEV_MBCOM a Chihiro's media board communication
+ * area, -2 unknown. rel receives the path inside the device ("" for its
+ * root). */
 static int device_of(const char *path, const char **rel)
 {
     static const char cd[] = "\\Device\\CdRom0";
+    static const char mb[] = MBCOM_DEVICE;
+    if (nc_chihiro_on() && !strcasecmp(path, mb)) {
+        *rel = path + sizeof(mb) - 1;
+        return DEV_MBCOM;
+    }
     static const char hd[] = "\\Device\\Harddisk0\\Partition";
+    static const char mu[] = "\\Device\\MU_";
+    if (prefix_ci(path, mu) && isdigit((unsigned char)path[sizeof(mu) - 1]) && mu_on()) {
+        const char *p = path + sizeof(mu);
+        if (*p && *p != '\\') {
+            return -2;
+        }
+        *rel = p;
+        return PART_MU;
+    }
     if (prefix_ci(path, cd) && (!path[sizeof(cd) - 1] || path[sizeof(cd) - 1] == '\\')) {
         *rel = path + sizeof(cd) - 1;
         return -1;
@@ -508,7 +600,11 @@ static void name_from_host(const char *h, char *g, size_t cap)
  * missing. */
 static int host_path(int part, const char *rel, char *out, size_t cap)
 {
-    size_t len = (size_t)snprintf(out, cap, "%s/Partition%d", g_hdd_root, part);
+    part_dir(part, out, cap);
+    size_t len = strlen(out);
+    if (len >= cap - 1) {
+        return -1;
+    }
     mkdirs(out);
     char tmp[512];
     snprintf(tmp, sizeof(tmp), "%s", rel);
@@ -527,10 +623,19 @@ static int host_path(int part, const char *rel, char *out, size_t cap)
             }
         }
         name_to_host(tok, enc, sizeof(enc));
-        len += (size_t)snprintf(out + len, cap - len, "/%s", match ? match : enc);
+        const size_t add = (size_t)snprintf(out + len, cap - len, "/%s", match ? match : enc);
         if (d) {
             closedir(d);
         }
+        if (add >= cap - len) {
+            /* longer than a host path is here: no such path. The length was
+             * added all the same, and past cap the next component's room
+             * (cap - len) wrapped: a path through folders deep enough on the
+             * host wrote its next name past out, on the caller's stack. */
+            out[len] = 0;
+            return -1;
+        }
+        len += add;
         if (!match) {
             return last ? 0 : -1;
         }
@@ -591,6 +696,38 @@ static NcFile *file_other(const NcFile *nf, const char *host, bool del)
     return NULL;
 }
 
+/* A disc file's start sector, as the GDFX control block holds it (what
+ * XGetFilePhysicalSortKey returns). TOCA Race Driver 3's .big archives
+ * (BIGF) keep, at +0x20 of their header, where they sat on the pressed disc
+ * from default.xbe: the low 16 bits of the sector difference, bytes lo hi lo
+ * hi, XORed with 538F5B39. Opening one, the title compares it with the two
+ * sort keys, and on a rebuilt image (extract-xiso packs the files from
+ * sector 265 on) none matched: it dropped the special event its World Tour
+ * starts on, and entering World Tour read the empty slot (a fault at
+ * 00016E14, the black screen). Such a file gets the sector it had on the
+ * pressed disc instead: default.xbe's plus the difference. A disc laid out
+ * as pressed gives the same number as its own sector; a file whose header
+ * isn't that pattern keeps its sector. */
+static uint32_t disc_sort_key(NcKernel *k, const NcFile *nf)
+{
+    const size_t n = strlen(nf->path);
+    uint8_t h[0x24];
+    NcDiscFile xbe;
+    if (nf->is_dir || nf->disc.size < sizeof(h) || n < 4 || strcasecmp(nf->path + n - 4, ".big") ||
+        !nc_disc_read(k->disc, &nf->disc, 0, h, sizeof(h)) || memcmp(h, "BIGF", 4)) {
+        return nf->disc.sector;
+    }
+    const uint32_t e = (h[0x20] | h[0x21] << 8 | h[0x22] << 16 | (uint32_t)h[0x23] << 24) ^ 0x538F5B39u;
+    if ((e >> 16) != (e & 0xFFFF) || !nc_disc_find(k->disc, "default.xbe", &xbe)) {
+        return nf->disc.sector;
+    }
+    const uint32_t delta = (e >> 24) | ((e >> 16) & 0xFF) << 8;
+    if (((nf->disc.sector - xbe.sector) & 0xFFFF) == delta) {
+        return nf->disc.sector;
+    }
+    return xbe.sector + delta;
+}
+
 static uint32_t file_handle(NcKernel *k, NcFile *nf)
 {
     uint32_t obj = nc_ob_create(k, nf->kind == F_LINK ? NC_OB_SYMLINK : NC_OB_FILE, FILE_OBJECT_SIZE);
@@ -609,7 +746,7 @@ static uint32_t file_handle(NcKernel *k, NcFile *nf)
     const uint32_t fcb = obj + FO_FCB;
     nc_vm_wr32(k->vm, obj + FO_FSCONTEXT, fcb);
     if (nf->kind == F_DISC) {
-        nc_vm_wr32(k->vm, fcb, nf->disc.sector);
+        nc_vm_wr32(k->vm, fcb, disc_sort_key(k, nf));
     } else if (nf->kind == F_HOST && !nf->is_dir) {
         /* Host files have no clusters: the inode orders them stably. */
         struct stat st;
@@ -761,10 +898,21 @@ static void flush_later(const NcFile *nf)
     closer_queue(&j);
 }
 
+/* The hard disk's files changed since (a write, a create, a delete, a size or
+ * a name set): a partition's use is scanned again at its next query
+ * (part_used), else the last scan's stands */
+static uint32_t g_hdd_gen = 1;
+
+static void io_drain_file(NcKernel *k, unsigned i);
+static int file_partition(const NcFile *nf);
+static void part_used_drop(int part, uint64_t size);
+static void part_used_none(int part);
+
 void nc_io_close(NcKernel *k, uint32_t object)
 {
     uint32_t i = nc_vm_rd32(k->vm, object + FO_INDEX);
     if (i < MAX_FILES && g_files[i].used) {
+        io_drain_file(k, i);    /* its reads and writes in flight complete first */
         NcFile *nf = &g_files[i];
         if (nf->fd >= 0 && nf->wrote) {
             close_later(nf);
@@ -781,7 +929,12 @@ void nc_io_close(NcKernel *k, uint32_t object)
             if (o) {
                 o->del = true;                      /* the last handle deletes it */
             } else {
-                unlink(nf->host);
+                struct stat st;
+                const bool had = stat(nf->host, &st) == 0;
+                if (unlink(nf->host) == 0 && had) {
+                    part_used_drop(file_partition(nf), (uint64_t)st.st_size);
+                }
+                g_hdd_gen++;
             }
         }
         free(nf->listing);
@@ -790,6 +943,14 @@ void nc_io_close(NcKernel *k, uint32_t object)
     }
 }
 
+/* pended_status: an overlapped request that pends reads STATUS_PENDING in
+ * its IoStatusBlock until it completes, as the console's kernel leaves it:
+ * XAPI's ReadFileEx doesn't set the OVERLAPPED itself, and a title that
+ * checks it (HasOverlappedIoCompleted) and reuses it took the last read's
+ * SUCCESS as this one done. The Nightmare Before Christmas: Oogie's Revenge
+ * reads a level's packed file in 256 KiB blocks from threads that end at
+ * once, one OVERLAPPED for all, and unpacked a block the drive hadn't read
+ * yet: zeros, a fault past its tables as the first level loaded (#326). */
 static void io_status(NcKernel *k, uint32_t iosb, uint32_t status, uint32_t info)
 {
     if (iosb) {
@@ -860,13 +1021,23 @@ static void complete(NcKernel *k, const uint32_t *a)
  * device does: a page the GPU may still read (the HLE GPU's first-write
  * barrier) is waited for there, not on the guest's CPU (Forza's buffers
  * held it 10-19 ms that way, the read itself queued), and the write is
- * reported dirty when the read completes (nc_vm_dma). */
+ * reported dirty when the read completes (nc_vm_dma).
+ *
+ * With console timing a read's bytes land as its drive time runs out, just
+ * before it completes: the reader reads them ahead into a buffer of its
+ * own (Reader.ahead) and moves them in then. Written at once, they were in
+ * memory a whole drive time before the console's drive could have brought
+ * them. Tony Hawk's Project 8 draws its loading picture into both frame
+ * buffers, one a frame, then reads the loading clip over the picture's
+ * memory: the GPU, waiting for the vblank between the two draws, drew the
+ * second from the clip's bytes, and a band of noise crossed the loading
+ * screen every other frame (#652). */
 #define DISC_JOBS 64
 
 /* Console timing (the app's setting, nc_io_set_device_time): a read takes at
  * least a quarter of the time the console's drives take at their best (the
  * whole of it made loads too slow), and the thread that asked waits it
- * out. At the phone's speed a load ran without its
+ * out. At the host's speed a load ran without its
  * thread ever waiting, so the game's lower-priority threads didn't run
  * until it was done: Morrowind starts its loading screen's thread as a cell
  * load begins, and on the Xbox the thread sets up its first picture while
@@ -879,7 +1050,8 @@ static void complete(NcKernel *k, const uint32_t *a)
  * time. NC_DEVTIME="disc_us,disc_kBps,hdd_us,hdd_kBps" (or the property
  * debug.xbased.devtime, read at boot) tunes the drives. */
 static bool g_devtime;
-static bool g_devtime_set;      /* the run's options chose (devtime=), a title's default doesn't apply */
+static bool g_devtime_set;      /* the run's options chose (devtime=) */
+static int g_devtime_title;     /* a title's own mode (nc_io_title_device_mode): over the options' */
 static struct DevRate {
     uint32_t req_us, kbps;
 } g_dev_disc = {125, 27600},    /* the DVD drive at 5x: 500 us, 6900 kB/s */
@@ -892,12 +1064,10 @@ static void device_time(int mode)
     g_dev_disc = mode >= 2 ? (struct DevRate){500, 6900} : (struct DevRate){125, 27600};
     g_dev_hdd = mode >= 2 ? (struct DevRate){200, 20000} : (struct DevRate){50, 80000};
     const char *e = getenv("NC_DEVTIME");
-#if defined(__ANDROID__) || defined(_WIN32) || defined(NC_DESKTOP)
-    char v[PROP_VALUE_MAX];
+    char v[NC_PROP_VALUE_MAX];
     if (!e && hle_prop_get("debug.xbased.devtime", v) > 0) {
         e = v;
     }
-#endif
     if (e) {
         sscanf(e, "%u,%u,%u,%u", &g_dev_disc.req_us, &g_dev_disc.kbps, &g_dev_hdd.req_us, &g_dev_hdd.kbps);
     }
@@ -908,40 +1078,104 @@ static void device_time(int mode)
 void nc_io_set_device_time(int mode)
 {
     g_devtime_set = true;
-    device_time(mode);
+    device_time(g_devtime_title ? g_devtime_title : mode);  /* the options again (in-game menu): the title's stays */
 }
 
-/* The titles that need the drives' own time, the run's options not saying:
+/* The titles that need the drives' own time, whatever the run's options say
+ * (a faster disc breaks them):
  * KotOR II's T3-M4 scene on Peragus (the fuel line blown) stays black at any
  * faster disc, as on an Xbox playing it from its hard disk (the players'
- * fix then: that part from the DVD). A quarter of the time wasn't enough. */
+ * fix then: that part from the DVD). A quarter of the time wasn't enough.
+ * Warrior Within's fall into the ship's hold (its first level) calls through
+ * a freed object now and then when its data comes in sooner: from a
+ * savestate before it, 5 of 26 loads ended in the title's fault with the
+ * disc as fast as the PC reads, 16 of 20 at a quarter of the drive's time,
+ * none of 24 at the drive's own. The Sands of Time and The Two Thrones,
+ * on its engine, with it. */
 int nc_io_title_device_mode(uint32_t title_id, const char *name)
 {
     /* every edition: the id the US and PAL discs share, and the name */
     static const struct {
         uint32_t id;
-        const char *name;   /* in the certificate's title, any case */
+        const char *name;   /* in the certificate's title, any case (NULL: the id only) */
     } k_titles[] = {
         {0x4C410014, "kotor ii"},       /* Star Wars: KotOR II - The Sith Lords */
         {0, "sith lords"},
+        /* the Sands of Time trilogy, one engine (each certificate's title
+         * starts so): Warrior Within US-059 (Kenshi no Kokoro, Japan, too),
+         * The Sands of Time US-029 (USA, Europe), The Two Thrones US-088 */
+        {0x5553003B, "prince of persia"},
+        {0x5553001D, NULL},
+        {0x55530058, NULL},
+        /* Tony Hawk's Project 8 (USA, Europe): at a faster disc the loading
+         * clip's reads land on the loading picture before it is drawn
+         * (#652); the drive's seek too (g_dev_seek_us) */
+        {0x4156005E, "project 8"},
     };
     char low[64] = "";
     for (unsigned i = 0; name && name[i] && i < sizeof(low) - 1; i++) {
         low[i] = (char)tolower((unsigned char)name[i]);
     }
     for (unsigned i = 0; i < sizeof(k_titles) / sizeof(k_titles[0]); i++) {
-        if ((k_titles[i].id && k_titles[i].id == title_id) || strstr(low, k_titles[i].name)) {
+        if ((k_titles[i].id && k_titles[i].id == title_id) || (k_titles[i].name && strstr(low, k_titles[i].name))) {
             return 2;
         }
     }
     return 0;
 }
 
+/* The titles whose disc is fast unless their own settings say otherwise
+ * (app/win_main.c game_options): Halo 2 formats its secondary cache drive
+ * (N:) at every boot, as XMountSecondaryUtilityDrive always does, and copies
+ * about 500 MB of maps there from the disc in the background; at the
+ * drive's speed a mission started soon after boot waited minutes for it
+ * (#517). */
+bool nc_io_title_disc_fast(uint32_t title_id)
+{
+    return title_id == 0x4D530064;      /* Halo 2, every edition */
+}
+
+/* The drive's seek, for the titles that need it (nc_io_title_device_time):
+ * a disc read that doesn't start where the drive's last one ended takes
+ * this long more. The console's drive takes about a tenth of a second to
+ * move to another place on the disc; the drive's time here has none (a
+ * load would take seconds longer), and these titles get half of it, past
+ * the flip a frame waits for with room to spare.
+ * Tony Hawk's Project 8 draws its loading picture into its second frame
+ * buffer behind the first one's flip, and meanwhile opens the loading clip
+ * and reads its header: four small reads the file system's cache already
+ * held went into the picture's memory at once, before the GPU drew the
+ * second copy, and a thin line of noise lay near the bottom of every other
+ * frame of the loading screen (#689, what #652's fix left). On the console
+ * the header's first read waits for the seek, and the picture is drawn by
+ * then. */
+static uint32_t g_dev_seek_us;      /* 0: none */
+static uint64_t g_disc_head;        /* the disc's byte after the drive's last read */
+
+static uint32_t title_seek_us(uint32_t title_id, const char *name)
+{
+    char low[64] = "";
+    for (unsigned i = 0; name && name[i] && i < sizeof(low) - 1; i++) {
+        low[i] = (char)tolower((unsigned char)name[i]);
+    }
+    return title_id == 0x4156005E || strstr(low, "project 8") ? 50000 : 0;
+}
+
 void nc_io_title_device_time(uint32_t title_id, const char *name)
 {
     const int mode = nc_io_title_device_mode(title_id, name);
-    if (!g_devtime_set && mode) {
-        nc_log("xbased-native-io", "console timing: the drives' own for %08x (%s)", title_id, name ? name : "");
+    g_devtime_title = mode;
+    g_dev_seek_us = mode ? title_seek_us(title_id, name) : 0;
+    g_disc_head = 0;
+    if (g_dev_seek_us) {
+        nc_log("xbased-native-io", "console timing: the disc's seek %u ms for %08x", g_dev_seek_us / 1000, title_id);
+    }
+    if (!mode && !g_devtime_set) {
+        device_time(2);     /* the options not saying: the console drive's time (1.0.80) */
+    }
+    if (mode) {
+        nc_log("xbased-native-io", "console timing: the drives' own for %08x (%s)%s", title_id, name ? name : "",
+               g_devtime_set ? ", over the options' disc speed" : "");
         device_time(mode);
     }
 }
@@ -956,10 +1190,16 @@ void nc_io_title_device_time(uint32_t title_id, const char *name)
  * data, the first frame decoded into the buffer the decoder shares with the
  * track list, and the stream got a format of 0 channels (DirectSound
  * divided by its voice count, the emulator gone at the first logo). */
-static uint32_t device_us(const NcFile *nf, uint32_t n)
+static uint32_t device_us(const NcFile *nf, uint64_t off, uint32_t n)
 {
     const struct DevRate *r = nf->kind == F_DISC ? &g_dev_disc : &g_dev_hdd;
-    return r->req_us + (r->kbps ? (uint32_t)((uint64_t)n * 1000 / r->kbps) : 0);
+    uint32_t us = r->req_us + (r->kbps ? (uint32_t)((uint64_t)n * 1000 / r->kbps) : 0);
+    if (g_dev_seek_us && g_devtime && nf->kind == F_DISC) {
+        const uint64_t at = (uint64_t)nf->disc.sector * 2048u + off;
+        us += at != g_disc_head ? g_dev_seek_us : 0;
+        g_disc_head = at + n;
+    }
+    return us;
 }
 
 /* A read's buffer as guest virtual runs, filled in order: NtReadFile's one,
@@ -982,11 +1222,17 @@ typedef struct DiscJob {
     uint32_t va, n;
     uint32_t dev_us;         /* the drive's time for it (console timing), 0: none */
     uint32_t iosb, event, apc, apc_ctx;
+    bool event_ref;          /* the event is a handle's object: referenced till it is set, as the
+                                console's I/O manager keeps it (a title may close it meanwhile) */
     uint32_t port, port_key; /* its completion port's packet (file_port), port 0: none */
     NcThread *thread;
     uint32_t thread_id;      /* its id then: the slot may hold another thread by the end */
     bool sync;               /* a synchronous handle's: the thread waits for it (nc_ke_block) */
     bool write;              /* a hard disk file's write from the buffer (write_data), not a read */
+    uint8_t *data;           /* a write's bytes, taken from the buffer when it was asked (write_snapshot) */
+    uint64_t id;             /* its place on its drive (Reader.landed) */
+    uint64_t seq;            /* an overlapped one's place among them all (io_complete_done), 0: a synchronous one */
+    unsigned slot;           /* its file's slot (g_files), counted in g_file_jobs till it completes */
     bool ok;
     int err;
     char path[64]; /* for the log */
@@ -1005,10 +1251,20 @@ typedef struct Reader {
     unsigned ndone;
     unsigned busy;           /* queued, reading or done: at most DISC_JOBS */
     bool started;
+    uint64_t next_id;        /* the ids its jobs get, in order */
+    uint64_t landed;         /* the last job whose data moved */
+    const DiscJob *cur;      /* the job moving its data (the reader's copy), till it landed, or
+                                till its bytes read ahead are in memory */
+    const uint8_t *ahead;    /* cur's bytes read ahead (console timing), not in memory yet: its
+                                runs' in order, got of them read */
+    uint32_t got;
+    pthread_cond_t landed_cv;
 } Reader;
 
-static Reader g_readers[2] = {{PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER},
-                              {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER}};
+static Reader g_readers[2] = {{PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, .landed_cv = PTHREAD_COND_INITIALIZER},
+                              {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, .landed_cv = PTHREAD_COND_INITIALIZER}};
+static unsigned g_file_jobs[MAX_FILES];    /* each file's jobs queued and not yet completed (the guest CPU's) */
+static uint64_t g_async_seq, g_async_done; /* overlapped jobs queued, and completed in that order (the guest CPU's) */
 static bool g_io_hurry;      /* a savestate's drain: no drive time left to wait (atomic) */
 
 static uint64_t mono_ns(void)
@@ -1041,36 +1297,63 @@ static void *reader_thread(void *arg)
         DiscJob j = r->q[r->head];
         r->head = (r->head + 1) % DISC_JOBS;
         r->n--;
+        r->cur = &j;
         pthread_mutex_unlock(&r->mu);
         const uint64_t due = mono_ns() + (uint64_t)j.dev_us * 1000;
-        if (j.gpu && nc_vm_dma.wait) {
+        /* console timing: the bytes read ahead, into memory once the drive's
+         * time is out (no room: straight in, as without it) */
+        uint32_t total = 0, got = 0;
+        for (unsigned i = 0; i < j.nseg; i++) {
+            total += j.seg[i].len;
+        }
+        uint8_t *ahead = j.dev_us && !j.write && total ? malloc(total) : NULL;
+        if (!ahead && j.gpu && nc_vm_dma.wait) {
             nc_vm_dma.wait(j.gpu);
         }
         errno = 0;
         j.ok = true;
         uint64_t o = j.off;
-        /* a write in one piece: the buffer's runs are its pages, and a drive
-         * that writes each call through (a USB disk) took one per page */
-        uint8_t *whole = j.write && j.nseg > 1 ? malloc(j.n) : NULL;
-        if (whole) {
-            uint32_t at = 0;
-            for (unsigned i = 0; i < j.nseg; i++) {
-                memcpy(whole + at, j.seg[i].host, j.seg[i].len);
-                at += j.seg[i].len;
-            }
-            j.ok = pwrite(j.fd, whole, at, (off_t)o) == (ssize_t)at;
-            free(whole);
+        if (j.write) {
+            /* in one piece: a drive that writes each call through (a USB
+             * disk) took one per page */
+            j.ok = pwrite(j.fd, j.data, j.n, (off_t)o) == (ssize_t)j.n;
         }
-        for (unsigned i = 0; !whole && j.ok && i < j.nseg; i++) {
+        for (unsigned i = 0; !j.write && j.ok && i < j.nseg; i++) {
             const struct DmaSeg *g = &j.seg[i];
-            j.ok = j.write    ? pwrite(j.fd, g->host, g->len, (off_t)o) == (ssize_t)g->len
-                   : j.fd >= 0 ? pread(j.fd, g->host, g->len, (off_t)o) == (ssize_t)g->len
-                               : nc_disc_read_file(j.disc, &j.file, o, g->host, g->len);
+            uint8_t *to = ahead ? ahead + got : g->host;
+            j.ok = j.fd >= 0 ? pread(j.fd, to, g->len, (off_t)o) == (ssize_t)g->len
+                             : nc_disc_read_file(j.disc, &j.file, o, to, g->len);
             o += g->len;
+            got += j.ok ? g->len : 0;
         }
         j.err = j.ok ? 0 : errno;
+        free(j.data);
+        j.data = NULL;
+        pthread_mutex_lock(&r->mu);
+        r->landed = j.id;
+        r->cur = ahead ? &j : NULL;
+        r->ahead = ahead;
+        r->got = got;
+        pthread_cond_broadcast(&r->landed_cv);
+        pthread_mutex_unlock(&r->mu);
         if (j.dev_us) {
             drive_wait(due);
+        }
+        if (ahead) {
+            if (j.gpu && nc_vm_dma.wait) {
+                nc_vm_dma.wait(j.gpu);
+            }
+            /* (under the lock: a write's snapshot finds the bytes either
+             * here or in memory, write_snapshot) */
+            pthread_mutex_lock(&r->mu);
+            for (unsigned i = 0, at = 0; i < j.nseg && at < got; i++) {
+                memcpy(j.seg[i].host, ahead + at, j.seg[i].len);
+                at += j.seg[i].len;
+            }
+            r->cur = NULL;
+            r->ahead = NULL;
+            pthread_mutex_unlock(&r->mu);
+            free(ahead);
         }
         pthread_mutex_lock(&r->mu);
         r->done[r->ndone++] = j;
@@ -1093,6 +1376,93 @@ static void pin_buffer(NcKernel *k, const DiscJob *j, int lock)
             nc_vm_pin(k->vm, p, false, lock);
         }
     }
+}
+
+/* Two jobs' buffers share a byte of RAM. */
+static bool segs_overlap(const struct DmaSeg *a, unsigned na, const struct DmaSeg *b, unsigned nb)
+{
+    for (unsigned i = 0; i < na; i++) {
+        for (unsigned m = 0; m < nb; m++) {
+            if (a[i].pa < b[m].pa + b[m].len && b[m].pa < a[i].pa + a[i].len) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* The reads a drive was asked for before now into any of these pages, landed
+ * (in the guest CPU's thread, a moment: no drive time). */
+static void reads_landed(Reader *r, const struct DmaSeg *seg, unsigned nseg)
+{
+    pthread_mutex_lock(&r->mu);
+    uint64_t last = 0;
+    if (r->cur && !r->cur->write && segs_overlap(seg, nseg, r->cur->seg, r->cur->nseg)) {
+        last = r->cur->id;
+    }
+    for (unsigned i = 0; i < r->n; i++) {
+        const DiscJob *q = &r->q[(r->head + i) % DISC_JOBS];
+        if (!q->write && q->id > last && segs_overlap(seg, nseg, q->seg, q->nseg)) {
+            last = q->id;
+        }
+    }
+    while (r->landed < last) {
+        pthread_cond_wait(&r->landed_cv, &r->mu);
+    }
+    pthread_mutex_unlock(&r->mu);
+}
+
+/* A write's bytes, taken from its buffer as it is asked for: the console's
+ * drive moves them from those physical pages, which nothing else gets till
+ * the title frees and the memory manager hands them out again, by then long
+ * written. Here the hard disk's thread read the buffer later, when the
+ * title might have it for something else already. Rally Fusion: Race of
+ * Champions copies its level packs from the disc to the cache drive with
+ * an overlapped write it never waits for: it frees the 9 MiB buffer at once
+ * and allocates the next pack's there; the copy kept what the buffer held
+ * by then from 0x7d7000 on, and the first race's load decompressed that
+ * past its buffer (#584). The reads asked before it into those pages land
+ * first, as the console's channel serves them in order. */
+static uint8_t *write_snapshot(DiscJob *j)
+{
+    for (unsigned d = 0; d < 2; d++) {
+        reads_landed(&g_readers[d], j->seg, j->nseg);
+    }
+    if (j->gpu && nc_vm_dma.wait) {
+        nc_vm_dma.wait(j->gpu);
+        j->gpu = 0;
+    }
+    uint8_t *data = malloc(j->n ? j->n : 1);
+    /* a read landed but still ahead (console timing, Reader.ahead) has its
+     * bytes there, not in memory yet: taken from there, the drive's time not
+     * waited out (the drives' locks held, so none moves in meanwhile) */
+    pthread_mutex_lock(&g_readers[0].mu);
+    pthread_mutex_lock(&g_readers[1].mu);
+    uint32_t at = 0;
+    for (unsigned i = 0; data && i < j->nseg; i++) {
+        memcpy(data + at, j->seg[i].host, j->seg[i].len);
+        at += j->seg[i].len;
+    }
+    for (unsigned d = 0; data && d < 2; d++) {
+        const Reader *r = &g_readers[d];
+        if (!r->ahead || !r->cur) {
+            continue;
+        }
+        for (unsigned i = 0, wat = 0; i < j->nseg; wat += j->seg[i].len, i++) {
+            const struct DmaSeg *w = &j->seg[i];
+            for (unsigned m = 0, rat = 0; m < r->cur->nseg && rat < r->got; rat += r->cur->seg[m].len, m++) {
+                const struct DmaSeg *g = &r->cur->seg[m];
+                const uint32_t lo = w->pa > g->pa ? w->pa : g->pa;
+                const uint32_t hi = w->pa + w->len < g->pa + g->len ? w->pa + w->len : g->pa + g->len;
+                if (lo < hi) {
+                    memcpy(data + wat + (lo - w->pa), r->ahead + rat + (lo - g->pa), hi - lo);
+                }
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_readers[1].mu);
+    pthread_mutex_unlock(&g_readers[0].mu);
+    return data;
 }
 
 /* Queues a read of n bytes at off into the buffer's runs (resident and
@@ -1122,9 +1492,10 @@ static bool disc_read_later(NcKernel *k, const NcFile *nf, const uint32_t *a, co
         }
     }
     DiscJob j = {.disc = k->disc, .file = nf->disc, .fd = -1, .off = off, .va = run[0].va, .n = n,
-                 .dev_us = dev_us, .iosb = a[4], .event = event, .apc = a[2], .apc_ctx = a[3],
+                 .dev_us = dev_us, .iosb = a[4], .event = event, .event_ref = a[1] != 0, .apc = a[2],
+                 .apc_ctx = a[3],
                  .thread = k->current, .thread_id = k->current ? k->current->id : 0, .sync = sync,
-                 .write = write};
+                 .write = write, .slot = (unsigned)(nf - g_files)};
     snprintf(j.path, sizeof(j.path), "%s", nf->path);
     const struct FilePort *fp = file_port(k, a);
     if (fp) {
@@ -1143,7 +1514,7 @@ static bool disc_read_later(NcKernel *k, const NcFile *nf, const uint32_t *a, co
         for (uint32_t va = run[r].va, left = run[r].len; left;) {
             const uint32_t room = NC_PAGE - (va & (NC_PAGE - 1)), chunk = left < room ? left : room;
             const uint32_t pa = nc_vm_phys(k->vm, va);
-            if (pa == UINT32_MAX || (uint64_t)pa + chunk > k->vm->ram_size) {
+            if (pa == UINT32_MAX || (uint64_t)pa + chunk > k->vm->phys_end) {
                 free(j.seg);
                 return false;               /* not all RAM: in place */
             }
@@ -1165,6 +1536,11 @@ static bool disc_read_later(NcKernel *k, const NcFile *nf, const uint32_t *a, co
         const uint64_t v = nc_vm_dma.fence(j.seg[i].pa, j.seg[i].len);
         j.gpu = v > j.gpu ? v : j.gpu;
     }
+    if (write && !(j.data = write_snapshot(&j))) {
+        close(j.fd);
+        free(j.seg);
+        return false;
+    }
     Reader *const r = &g_readers[j.fd >= 0];
     pthread_mutex_lock(&r->mu);
     if (!r->started) {
@@ -1176,7 +1552,13 @@ static bool disc_read_later(NcKernel *k, const NcFile *nf, const uint32_t *a, co
     }
     const bool queued = r->started && r->busy < DISC_JOBS;
     if (queued) {
+        if (j.event_ref) {
+            nc_ob_reference(k, event);
+        }
+        g_file_jobs[j.slot]++;
         pin_buffer(k, &j, 1);
+        j.seq = sync ? 0 : ++g_async_seq;
+        j.id = ++r->next_id;
         r->q[(r->head + r->n++) % DISC_JOBS] = j;
         r->busy++;
         pthread_cond_signal(&r->cv);
@@ -1187,6 +1569,7 @@ static bool disc_read_later(NcKernel *k, const NcFile *nf, const uint32_t *a, co
             close(j.fd);
         }
         free(j.seg);
+        free(j.data);
     }
     if (queued && event) {
         nc_ke_clear_event(k, event);
@@ -1196,6 +1579,9 @@ static bool disc_read_later(NcKernel *k, const NcFile *nf, const uint32_t *a, co
 
 static void disc_read_done(NcKernel *k, const DiscJob *j)
 {
+    if (j->slot < MAX_FILES && g_file_jobs[j->slot]) {
+        g_file_jobs[j->slot]--;
+    }
     pin_buffer(k, j, -1);
     const bool ok = j->ok;
     const int err = j->err;
@@ -1219,6 +1605,9 @@ static void disc_read_done(NcKernel *k, const DiscJob *j)
     if (j->event) {
         nc_ke_set_event(k, j->event);
     }
+    if (j->event_ref) {
+        nc_ob_dereference(k, j->event);
+    }
     if (j->sync && j->thread && j->thread->id == j->thread_id && j->thread->state == NC_T_WAITING) {
         nc_ke_wake(k, j->thread, st);   /* its NtReadFile returns now */
     }
@@ -1232,12 +1621,30 @@ static void disc_read_done(NcKernel *k, const DiscJob *j)
     }
 }
 
-void nc_io_poll(NcKernel *k)
+/* The jobs the drives finished, completed: their IoStatusBlocks, events,
+ * APCs, waiting threads. done: room for DISC_JOBS.
+ *
+ * Overlapped ones complete in the order they were asked for, the two
+ * drives' together: the console's DVD drive and hard disk share one IDE
+ * channel, which serves one request at a time, in turn. Here each drive
+ * has its own thread, and a request one finishes waits (held) for those
+ * asked before it on the other. Psychonauts' first boot unpacks its data
+ * to the cache drive on a worker that waits (alertably, with no timeout)
+ * for its reads' and writes' completion routines, and steps the copy at
+ * each one: it reads ahead from the disc and writes its last blocks after
+ * the last read, whose completion the console's channel delivers before
+ * theirs. With the hard disk on its own, a disc slower than the PC's
+ * writes (a slow drive under the image, or console timing at 2.5 MB/s
+ * here) had those writes done first; the last read's routine was then the
+ * last one, the step it woke left the last block's write for a later
+ * step, and nothing woke the worker again: the title stood on its logo
+ * with the copy 112640 bytes short (#360; 0 of 3 boots got past it at
+ * 2.5 MB/s, 3 of 3 in order). */
+static void io_complete_done(NcKernel *k, DiscJob *done)
 {
-    if (!nc_irq_take_work()) {
-        return;
-    }
-    static DiscJob done[DISC_JOBS]; /* the guest CPU's thread only */
+    static DiscJob held[2 * DISC_JOBS];     /* the guest CPU's thread only */
+    static unsigned nheld;
+    bool more = false;
     for (unsigned d = 0; d < 2; d++) {
         Reader *const r = &g_readers[d];
         pthread_mutex_lock(&r->mu);
@@ -1247,8 +1654,65 @@ void nc_io_poll(NcKernel *k)
         r->busy -= n;
         pthread_mutex_unlock(&r->mu);
         for (unsigned i = 0; i < n; i++) {
-            disc_read_done(k, &done[i]);
+            if (!done[i].seq) {
+                disc_read_done(k, &done[i]);
+            } else if (nheld < sizeof(held) / sizeof(held[0])) {
+                held[nheld++] = done[i];
+                more = true;
+            } else {
+                disc_read_done(k, &done[i]);    /* (can't be: a drive holds DISC_JOBS at most) */
+            }
         }
+    }
+    while (more) {
+        more = false;
+        for (unsigned i = 0; i < nheld; i++) {
+            if (held[i].seq <= g_async_done + 1) {
+                const DiscJob j = held[i];
+                held[i] = held[--nheld];
+                g_async_done = j.seq > g_async_done ? j.seq : g_async_done;
+                disc_read_done(k, &j);
+                more = true;
+                break;
+            }
+        }
+    }
+}
+
+void nc_io_poll(NcKernel *k)
+{
+    if (!nc_irq_take_work()) {
+        return;
+    }
+    static DiscJob done[DISC_JOBS]; /* the guest CPU's thread only */
+    io_complete_done(k, done);
+}
+
+/* A file's last handle closes with its reads and writes still in flight:
+ * they complete before it goes, as the console's do by then. Oddworld:
+ * Stranger's Wrath writes a 512-byte file overlapped and unbuffered, its
+ * OVERLAPPED on the stack, and closes it at once without waiting; the
+ * write's IoStatusBlock, completed later, landed where the stack then held
+ * a saved EBP and a return address, and the thread returned to 0x200 (the
+ * byte count) as New Game began (#208). In the guest CPU's thread, which
+ * waits here: a moment, on any drive. */
+static void io_drain_file(NcKernel *k, unsigned i)
+{
+    if (!g_file_jobs[i]) {
+        return;
+    }
+    static DiscJob done[DISC_JOBS];
+    const uint64_t t0 = mono_ns();
+    while (g_file_jobs[i] && mono_ns() - t0 < 10000000000ull) {
+        io_complete_done(k, done);
+        if (g_file_jobs[i]) {
+            usleep(200);
+        }
+    }
+    if (g_file_jobs[i]) {
+        nc_log("xbased-native-io", "%s closed with %u requests still in flight after 10 s", g_files[i].path,
+               g_file_jobs[i]);
+        g_file_jobs[i] = 0;
     }
 }
 
@@ -1281,6 +1745,33 @@ static bool set_aside(const char *host, char *old_path, size_t len)
     return true;
 }
 
+#ifdef XBASED_UWP
+/* An overwritten file grown from empty over all its old contents: the side
+ * file is what it holds now, put back in its place rather than copied into
+ * it (GTA San Andreas grows its 682 MB cache file so at each start, 5.6 s of
+ * copying on the Xbox's USB drive). Not with another handle on the file or
+ * I/O of its in flight. */
+static bool regrow_whole(NcFile *nf, uint64_t to)
+{
+    const size_t i = (size_t)(nf - g_files);
+    if (nf->fd < 0 || to < nf->old_size || (i < MAX_FILES && g_file_jobs[i]) || file_other(nf, nf->host, false)) {
+        return false;
+    }
+    close(nf->fd);
+    const bool back = rename(nf->old_path, nf->host) == 0;
+    nf->fd = open(nf->host, O_RDWR | O_CLOEXEC);
+    if (!back) {
+        return false;       /* (the empty file kept: copied into instead) */
+    }
+    nf->old_path[0] = 0;
+    nf->old_size = 0;
+    if (nf->fd < 0 || ftruncate(nf->fd, (off_t)to) != 0) {
+        nc_log("xbased-native-io", "%s grown back over its old contents: %s", nf->path, strerror(errno));
+    }
+    return true;
+}
+
+#endif
 /* An overwritten file growing into [from, to): FATX shows what its clusters
  * held, the old contents (NcFile.old_path). */
 static void regrow(NcFile *nf, uint64_t from, uint64_t to)
@@ -1288,6 +1779,11 @@ static void regrow(NcFile *nf, uint64_t from, uint64_t to)
     if (!nf->old_path[0] || from >= nf->old_size) {
         return;
     }
+#ifdef XBASED_UWP
+    if (from == 0 && regrow_whole(nf, to)) {
+        return;
+    }
+#endif
     to = to < nf->old_size ? to : nf->old_size;
     const int old = open(nf->old_path, O_RDONLY | O_CLOEXEC);
     if (old < 0) {
@@ -1326,6 +1822,29 @@ static bool resolve_name(NcKernel *k, uint32_t root, char *name, size_t cap)
     return true;
 }
 
+/* A disc entry that is an empty file with no extension in its name: the
+ * empty folder an image rebuilt from extracted files (an .xiso) wrote as an
+ * empty file. It is taken for the empty folder it was, as a folder's
+ * attributes, opens and listings answer; a file open (FILE_NON_DIRECTORY_FILE,
+ * what CreateFile asks) still opens the empty file. Marvel vs. Capcom 2's
+ * common .xiso has Media\sounds so: DirectMusic's loader, given it as its
+ * search folder, failed, the game's sound setup stopped before it set up a
+ * lock its main loop takes, and the game hung at a black screen (#431).
+ * Rayman 3's (World\Sound\French and four more) and Need for Speed
+ * Underground's (NIS, MARKERS) are the same; the empty files with an
+ * extension the census of our discs found are files (Loading.ini,
+ * Dummy.txt, logs). */
+static bool disc_lost_folder(const char *name, uint32_t size, uint8_t attr)
+{
+    return !(attr & 0x10) && !size && name[0] && !strchr(name, '.');
+}
+
+static const char *last_name(const char *rel)
+{
+    const char *s = strrchr(rel, '\\');
+    return s ? s + 1 : rel;
+}
+
 /* Opens (and creates) a file for NtCreateFile/NtOpenFile. Returns the status;
  * *info receives the IoStatusBlock information. */
 /* An open whose FILE_DIRECTORY_FILE / FILE_NON_DIRECTORY_FILE doesn't fit
@@ -1338,138 +1857,6 @@ static uint32_t dir_mismatch(const char *path, uint32_t options, uint32_t st)
                st == STATUS_FILE_IS_A_DIRECTORY ? "a directory" : "not a directory");
     }
     return st;
-}
-
-/* A disc path in a language the disc hasn't (a console set to Spanish, a
- * game without it, or a dump with its other languages taken out): the same
- * path in English, the language every title has, when that's there. A path
- * component (or a file name's stem) naming a language is what's swapped. */
-static bool lang_fallback(const NcDisc *disc, const char *rel, char *out, size_t n, NcDiscFile *df)
-{
-    static const char *const names[][2] = {
-        {"french", "english"}, {"german", "english"}, {"italian", "english"}, {"spanish", "english"},
-        {"japanese", "english"}, {"korean", "english"}, {"chinese", "english"}, {"portuguese", "english"},
-        {"fre", "eng"}, {"fra", "eng"}, {"ger", "eng"}, {"deu", "eng"}, {"ita", "eng"}, {"spa", "eng"},
-        {"esp", "eng"}, {"jpn", "eng"}, {"jap", "eng"}, {"kor", "eng"}, {"chi", "eng"}, {"por", "eng"},
-        {"fr", "en"}, {"de", "en"}, {"it", "en"}, {"es", "en"}, {"ja", "en"}, {"ko", "en"}, {"zh", "en"}, {"pt", "en"},
-    };
-    const size_t len = strlen(rel);
-    if (len + 8 >= n) {
-        return false;
-    }
-    for (size_t start = 0; start < len;) {
-        size_t end = start;
-        while (end < len && rel[end] != '\\') {
-            end++;
-        }
-        size_t stem = start;
-        while (stem < end && rel[stem] != '.') {
-            stem++;
-        }
-        for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-            const size_t nl = strlen(names[i][0]);
-            if (stem - start != nl || strncasecmp(rel + start, names[i][0], nl)) {
-                continue;
-            }
-            /* the same case as the disc's: ENGLISH, English or english */
-            char rep[16];
-            const size_t rl = strlen(names[i][1]);
-            const bool all_up = isupper((unsigned char)rel[start]) && (nl < 2 || isupper((unsigned char)rel[start + 1]));
-            for (size_t c = 0; c < rl; c++) {
-                const bool up = all_up || (c == 0 && isupper((unsigned char)rel[start]));
-                rep[c] = up ? (char)toupper((unsigned char)names[i][1][c]) : names[i][1][c];
-            }
-            snprintf(out, n, "%.*s%.*s%s", (int)start, rel, (int)rl, rep, rel + stem);
-            if (nc_disc_find(disc, out, df)) {
-                return true;
-            }
-        }
-        start = end + 1;
-    }
-    return false;
-}
-
-/* Folder names for XC_LANGUAGE's values (1 English ... 9 Portuguese). */
-static const char *const k_lang_dirs[10][5] = {
-    {NULL},
-    {"english", "eng", "en", NULL},
-    {"japanese", "jpn", "jap", "ja", "jp"},
-    {"german", "ger", "deu", "de", NULL},
-    {"french", "fre", "fra", "fr", NULL},
-    {"spanish", "spa", "esp", "es", NULL},
-    {"italian", "ita", "it", NULL},
-    {"korean", "kor", "ko", "kr", NULL},
-    {"chinese", "chi", "zh", "cn", NULL},
-    {"portuguese", "por", "pt", NULL},
-};
-
-static bool lang_named(const uint8_t *e, int lang)
-{
-    for (int i = 0; i < 5 && k_lang_dirs[lang][i]; i++) {
-        const size_t n = strlen(k_lang_dirs[lang][i]);
-        if (e[13] == n && !strncasecmp((const char *)e + 14, k_lang_dirs[lang][i], n)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-typedef struct LangScan {
-    int lang;
-    bool english, other;
-    NcDiscFile sub[16]; /* folders to look in next */
-    unsigned nsub;
-} LangScan;
-
-static bool lang_scan_entry(void *ctx, const uint8_t *e)
-{
-    LangScan *s = ctx;
-    if (!(e[12] & 0x10)) {
-        return false;
-    }
-    s->english |= lang_named(e, 1);
-    s->other |= lang_named(e, s->lang);
-    if (s->nsub < 16) {
-        s->sub[s->nsub++] = (NcDiscFile){nc_rd32(e + 4), nc_rd32(e + 8), e[12]};
-    }
-    return false;
-}
-
-bool nc_io_disc_lacks_language(const NcDisc *disc, int lang)
-{
-    if (lang < 2 || lang > 9 || !disc || disc->fd < 0) {
-        return false;
-    }
-    /* The disc's first three levels of folders, breadth first, up to 64. */
-    NcDiscFile queue[64];
-    unsigned depth[64], head = 0, tail = 0;
-    queue[tail] = (NcDiscFile){disc->root_sector, disc->root_size, 0x10};
-    depth[tail++] = 0;
-    bool lacks = false;
-    while (head < tail) {
-        const NcDiscFile d = queue[head];
-        const unsigned dd = depth[head++];
-        if (!d.size || d.size > 0x40000) {
-            continue;
-        }
-        uint8_t *buf = malloc(d.size);
-        if (!buf || !nc_disc_read_orig(disc, &d, 0, buf, d.size)) {
-            free(buf);
-            continue;
-        }
-        LangScan s = {lang, false, false, {{0}}, 0};
-        nc_disc_dir_each(buf, d.size, lang_scan_entry, &s);
-        free(buf);
-        if (s.english && s.other) {
-            return false;
-        }
-        lacks |= s.english;
-        for (unsigned i = 0; i < s.nsub && dd < 2 && tail < 64; i++) {
-            queue[tail] = s.sub[i];
-            depth[tail++] = dd + 1;
-        }
-    }
-    return lacks;
 }
 
 static uint32_t do_open(NcKernel *k, uint32_t access, uint32_t share, uint32_t attrs, uint32_t disposition,
@@ -1501,7 +1888,10 @@ static uint32_t do_open(NcKernel *k, uint32_t access, uint32_t share, uint32_t a
         const size_t at = last ? (size_t)(last - path) : 0;
         const bool in_dir = at == 0 || (at == 3 && !strncmp(path, "\\??", 3)) ||
                             (at == 7 && !strncasecmp(path, "\\Device", 7));
-        nc_log("xbased-native-io", "open %s: unknown device (a missing %s)", path, in_dir ? "name" : "path");
+        static unsigned dev_logged;             /* Sega Golf tries mbsys: on every board read */
+        if (dev_logged++ < 32) {
+            nc_log("xbased-native-io", "open %s: unknown device (a missing %s)", path, in_dir ? "name" : "path");
+        }
         return in_dir ? STATUS_OBJECT_NAME_NOT_FOUND : STATUS_OBJECT_PATH_NOT_FOUND;
     }
     if (dev == -1) {
@@ -1512,16 +1902,36 @@ static uint32_t do_open(NcKernel *k, uint32_t access, uint32_t share, uint32_t a
             return STATUS_MEDIA_WRITE_PROTECTED;
         }
         NcDiscFile df;
-        char alt[512];
         if (!nc_disc_find(k->disc, rel, &df)) {
-            if (!lang_fallback(k->disc, rel, alt, sizeof(alt), &df)) {
-                nc_log("xbased-native-io", "open %s: not on the disc", path);
-                return STATUS_OBJECT_NAME_NOT_FOUND;
+            /* As the console's file system answers: a folder on the way
+             * missing (or a file) is a missing path, only the last name
+             * missing a missing name. A title on a console set to a
+             * language its disc hasn't finds that language's folder missing
+             * and goes on as on the console: Fable looks for
+             * Data\lang\Spanish\text.biz and plays in English. No
+             * other file stands in for it, and the console's language
+             * isn't changed for a disc whose folders seem to lack it: Dino
+             * Crisis 3's European disc names them en, fr, ge, it, sp and
+             * played in English on a console set to Spanish (#433). */
+            const char *slash = strrchr(rel, '\\');
+            bool path_gone = false;
+            if (slash && slash > rel) {
+                char parent[512];
+                snprintf(parent, sizeof(parent), "%.*s", (int)(slash - rel), rel);
+                NcDiscFile pd;
+                path_gone = !nc_disc_find(k->disc, parent, &pd) ||
+                            !((pd.attr & 0x10) || disc_lost_folder(last_name(parent), pd.size, pd.attr));
             }
-            nc_log("xbased-native-io", "open %s: not on the disc, its English one instead (%s)", path, alt);
-            rel = alt;
+            nc_log("xbased-native-io", "open %s: not on the disc%s", path, path_gone ? " (nor its folder)" : "");
+            return path_gone ? STATUS_OBJECT_PATH_NOT_FOUND : STATUS_OBJECT_NAME_NOT_FOUND;
         }
-        const bool dir = df.attr & 0x10;
+        const bool lost = disc_lost_folder(last_name(rel), df.size, df.attr);
+        const bool dir = (df.attr & 0x10) || (lost && !(options & FILE_NON_DIRECTORY_FILE));
+        static unsigned lost_logged;
+        if (lost && dir && lost_logged++ < 5) {
+            nc_log("xbased-native-io", "open %s: an empty file with no extension, taken for the empty folder "
+                   "a rebuilt image wrote so", path);
+        }
         if ((options & FILE_DIRECTORY_FILE) && !dir) {
             return dir_mismatch(path, options, STATUS_NOT_A_DIRECTORY);
         }
@@ -1537,6 +1947,14 @@ static uint32_t do_open(NcKernel *k, uint32_t access, uint32_t share, uint32_t a
         nf->disc = df;
         nf->is_dir = dir;
         *info = 1; /* FILE_OPENED */
+    } else if (dev == DEV_MBCOM) {
+        nf = file_new();
+        if (!nf) {
+            return NC_STATUS_INSUFFICIENT_RESOURCES;
+        }
+        nf->kind = F_MBCOM;
+        nf->partition = -1;
+        *info = 1;
     } else if (dev == 0) {
         /* Partition0 is the whole disk, opened raw for its config sectors:
          * they read as zeros (no refurb or cache records) and writes drop. */
@@ -1659,9 +2077,22 @@ static uint32_t do_open(NcKernel *k, uint32_t access, uint32_t share, uint32_t a
     nf->can_write = (access & ACCESS_WRITES) != 0;
     nc_kernel_trace_trigger(path);
     *handle = file_handle(k, nf);
+    if (!*handle) {
+        /* no object or no handle left for it: it isn't open. Its slot stayed
+         * taken, with its descriptor and its share of the file. */
+        if (nf->fd >= 0) {
+            close(nf->fd);
+        }
+        if (nf->old_path[0]) {
+            rename(nf->old_path, nf->host);    /* the file as it was */
+        }
+        nf->used = false;
+        nc_log("xbased-native-io", "open %s: no handle left for it", path);
+        return NC_STATUS_INSUFFICIENT_RESOURCES;
+    }
     nc_log("xbased-native-io", "open %s -> %s%s", path, nf->is_dir ? "dir " : "",
            *info == 2 ? "(created)" : *info == 3 ? "(overwritten)" : *info == 0 ? "(superseded)" : "");
-    return *handle ? NC_STATUS_SUCCESS : NC_STATUS_INSUFFICIENT_RESOURCES;
+    return NC_STATUS_SUCCESS;
 }
 
 /* NtCreateFile(FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock, AllocationSize,
@@ -1670,6 +2101,9 @@ static uint64_t NtCreateFile(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
     uint32_t h = 0, info = 0;
     uint32_t st = do_open(k, a[1], a[6], a[2], a[7], a[8], &h, &info);
+    if (st == NC_STATUS_SUCCESS && info != 1) {     /* created, overwritten, superseded: not FILE_OPENED */
+        g_hdd_gen++;
+    }
     io_status(k, a[3], st, info);
     if (st == NC_STATUS_SUCCESS) {
         nc_vm_wr32(k->vm, a[0], h);
@@ -1706,6 +2140,58 @@ static uint64_t file_size(const NcFile *nf)
  * each cache partition (its FATX superblock), kept in <hdd>/raw-partitionN.bin.
  * Past RAW_KEEP bytes they read as zeros and writes drop. */
 #define RAW_KEEP 0x80000u
+#ifdef XBASED_UWP
+#define RAW_FILES (PART_NUMBERS + 1)
+
+/* Each file opened once a run, kept open (a cache drive's format wrote it a
+ * sector at a time; on the Xbox each open of a file on the USB drive is a
+ * quarter second): the descriptor + 1, 0 none yet. */
+static int g_raw_fd[RAW_FILES];
+static pthread_mutex_t g_raw_mu = PTHREAD_MUTEX_INITIALIZER;
+
+void nc_io_raw_forget(void)
+{
+    pthread_mutex_lock(&g_raw_mu);
+    for (int i = 0; i < RAW_FILES; i++) {
+        if (g_raw_fd[i]) {
+            close(g_raw_fd[i] - 1);
+            g_raw_fd[i] = 0;
+        }
+    }
+    pthread_mutex_unlock(&g_raw_mu);
+}
+#endif
+
+static void raw_path(int part, char *p, size_t cap)
+{
+    if (part == PART_MU) {
+        snprintf(p, cap, "%s/../mu.raw", g_hdd_root);   /* (not in its folder: no file of the unit's) */
+    } else {
+        snprintf(p, cap, "%s/raw-partition%d.bin", g_hdd_root, part);
+    }
+}
+
+/* The memory unit's head before anything was written to it raw: an empty
+ * FATX volume's (dev/xmu.c's), the superblock as the dashboard's erase
+ * writes it (16 KB clusters, the root at cluster 1, an empty name:
+ * FSCTL_READ_VOLUME_METADATA) and the FAT with the root's cluster ended, as
+ * much of it as off and len cover. */
+static void mu_head(uint64_t off, uint8_t *buf, uint32_t len)
+{
+    uint8_t head[8192];
+    memset(head, 0, sizeof(head));
+    memcpy(head, "FATX", 4);
+    nc_wr32(head + 4, 0x5842534Du);
+    nc_wr32(head + 8, 32);
+    nc_wr32(head + 12, 1);
+    memset(head + 18, 0xFF, 4096 - 18);   /* as the console formats it: no name */
+    nc_wr16(head + 4096, 0xFFF8);
+    nc_wr16(head + 4098, 0xFFFF);
+    if (off < sizeof(head)) {
+        const uint64_t left = sizeof(head) - off;
+        memcpy(buf, head + off, (size_t)(len < left ? len : left));
+    }
+}
 
 static void raw_io(int part, uint64_t off, uint8_t *buf, uint32_t len, bool write)
 {
@@ -1713,20 +2199,47 @@ static void raw_io(int part, uint64_t off, uint8_t *buf, uint32_t len, bool writ
     if (!write) {
         memset(buf, 0, len);
     }
+    char p[320];
+    raw_path(part, p, sizeof(p));
+#ifdef XBASED_UWP
+    if (!n || part < 0 || part >= RAW_FILES) {
+        return;
+    }
+    pthread_mutex_lock(&g_raw_mu);
+    int fd = g_raw_fd[part] - 1;
+    if (fd < 0) {
+        /* (a read makes no file: one not there reads as zeros, the memory
+         * unit's as its first format) */
+        fd = open(p, write ? O_RDWR | O_CREAT | O_CLOEXEC : O_RDWR | O_CLOEXEC, 0664);
+        if (fd < 0) {
+            pthread_mutex_unlock(&g_raw_mu);
+            if (part == PART_MU && !write) {
+                mu_head(off, buf, len);
+            }
+            return;
+        }
+        g_raw_fd[part] = fd + 1;
+#else
     if (!n) {
         return;
     }
-    char p[320];
-    snprintf(p, sizeof(p), "%s/raw-partition%d.bin", g_hdd_root, part);
     const int fd = open(p, write ? O_RDWR | O_CREAT | O_CLOEXEC : O_RDONLY | O_CLOEXEC, 0664);
     if (fd < 0) {
+        if (part == PART_MU && !write) {
+            mu_head(off, buf, len);
+        }
         return;
+#endif
     }
     if (write ? pwrite(fd, buf, n, (off_t)off) != (ssize_t)n : pread(fd, buf, n, (off_t)off) < 0) {
         nc_log("xbased-native-io", "raw partition%d %s +%llx: %s", part, write ? "write" : "read",
                (unsigned long long)off, strerror(errno));
     }
+#ifdef XBASED_UWP
+    pthread_mutex_unlock(&g_raw_mu);
+#else
     close(fd);
+#endif
 }
 
 /* ExReadWriteRefurbInfo(RefurbInfo, ValueLength, DoWrite): XBOX_REFURB_INFO
@@ -1907,7 +2420,7 @@ static bool read_run_again(NcKernel *k, const NcFile *nf, uint64_t o, uint32_t v
         const uint32_t a = va + done, room = NC_PAGE - (a & (NC_PAGE - 1));
         const uint32_t chunk = len - done < room ? len - done : room;
         const uint32_t pa = nc_vm_phys(k->vm, a);
-        if (pa != UINT32_MAX && (uint64_t)pa + chunk <= k->vm->ram_size) {
+        if (pa != UINT32_MAX && (uint64_t)pa + chunk <= k->vm->phys_end) {
             const uint64_t gpu = nc_vm_dma.fence ? nc_vm_dma.fence(pa, chunk) : 0;
             if (gpu && nc_vm_dma.wait) {
                 nc_vm_dma.wait(gpu);
@@ -1935,6 +2448,19 @@ static uint64_t read_runs(NcKernel *k, const uint32_t *a, IoRun *run, unsigned n
         return NC_STATUS_INVALID_HANDLE;
     }
     const uint32_t va0 = nrun ? run[0].va : 0;
+    if (nf->kind == F_MBCOM) {
+        /* the media board's registers and mailboxes, answered at once */
+        if (!runs_resident(k, run, nrun)) {
+            return 0;
+        }
+        uint64_t o = io_offset(k, nf, a[7]);
+        for (unsigned i = 0; i < nrun; i++) {
+            nc_vm_will_write(run[i].va, run[i].len);
+            nc_chihiro_com_read((uint32_t)o, nc_vm_host(k->vm, run[i].va), run[i].len);
+            o += run[i].len;
+        }
+        return io_finish(k, nf, a, NC_STATUS_SUCCESS, len, false);
+    }
     const int raw = nf->kind == F_VOLUME && nf->partition == 0 ? 0
                   : nf->kind == F_HOST && nf->is_dir ? partition_root(nf) : -1;
     if (raw == 0 || raw >= 3) {
@@ -1984,7 +2510,9 @@ static uint64_t read_runs(NcKernel *k, const uint32_t *a, IoRun *run, unsigned n
         /* console timing: a synchronous read the cache doesn't hold waits for the drive */
         const bool drive = g_devtime && !async && can_block(k) && !fs_cache_holds(nf, off, n);
         const bool later = async || drive || (n >= SYNC_LATER_MIN && can_block(k));
-        const uint32_t dev_us = async ? device_us(nf, n) : drive ? device_us(nf, fs_cache_fill(nf, off, n)) : 0;
+        const uint32_t fill = drive && !async ? fs_cache_fill(nf, off, n) : 0;
+        const uint32_t dev_us = async ? device_us(nf, off, n)
+                                : drive ? device_us(nf, off & ~(uint64_t)(FS_PAGE - 1), fill) : 0;
         if ((nf->kind == F_DISC || (nf->kind == F_HOST && nf->fd >= 0)) && later &&
             disc_read_later(k, nf, a, run, nrun, off, n, !async, dev_us, false)) {
             io_moved(k, nf, a[7], off + n);
@@ -1995,6 +2523,8 @@ static uint64_t read_runs(NcKernel *k, const uint32_t *a, IoRun *run, unsigned n
             }
             if (!async) {
                 nc_ke_block(k);         /* the read's status replaces this when it completes */
+            } else {
+                io_status(k, a[4], STATUS_PENDING, 0);  /* until it completes (pended_status) */
             }
             return STATUS_PENDING;
         }
@@ -2097,6 +2627,7 @@ static void empty_later(const char *host)
     snprintf(dir, sizeof(dir), "%s/.overwrite", g_hdd_root);
     mkdir(dir, 0775);
     snprintf(aside, sizeof(aside), "%s/format-%u-%u", dir, (unsigned)getpid(), serial++);
+    g_hdd_gen++;
     if (rename(host, aside) != 0 || mkdir(host, 0775) != 0) {
         remove_tree(host, false);
         return;
@@ -2152,15 +2683,28 @@ static bool handle_can_write(const NcFile *nf, const char *what)
     return false;
 }
 
+/* The guest's memory at va for the media board's answers (its hardware
+ * test writes "TEST OK" where the game asked), NULL if not mapped. */
+static uint8_t *mbcom_host(void *ctx, uint32_t va)
+{
+    NcKernel *k = ctx;
+    return nc_kernel_resident(k, va, 8, true) ? nc_vm_host(k->vm, va) : NULL;
+}
+
 /* NtWriteFile's work for len bytes at src (the guest's, read already): a[]
  * as NtWriteFile takes it, its Buffer and Length aside (va: the Buffer, for
  * the trace). */
 static uint64_t write_data(NcKernel *k, const uint32_t *a, const uint8_t *src, uint32_t len, uint32_t va,
                            bool later)
 {
+    g_hdd_gen++;
     NcFile *nf = file_of(k, a[0]);
     if (!nf) {
         return NC_STATUS_INVALID_HANDLE;
+    }
+    if (nf->kind == F_MBCOM) {
+        nc_chihiro_com_write((uint32_t)io_offset(k, nf, a[7]), src, len, mbcom_host, k);
+        return io_finish(k, nf, a, NC_STATUS_SUCCESS, len, false);
     }
     if (nf->kind == F_VOLUME) {
         if (nf->partition == 0) {
@@ -2187,6 +2731,7 @@ static uint64_t write_data(NcKernel *k, const uint32_t *a, const uint8_t *src, u
             nc_log("xbased-native-io", "%s formatted (%u-sector clusters): emptied %s", nf->path,
                    g_cluster_sectors[part], nf->host);
             empty_later(nf->host);
+            part_used_none(part);
         }
         return io_finish(k, nf, a, NC_STATUS_SUCCESS, len, true);
     }
@@ -2213,18 +2758,31 @@ static uint64_t write_data(NcKernel *k, const uint32_t *a, const uint8_t *src, u
      * synchronous handle's) and the rest of the title runs on. In place, a
      * slow drive (a USB hard disk, an SD card) held the whole console:
      * Project Gotham Racing 2's intro video stood still for minutes while
-     * it copied its cars to its cache. */
-    if (later && len && va && (nf->async || can_block(k))) {
+     * it copied its cars to its cache. An overlapped write only when it
+     * pends on the console too (io_finish): past the cache (no_buffering).
+     * One through the cache is done in the caller's thread there, the
+     * cache's copy and the disk's write both, event or APC or neither, and
+     * completes in the call. Pended, Hunter: The Reckoning - Redeemer took
+     * its settings' write (neither) as failed as its first level began ("a
+     * problem with the disc"), since 1.0.49; and Breakdown, which copies a
+     * level's blocks to the cache drive in 16 KiB overlapped writes with an
+     * event, took WriteFile's ERROR_IO_PENDING as a failed copy, kept the
+     * first 16 KiB, and loaded the rest as zeros: the player fell through
+     * the floor of its first room. */
+    const bool pends = nf->async ? nf->no_buffering : can_block(k);
+    if (later && len && va && pends) {
         const IoRun run = {va, len};
         if (disc_read_later(k, nf, a, &run, 1, off, len, !nf->async, 0, true)) {
             nf->wrote = true;
             io_moved(k, nf, a[7], off + len);
             if (g_trace_io) {
-                nc_log("xbased-native-io", "write %s +%llx %u from %08x %s", nf->path, (unsigned long long)off, len, va,
-                       nf->async ? "pending" : "waited for");
+                nc_log("xbased-native-io", "write %s +%llx %u from %08x %s%s%s", nf->path, (unsigned long long)off, len,
+                       va, nf->async ? "pending" : "waited for", a[1] ? " event" : "", a[2] ? " apc" : "");
             }
             if (!nf->async) {
                 nc_ke_block(k);         /* the write's status replaces this when it completes */
+            } else {
+                io_status(k, a[4], STATUS_PENDING, 0);  /* until it completes (pended_status) */
             }
             return STATUS_PENDING;
         }
@@ -2425,6 +2983,7 @@ static uint64_t NtSetInformationFile(NcKernel *k, NcFrame *f, const uint32_t *a)
     if (!nf) {
         return NC_STATUS_INVALID_HANDLE;
     }
+    g_hdd_gen++;
     const uint8_t *in = nc_vm_host(k->vm, a[2]);
     uint64_t v;
     uint32_t st = NC_STATUS_SUCCESS;
@@ -2514,7 +3073,7 @@ static uint64_t NtSetInformationFile(NcKernel *k, NcFrame *f, const uint32_t *a)
         const char *rel;
         int dev, exists = -1;
         if (nf->kind != F_HOST || !resolve_name(k, nc_rd32(in + 4), name, sizeof(name)) ||
-            !canon(name, path, sizeof(path)) || (dev = device_of(path, &rel)) < 0 ||
+            !canon(name, path, sizeof(path)) || (dev = device_of(path, &rel)) < 1 ||
             (exists = host_path(dev, rel, host, sizeof(host))) < 0) {
             st = exists < 0 && nf->kind == F_HOST ? STATUS_OBJECT_PATH_NOT_FOUND : STATUS_ACCESS_DENIED;
         } else if (exists && !in[0]) {
@@ -2567,26 +3126,166 @@ static int usage_add(const char *path, const struct stat *st, int type, struct F
 static uint64_t partition_used(int part, uint32_t cluster_bytes)
 {
     char dir[300];
-    snprintf(dir, sizeof(dir), "%s/Partition%d", g_hdd_root, part);
+    part_dir(part, dir, sizeof(dir));
     g_usage_bytes = 0;
     g_usage_cluster = cluster_bytes ? cluster_bytes : 16384;
     nftw(dir, usage_add, 16, FTW_PHYS);
     return g_usage_bytes;
 }
 
-/* A partition's use, from a scan of its folder at most every 2 s. */
-static uint64_t g_part_used[6], g_part_scanned_ns[6];
+/* The partitions' use, scanned by a thread of its own: every partition's as
+ * the hard disk is set (nc_io_set_hdd_root), each again once its files have
+ * changed (g_hdd_gen), at most every 2 s; a query answers at once with the
+ * last scan's, and waits only for a partition's first. A scan walks every
+ * file there (a title's saves and caches, everyone's): 230 ms over 4000 files
+ * on the title's CPU when the query made it, Test Drive's three at its start. */
+static struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv, done;
+    bool started;
+    uint32_t want;                      /* partitions to scan (bit p) */
+    uint64_t used[6], scanned_ns[6];
+    uint32_t gen[6];                    /* g_hdd_gen as the scan started */
+    uint32_t formats[6];                /* part_used_none's: a scan begun before one is stale */
+    bool valid[6];
+} g_pu = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER};
 
 static uint32_t cluster_sectors(int part);
 
+static void *part_scan_thread(void *arg)
+{
+    (void)arg;
+    pthread_mutex_lock(&g_pu.mu);
+    for (;;) {
+        while (!g_pu.want) {
+            pthread_cond_wait(&g_pu.cv, &g_pu.mu);
+        }
+        const int part = __builtin_ctz(g_pu.want);
+        g_pu.want &= ~(1u << part);
+        const uint32_t gen = __atomic_load_n(&g_hdd_gen, __ATOMIC_RELAXED);
+        const uint32_t formats = g_pu.formats[part];
+        pthread_mutex_unlock(&g_pu.mu);
+        const uint64_t used = partition_used(part, cluster_sectors(part) * 512u);
+        pthread_mutex_lock(&g_pu.mu);
+        if (formats != g_pu.formats[part]) {
+            pthread_cond_broadcast(&g_pu.done);
+            continue;                   /* formatted meanwhile: part_used_none's answer stands */
+        }
+        g_pu.used[part] = used;
+        g_pu.scanned_ns[part] = mono_ns();
+        g_pu.gen[part] = gen;
+        g_pu.valid[part] = true;
+        pthread_cond_broadcast(&g_pu.done);
+    }
+    return NULL;
+}
+
+/* (g_pu.mu held) those partitions to the scan */
+static void part_scan(uint32_t mask)
+{
+    if (!g_pu.started) {
+        pthread_t t;
+        g_pu.started = pthread_create(&t, NULL, part_scan_thread, NULL) == 0;
+        if (g_pu.started) {
+            pthread_detach(t);
+        }
+    }
+    g_pu.want |= mask;
+    pthread_cond_signal(&g_pu.cv);
+}
+
+static void part_prescan(void)
+{
+    pthread_mutex_lock(&g_pu.mu);
+    part_scan(0x3Eu);                   /* partitions 1 - 5 */
+    pthread_mutex_unlock(&g_pu.mu);
+}
+
 static uint64_t part_used(int part)
 {
-    const uint64_t now = nc_ke_now_ns();
-    if (!g_part_scanned_ns[part] || now - g_part_scanned_ns[part] > 2000000000ull) {
-        g_part_used[part] = partition_used(part, cluster_sectors(part) * 512u);
-        g_part_scanned_ns[part] = now;
+    pthread_mutex_lock(&g_pu.mu);
+    const uint32_t bit = 1u << part;
+    if (!g_pu.valid[part]) {
+        part_scan(bit);
+        while (g_pu.started && !g_pu.valid[part]) {
+            pthread_cond_wait(&g_pu.done, &g_pu.mu);
+        }
+    } else if (g_pu.gen[part] != __atomic_load_n(&g_hdd_gen, __ATOMIC_RELAXED) && !(g_pu.want & bit) &&
+               mono_ns() - g_pu.scanned_ns[part] > 2000000000ull) {
+        part_scan(bit);                 /* (the answer the last scan's meanwhile) */
     }
-    return g_part_used[part];
+    const uint64_t used = g_pu.used[part];
+    pthread_mutex_unlock(&g_pu.mu);
+    return used;
+}
+
+/* A file of size bytes deleted from a partition: its clusters off the use at
+ * once, not at a later scan's answer. A title that trims its cache until the
+ * drive reports room deletes an entry and asks again (Chase: Hollywood Stunt
+ * Driver's loop at 00081210): with the answer from before the deletes it
+ * deletes every entry, then hands the empty list's head (null) to its delete
+ * and faults. */
+static void part_used_drop(int part, uint64_t size)
+{
+    if (part < 1 || part > 5) {
+        return;
+    }
+    const uint64_t cluster = (uint64_t)cluster_sectors(part) * 512u;
+    const uint64_t bytes = cluster ? (size + cluster - 1) / cluster * cluster : size;
+    pthread_mutex_lock(&g_pu.mu);
+    if (g_pu.valid[part]) {
+        g_pu.used[part] = g_pu.used[part] > bytes ? g_pu.used[part] - bytes : 0;
+    }
+    pthread_mutex_unlock(&g_pu.mu);
+}
+
+/* A partition formatted (its folder emptied, empty_later): nothing used, as
+ * of now. The scan made as the hard disk was set saw what another title had
+ * left on that cache drive, and the answers went on with it after the format:
+ * Chase: Hollywood Stunt Driver, given the drive Halo had filled, formatted it
+ * and was told 736 MiB of its 750 were used; its loading screen's cache trim
+ * then found no entry to delete and faulted (a null read at 00081130). */
+static void part_used_none(int part)
+{
+    if (part < 1 || part > 5) {
+        return;
+    }
+    pthread_mutex_lock(&g_pu.mu);
+    g_pu.used[part] = 0;
+    g_pu.formats[part]++;
+    g_pu.gen[part] = __atomic_load_n(&g_hdd_gen, __ATOMIC_RELAXED);
+    g_pu.scanned_ns[part] = mono_ns();
+    g_pu.valid[part] = true;
+    g_pu.want &= ~(1u << part);
+    pthread_cond_broadcast(&g_pu.done);     /* a query waiting for its first scan */
+    pthread_mutex_unlock(&g_pu.mu);
+}
+
+/* Bytes the memory unit's files take, in whole 16 KB clusters (its folder
+ * holds a few saves: walked on each query). */
+static uint64_t g_mu_bytes;
+static pthread_mutex_t g_mu_walk = PTHREAD_MUTEX_INITIALIZER;
+
+static int mu_add(const char *path, const struct stat *st, int type, struct FTW *ftw)
+{
+    if (type == FTW_F) {
+        g_mu_bytes += ((uint64_t)st->st_size + 16383u) / 16384u * 16384u;
+    } else if (type == FTW_D && ftw->level > 0) {
+        g_mu_bytes += 16384u;               /* a folder's entries: a cluster of their own */
+    }
+    return 0;
+}
+
+static uint64_t mu_used(void)
+{
+    char dir[300];
+    part_dir(PART_MU, dir, sizeof(dir));
+    pthread_mutex_lock(&g_mu_walk);
+    g_mu_bytes = 0;
+    nftw(dir, mu_add, 16, FTW_PHYS);
+    const uint64_t used = g_mu_bytes;
+    pthread_mutex_unlock(&g_mu_walk);
+    return used;
 }
 
 /* Volume information of the volume a file is on; *len receives the bytes written. */
@@ -2613,11 +3312,34 @@ static uint32_t volume_info(NcKernel *k, const NcFile *nf, uint32_t cls, uint32_
             spu = 1;
             bps = 2048;
         } else {
+#ifdef XBASED_UWP
+            /* the host drive's free space caps the partition's; a drive
+             * that won't say caps nothing: GTA San Andreas, told 0 on the
+             * USB drive, saved nothing */
+            struct statvfs vfs;
+            const char *root = g_hdd_root;
+            const bool known = statvfs(root, &vfs) == 0;
+            uint64_t freeb = known ? (uint64_t)vfs.f_bavail * vfs.f_frsize : UINT64_MAX;
+#else
             struct statvfs vfs;
             uint64_t freeb = statvfs(g_hdd_root, &vfs) == 0 ? (uint64_t)vfs.f_bavail * vfs.f_frsize : 0;
+#endif
             const int part = nf->partition >= 1 && nf->partition <= 5 ? nf->partition : 1;
             spu = cluster_sectors(part);
             bps = 512;
+            if (nf->partition == PART_MU) {
+                /* the memory unit: its clusters but the root folder's free when
+                 * empty, less its files' (the dashboard tells the total less
+                 * the root's: 510 blocks, as of a unit the console formatted) */
+                const uint64_t used = mu_used() / 16384u + 1;
+                spu = 32;
+                total = MU_CLUSTERS;
+                avail = used < MU_CLUSTERS ? MU_CLUSTERS - used : 0;
+                if (freeb / 16384u < avail) {
+                    avail = freeb / 16384u;
+                }
+                goto sized;
+            }
             /* The partition's own size, less what its files hold (a title
              * filling a cache drive sees it fill). The folders themselves have
              * no limit: Riddick's file cache copies what it opens and never
@@ -2665,6 +3387,7 @@ static uint32_t volume_info(NcKernel *k, const NcFile *nf, uint32_t cls, uint32_
                        (unsigned long long)(used >> 20), (unsigned long long)(freeb >> 20));
             }
         }
+    sized:
         if (cls == 3) {
             len = 0x18;
             put64(o, total);
@@ -2683,8 +3406,9 @@ static uint32_t volume_info(NcKernel *k, const NcFile *nf, uint32_t cls, uint32_
     }
     case 4: /* FileFsDeviceInformation: DeviceType, Characteristics */
         len = 8;
-        nc_wr32(o, disc ? 0x02u : 0x07u); /* FILE_DEVICE_CD_ROM / FILE_DEVICE_DISK */
-        nc_wr32(o + 4, disc ? 0x01u : 0u); /* FILE_REMOVABLE_MEDIA */
+        /* FILE_DEVICE_CD_ROM / FILE_DEVICE_MEMORY_UNIT / FILE_DEVICE_DISK */
+        nc_wr32(o, disc ? 0x02u : nf->partition == PART_MU ? 0x3Au : 0x07u);
+        nc_wr32(o + 4, disc || nf->partition == PART_MU ? 0x01u : 0u); /* FILE_REMOVABLE_MEDIA */
         break;
     case 5: { /* FileFsAttributeInformation: Attributes, MaxComponentNameLength, NameLength, Name */
         /* The Xbox's: GDFX the game disc's (XDVDFS), FATX the hard disk's.
@@ -2757,87 +3481,126 @@ typedef struct DirEntry {
     uint64_t size;
     bool dir;
 } DirEntry;
+/* a listing's entries at most: a folder's whole listing (a disc folder up to
+ * NC_DISC_DIR_MAX holds fewer); it grows as it's read. At 2048, Super Monkey
+ * Ball Deluxe's media\stage_eu (2538 files) lost its last ones and the game's
+ * FindFirstFile("STAGE398.lz") found nothing: GCDVDEmu.cpp's Fatal Error. */
+#define LISTING_MAX (1u << 20)
+
+/* A listing holds only the entries its enumeration's mask matches: a
+ * FindFirstFile of one name listed the whole folder, a host folder with a
+ * stat per entry, and Armed and Dangerous looks each sound up twice in its
+ * cache partition (~390 files) as a level loads: 16 ms a call on Windows, the
+ * guest's CPU held, the level's first seconds at half its rate (#365). */
+typedef struct DirList {
+    DirEntry *e;
+    unsigned n, cap;
+    const char *mask;
+} DirList;
+
+static DirEntry *dir_add(DirList *l)
+{
+    if (l->n == l->cap) {
+        const unsigned c = l->cap >= LISTING_MAX / 2 ? LISTING_MAX : l->cap ? l->cap * 2 : 64;
+        DirEntry *e = c > l->cap ? realloc(l->e, c * sizeof(DirEntry)) : NULL;
+        if (!e) {
+            return NULL;
+        }
+        l->e = e;
+        l->cap = c;
+    }
+    return &l->e[l->n++];
+}
 
 /* A disc directory's entries (nc_disc_dir_each: its tree in order, then what
  * the tree doesn't reach) */
-typedef struct DiscList {
-    DirEntry *out;
-    unsigned *n, cap;
-} DiscList;
-
 static bool disc_list_entry(void *ctx, const uint8_t *e)
 {
-    DiscList *l = ctx;
-    if (*l->n >= l->cap) {
-        return true;
-    }
+    DirList *l = ctx;
     const uint8_t nlen = e[13];
-    if (nlen < sizeof(l->out->name)) {
-        DirEntry *d = &l->out[(*l->n)++];
-        memcpy(d->name, e + 14, nlen);
-        d->name[nlen] = 0;
+    char name[sizeof(l->e->name)];
+    if (nlen < sizeof(name)) {
+        memcpy(name, e + 14, nlen);
+        name[nlen] = 0;
+        if (!wildcard(l->mask, name)) {
+            return false;
+        }
+        DirEntry *d = dir_add(l);
+        if (!d) {
+            return true;
+        }
+        memcpy(d->name, name, nlen + 1u);
         d->size = nc_rd32(e + 8);
-        d->dir = e[12] & 0x10;
+        d->dir = (e[12] & 0x10) || disc_lost_folder(name, d->size, e[12]);
     }
     return false;
 }
 
 /* A mod's file or folder in a disc folder's listing (nc_disc_overlay_list):
- * a replaced file with its new size, an added one at the end. */
-typedef struct OvList {
-    DirEntry *out;
-    unsigned *n, cap;
-} OvList;
-
-static void ov_entry(void *ctx, const char *name, uint32_t size, bool is_dir)
+ * a replaced file with its new size, an added one at the end, a disc file
+ * gone (one shown under another name) out of it. */
+static void ov_entry(void *ctx, const char *name, uint32_t size, bool is_dir, bool gone)
 {
-    OvList *l = ctx;
-    for (unsigned i = 0; i < *l->n; i++) {
-        if (!strcasecmp(l->out[i].name, name)) {
-            l->out[i].size = size;
-            l->out[i].dir = is_dir;
+    DirList *l = ctx;
+    if (!wildcard(l->mask, name)) {
+        return;     /* nor was the disc's file it replaces */
+    }
+    for (unsigned i = 0; i < l->n; i++) {
+        if (!strcasecmp(l->e[i].name, name)) {
+            if (gone) {
+                memmove(&l->e[i], &l->e[i + 1], (l->n - i - 1) * sizeof(*l->e));
+                l->n--;
+                return;
+            }
+            l->e[i].size = size;
+            l->e[i].dir = is_dir;
             return;
         }
     }
-    if (*l->n < l->cap && strlen(name) < sizeof(l->out->name)) {
-        DirEntry *e = &l->out[(*l->n)++];
+    if (gone) {
+        return;
+    }
+    DirEntry *e = strlen(name) < sizeof(l->e->name) ? dir_add(l) : NULL;
+    if (e) {
         snprintf(e->name, sizeof(e->name), "%s", name);
         e->size = size;
         e->dir = is_dir;
     }
 }
 
-static unsigned list_dir(NcKernel *k, const NcFile *nf, DirEntry *out, unsigned cap)
+/* the folder's entries into l (l->e: the caller's to free) */
+static void list_dir(NcKernel *k, const NcFile *nf, DirList *l)
 {
-    unsigned n = 0;
     if (nf->kind != F_HOST) {
-        if (nf->disc.size && nf->disc.sector < NC_DISC_OVERLAY) {
+        if (nf->disc.size && nf->disc.size <= NC_DISC_DIR_MAX && nf->disc.sector < NC_DISC_OVERLAY) {
             uint8_t *dir = malloc(nf->disc.size);
             if (dir && nc_disc_read(k->disc, &nf->disc, 0, dir, nf->disc.size)) {
-                DiscList l = {out, &n, cap};
-                nc_disc_dir_each(dir, nf->disc.size, disc_list_entry, &l);
+                nc_disc_dir_each(dir, nf->disc.size, disc_list_entry, l);
             }
             free(dir);
         }
         const char *rel;
         if (k->disc->ov && device_of(nf->path, &rel) == -1) {
-            OvList l = {out, &n, cap};
-            nc_disc_overlay_list(k->disc, rel, ov_entry, &l);
+            nc_disc_overlay_list(k->disc, rel, ov_entry, l);
         }
-        return n;
+        return;
     }
     DIR *d = opendir(nf->host);
     struct dirent *de;
-    while (d && n < cap && (de = readdir(d))) {
+    while (d && (de = readdir(d))) {
         char guest[512];
         name_from_host(de->d_name, guest, sizeof(guest));
-        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..") || strlen(guest) >= sizeof(out->name)) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..") || strlen(guest) >= sizeof(l->e->name) ||
+            !wildcard(l->mask, guest)) {
             continue;
         }
         char p[600];
         struct stat st;
         snprintf(p, sizeof(p), "%s/%s", nf->host, de->d_name);
-        DirEntry *e = &out[n++];
+        DirEntry *e = dir_add(l);
+        if (!e) {
+            break;
+        }
         snprintf(e->name, sizeof(e->name), "%s", guest);
         e->dir = stat(p, &st) == 0 && S_ISDIR(st.st_mode);
         e->size = e->dir ? 0 : (uint64_t)st.st_size;
@@ -2845,7 +3608,6 @@ static unsigned list_dir(NcKernel *k, const NcFile *nf, DirEntry *out, unsigned 
     if (d) {
         closedir(d);
     }
-    return n;
 }
 
 /* NtQueryDirectoryFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, FileInformation,
@@ -2879,16 +3641,13 @@ static uint64_t NtQueryDirectoryFile(NcKernel *k, NcFrame *f, const uint32_t *a)
     }
     if ((a[9] & 0xff) || strcmp(mask, nf->mask) != 0 || !nf->listing) {
         /* A new enumeration lists the directory once (NcFile.listing). */
-        static DirEntry scratch[2048];
         nf->dir_next = 0;
         snprintf(nf->mask, sizeof(nf->mask), "%s", mask);
-        const unsigned count = list_dir(k, nf, scratch, 2048);
+        DirList l = {NULL, 0, 0, nf->mask};
+        list_dir(k, nf, &l);
         free(nf->listing);
-        nf->listing = malloc((count ? count : 1) * sizeof(DirEntry));
-        nf->nlisting = nf->listing ? count : 0;
-        if (nf->listing) {
-            memcpy(nf->listing, scratch, count * sizeof(DirEntry));
-        }
+        nf->listing = l.e ? l.e : malloc(sizeof(DirEntry));
+        nf->nlisting = nf->listing ? l.n : 0;
     }
     const DirEntry *entries = nf->listing;
     const unsigned n = nf->nlisting;
@@ -2951,6 +3710,7 @@ static uint64_t NtQueryFullAttributesFile(NcKernel *k, NcFrame *f, const uint32_
 /* NtDeleteFile(ObjectAttributes) */
 static uint64_t NtDeleteFile(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
+    g_hdd_gen++;
     char name[512], path[512], host[512];
     ansi(k, nc_vm_rd32(k->vm, a[0] + 4), name, sizeof(name));
     if (!resolve_name(k, nc_vm_rd32(k->vm, a[0]), name, sizeof(name))) {
@@ -2958,9 +3718,9 @@ static uint64_t NtDeleteFile(NcKernel *k, NcFrame *f, const uint32_t *a)
     }
     const char *rel;
     int dev;
-    if (!canon(name, path, sizeof(path)) || (dev = device_of(path, &rel)) < 0) {
+    if (!canon(name, path, sizeof(path)) || (dev = device_of(path, &rel)) < 1) {
         nc_log("xbased-native-io", "delete %s: no such drive", name);
-        return STATUS_ACCESS_DENIED;
+        return STATUS_ACCESS_DENIED;    /* the disc, the raw disk: no file system to delete in */
     }
     if (host_path(dev, rel, host, sizeof(host)) != 1) {
         return STATUS_OBJECT_NAME_NOT_FOUND;
@@ -2975,6 +3735,9 @@ static uint64_t NtDeleteFile(NcKernel *k, NcFrame *f, const uint32_t *a)
         return NC_STATUS_SUCCESS;
     }
     const uint32_t r = (dir ? rmdir(host) : unlink(host)) == 0 ? NC_STATUS_SUCCESS : STATUS_ACCESS_DENIED;
+    if (r == NC_STATUS_SUCCESS && !dir) {
+        part_used_drop(dev, (uint64_t)st.st_size);
+    }
     nc_log("xbased-native-io", "delete %s: %s (from %08x)", path, r == NC_STATUS_SUCCESS ? "done" : strerror(errno),
            nc_vm_rd32(k->vm, nc_frame_gpr(f, NC_ESP)));
     return r;
@@ -2998,6 +3761,26 @@ static uint64_t NtFlushBuffersFile(NcKernel *k, NcFrame *f, const uint32_t *a)
 static uint32_t disk_ioctl(const NcFile *nf, uint32_t code, uint8_t *out, uint32_t out_len, uint32_t *status)
 {
     const int part = nf->partition;
+    if (part == PART_MU) {
+        /* the memory unit: 16384 sectors, one partition of all of them */
+        if (code == IOCTL_DISK_GET_DRIVE_GEOMETRY && out_len >= 24) {
+            put64(out, MU_BYTES / 512);
+            nc_wr32(out + 8, 11); /* RemovableMedia */
+            nc_wr32(out + 12, 1);
+            nc_wr32(out + 16, 1);
+            nc_wr32(out + 20, 512);
+            return 24;
+        }
+        if (code == IOCTL_DISK_GET_PARTITION_INFO && out_len >= 32) {
+            memset(out, 0, 32);
+            put64(out + 8, MU_BYTES);
+            out[26] = 1;
+            return 32;
+        }
+        *status = code == IOCTL_DISK_GET_DRIVE_GEOMETRY || code == IOCTL_DISK_GET_PARTITION_INFO
+                      ? STATUS_BUFFER_TOO_SMALL : STATUS_INVALID_DEVICE_REQUEST;
+        return 0;
+    }
     if (part < 0 || part > 5) {
         *status = STATUS_INVALID_DEVICE_REQUEST;
         return 0;
@@ -3077,6 +3860,40 @@ static void scsi_pass_through(NcKernel *k, uint32_t sptd, uint32_t len)
 #define FSCTL_UNLOCK_VOLUME   0x0009001Cu
 #define FSCTL_DISMOUNT_VOLUME 0x00090020u
 
+/* A memory unit's metadata: its superblock past the fixed fields (FATX's
+ * volume metadata: the unit's name at 16, 32 UTF-16 characters, then the
+ * online data), read for XMUNameFromDriveLetter (+16, 64 bytes) and written
+ * as the dashboard names it. In: FSCTL_VOLUME_METADATA {ByteOffset,
+ * TransferLength, TransferBuffer}, the offset in the superblock. Kept with
+ * the unit's other raw sectors (raw_io), the superblock written whole. */
+#define FSCTL_READ_VOLUME_METADATA  0x0009411Cu
+#define FSCTL_WRITE_VOLUME_METADATA 0x00098120u
+#define MU_META_AT 16u      /* the fixed fields before it: signature, id, cluster size, root */
+
+static uint32_t mu_metadata(NcKernel *k, uint32_t in, uint32_t in_len, bool write)
+{
+    if (in_len < 12) {
+        return 0xC000000Du;             /* STATUS_INVALID_PARAMETER */
+    }
+    const uint32_t off = nc_vm_rd32(k->vm, in), len = nc_vm_rd32(k->vm, in + 4), va = nc_vm_rd32(k->vm, in + 8);
+    if (off < MU_META_AT || off > 4096 || len > 4096 - off || !va) {
+        return 0xC000000Du;
+    }
+    uint8_t sb[4096];
+    raw_io(PART_MU, 0, sb, sizeof(sb), false);
+    if (memcmp(sb, "FATX", 4)) {
+        mu_head(0, sb, sizeof(sb));     /* (none kept yet: the first format's) */
+    }
+    if (write) {
+        memcpy(sb + off, nc_vm_host(k->vm, va), len);
+        raw_io(PART_MU, 0, sb, sizeof(sb), true);
+    } else {
+        nc_vm_will_write(va, len);
+        memcpy(nc_vm_host(k->vm, va), sb + off, len);
+    }
+    return NC_STATUS_SUCCESS;
+}
+
 /* NtFsControlFile / NtDeviceIoControlFile(FileHandle, Event, ApcRoutine, ApcContext,
  *   IoStatusBlock, ControlCode, InputBuffer, InputBufferLength, OutputBuffer, OutputBufferLength).
  * A code not known here fails as the kernel's own does (zeros and success let a
@@ -3091,6 +3908,9 @@ static uint64_t NtControlFile(NcKernel *k, NcFrame *f, const uint32_t *a)
         info = disk_ioctl(nf, a[5], a[8] ? nc_vm_host(k->vm, a[8]) : NULL, a[8] ? a[9] : 0, &status);
     } else if (a[5] == IOCTL_SCSI_PASS_THROUGH_DIRECT) {
         scsi_pass_through(k, a[6], a[7]);
+    } else if (nf && nf->partition == PART_MU &&
+               (a[5] == FSCTL_READ_VOLUME_METADATA || a[5] == FSCTL_WRITE_VOLUME_METADATA)) {
+        status = mu_metadata(k, a[6], a[7], a[5] == FSCTL_WRITE_VOLUME_METADATA);
     } else if (a[5] != FSCTL_LOCK_VOLUME && a[5] != FSCTL_UNLOCK_VOLUME && a[5] != FSCTL_DISMOUNT_VOLUME) {
         static uint32_t told[16];
         unsigned i = 0;
@@ -3326,6 +4146,12 @@ void nc_io_register(NcKernel *k)
         g_trace_io = getenv("NC_TRACE_IO") != NULL;
         link_set("\\??\\D:", "\\Device\\CdRom0");
         link_set("\\??\\CdRom0:", "\\Device\\CdRom0");     /* the kernel's own, as on the Xbox (the dashboard's) */
+        if (nc_chihiro_on()) {
+            /* a Chihiro's media board: its file system (the game's folder) and
+             * its communication area */
+            link_set("\\??\\mbfs:", "\\Device\\CdRom0");
+            link_set("\\??\\mbcom:", MBCOM_DEVICE);
+        }
     }
     nc_kernel_impl(k, "ExReadWriteRefurbInfo", ExReadWriteRefurbInfo);
     nc_kernel_impl(k, "IoDismountVolumeByName", IoDismountVolumeByName);
@@ -3393,7 +4219,7 @@ const char *nc_io_state_drain(NcKernel *k, uint64_t timeout_ns)
      * (E:\CACHE aside: Live's cache, written once and held open all the run) */
     for (unsigned i = 0; i < MAX_FILES; i++) {
         const NcFile *nf = &g_files[i];
-        if (nf->used && nf->kind == F_HOST && nf->partition == 1 && nf->wrote &&
+        if (nf->used && nf->kind == F_HOST && (nf->partition == 1 || nf->partition == PART_MU) && nf->wrote &&
             !strstr(nf->path, "\\partition1\\CACHE\\") && !strstr(nf->path, "\\Partition1\\CACHE\\")) {
             nc_log("xbased-native-state", "%s is being written", nf->path);
             return "the game is writing its save; try again in a moment";
@@ -3481,6 +4307,36 @@ static bool host_from_state(char *p, size_t cap)
     return true;
 }
 
+/* A state is a file that may come from anywhere, and the host paths of the
+ * files it has open are opened for reading and writing as it is loaded
+ * (and deleted at their close, if it says so) for code the same state
+ * brings: one made for it could reach any file of the user's. A path it
+ * names has to be inside this run's hdd folder, with no ".." on the way. */
+static bool host_inside_hdd(const char *p)
+{
+    if (!p[0]) {
+        return true;
+    }
+    const size_t n = strlen(g_hdd_root);
+    if (strncmp(p, g_hdd_root, n) || !is_sep(p[n])) {
+        return false;
+    }
+    for (const char *c = p + n; *c;) {
+        while (is_sep(*c)) {
+            c++;
+        }
+        const char *e = c;
+        while (*e && !is_sep(*e)) {
+            e++;
+        }
+        if (e - c == 2 && c[0] == '.' && c[1] == '.') {
+            return false;
+        }
+        c = e;
+    }
+    return true;
+}
+
 bool nc_file_state_save(NcBuf *b)
 {
     NcFileState st = {0};
@@ -3537,6 +4393,11 @@ bool nc_file_state_load(NcRd *r, unsigned v)
         nf->path[sizeof(nf->path) - 1] = nf->host[sizeof(nf->host) - 1] = 0;
         nf->mask[sizeof(nf->mask) - 1] = nf->old_path[sizeof(nf->old_path) - 1] = 0;
         nf->listing = NULL;
+        if (nf->nlisting > LISTING_MAX) {
+            nf->nlisting = 0;           /* longer than a listing gets: a damaged state */
+            ok = false;
+            break;
+        }
         if (nf->nlisting) {
             nf->listing = calloc(nf->nlisting, sizeof(DirEntry));
             if (!nf->listing) {
@@ -3548,6 +4409,12 @@ bool nc_file_state_load(NcRd *r, unsigned v)
         nf->fd = -1;
         if (!host_from_state(nf->host, sizeof(nf->host)) || !host_from_state(nf->old_path, sizeof(nf->old_path))) {
             nc_state_fail("the hdd folder's path is too long for %s", nf->path);
+            ok = false;
+            break;
+        }
+        if (!host_inside_hdd(nf->host) || !host_inside_hdd(nf->old_path)) {
+            nc_log("xbased-native-state", "%s: its file %s is outside the hard disk folder", nf->path, nf->host);
+            nc_state_fail("the state names a file outside the hard disk folder (%s)", nf->path);
             ok = false;
             break;
         }
@@ -3568,7 +4435,7 @@ bool nc_file_state_load(NcRd *r, unsigned v)
                 }
             }
             errno = err;
-            if (nf->fd < 0 && errno == ENOENT && nf->partition >= 3 && v < 2) {
+            if (nf->fd < 0 && errno == ENOENT && nf->partition >= 3 && nf->partition <= 5 && v < 2) {
                 /* not on the drive as saved (CACHE, restored first): deleted
                  * with this handle open, in a state from before deletes waited
                  * for the last close (NcFile.del). Its bytes weren't kept:
@@ -3584,7 +4451,7 @@ bool nc_file_state_load(NcRd *r, unsigned v)
             if (nf->fd < 0) {
                 nc_log("xbased-native-state", "%s (%s) can't be opened again: %s", nf->path, nf->host,
                        strerror(errno));
-                if (nf->partition >= 3) {
+                if (nf->partition >= 3 && nf->partition <= 5) {
                     nc_state_fail("the game's cache file %s is gone: another game has used its cache drive "
                                   "since this state was saved", nf->path);
                 } else {

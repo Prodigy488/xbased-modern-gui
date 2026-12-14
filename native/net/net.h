@@ -26,7 +26,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Sockets: descriptors on Android, Winsock SOCKETs on Windows (their own
+/* Sockets: descriptors on Linux, Winsock SOCKETs on Windows (their own
  * close, errors and non-blocking switch). */
 #ifdef _WIN32
 /* compat/win (nc_win_net.h, without Winsock's names here: SOCKET is an
@@ -74,6 +74,10 @@ NcNetMode nc_net_mode(void);
 void nc_net_start(void);
 /* Whether the NIC's link is up (a backend running). */
 bool nc_net_link(void);
+/* The process ending (the app's exit and a run started again end it with
+ * neither atexit's handlers nor the network thread's last turn): the backend
+ * says goodbye to the far end, once. */
+void nc_net_stop(void);
 
 /* The NIC: a frame to send (copied; dropped when the queue is full). */
 void nc_net_send(const uint8_t *frame, size_t len);
@@ -89,12 +93,6 @@ size_t nc_net_peek(void);
 /* The NIC's thread waits for a received frame, at most timeout_ns. */
 void nc_net_wait_rx(uint64_t timeout_ns);
 
-/* A console with this one's MAC (its EEPROM a copy of this one's, the app's
- * hard disk copied from device to device), heard at ip (network order): the
- * two can't see each other. nc_net_take_twin, for the app: its address, once
- * each console; false when no new one. */
-void nc_net_twin(uint32_t ip);
-bool nc_net_take_twin(char *addr, size_t len);
 
 /* ---- backends (native/net/nat.c, lan.c) ---- */
 
@@ -109,6 +107,8 @@ typedef struct NcNetBackend {
     int (*fill)(struct pollfd *fds, int max, int *timeout_ms);
     /* after the poll (the same descriptors, their revents) */
     void (*poll)(struct pollfd *fds, int n);
+    /* the process ending, on its thread (nc_net_stop; NULL: nothing to say) */
+    void (*stop)(void);
 } NcNetBackend;
 
 extern const NcNetBackend nc_net_nat, nc_net_lan, nc_net_kai;

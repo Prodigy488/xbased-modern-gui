@@ -10,6 +10,10 @@
 #include "native/app/ui/library.h"
 #include "native/app/ui/config.h"
 #include "native/app/ui/ui.h"
+#include "native/core/fold_image.h"
+#include "native/arcade/fatx.h"
+#include "native/arcade/gdrom.h"
+#include "native/arcade/pic.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -35,6 +39,7 @@ struct ScanArgs;
 
 static struct {
     SDL_Mutex *mu;
+    SDL_Mutex *names_mu;            /* names_load's: the fetch thread's and the picker's */
     LibGame *games[MAX_GAMES];      /* every entry, by title */
     int n;
     LibGame *by_path[HASH_SIZE];    /* the same, by file */
@@ -64,7 +69,11 @@ static char *tok(char **s, const char *delim)
 static void covers_dir(char *out, size_t n)
 {
     snprintf(out, n, "%scovers", cfg_data_dir());
+#ifdef XBASED_UWP
+    cfg_make_dir(out);
+#else
     SDL_CreateDirectory(out);
+#endif
 }
 
 static bool is_image_name(const char *name)
@@ -74,6 +83,22 @@ static bool is_image_name(const char *name)
                    !SDL_strcasecmp(dot, ".chd"));
 }
 
+/* a GD-ROM's list of its tracks (a Chihiro game's, native/arcade): a small
+ * file, its tracks beside it */
+static bool is_list_name(const char *name)
+{
+    const char *dot = strrchr(name, '.');
+    return dot && (!SDL_strcasecmp(dot, ".cue") || !SDL_strcasecmp(dot, ".gdi"));
+}
+
+/* An extracted game's folder: a default.xbe in it (#214), any spelling (#594) */
+static bool is_game_folder(const char *dir)
+{
+    char p[1200];
+    SDL_PathInfo pi;
+    return SDL_GetPathInfo(dir, &pi) && pi.type == SDL_PATHTYPE_DIRECTORY && nc_fold_xbe_path(dir, p, sizeof(p));
+}
+
 static void icon_path(const XdGame *g, char *out, size_t n)
 {
     char d[1100];
@@ -81,36 +106,114 @@ static void icon_path(const XdGame *g, char *out, size_t n)
     snprintf(out, n, "%s/%s.icon.png", d, g->key);
 }
 
-static void cover_path(const XdGame *g, char *out, size_t n)
+/* covers/<key>.png: the cover of a title ID and version (an entry's own,
+ * own_path's, before it where it has one) */
+static void key_cover_path(const XdGame *g, char *out, size_t n)
 {
     char d[1100];
     covers_dir(d, sizeof(d));
     snprintf(out, n, "%s/%s.png", d, g->key);
 }
 
+/* covers/<key>.none: the cover taken off by hand, none fetched for it again */
+static void key_none_path(const XdGame *g, char *out, size_t n)
+{
+    char d[1100];
+    covers_dir(d, sizeof(d));
+    snprintf(out, n, "%s/%s.none", d, g->key);
+}
+
+static bool key_cover_none(const XdGame *g)
+{
+    char p[1200];
+    key_none_path(g, p, sizeof(p));
+    return SDL_GetPathInfo(p, NULL);
+}
+
 /* ------------------------------------------------------------ the user's */
 
-/* custom.txt: a line a game the user changed, its key, 1 if hidden (else
- * 0), its name ("" for the disc's), then 1 if a favorite and when it was
- * last played (a time_t; both left out by older versions) */
+/* playtime.txt: a line a game the user changed, its key, 1 if hidden (else
+ * 0), its name ("" for the disc's), then 1 if a favorite, when it was last
+ * played (a time_t), how long it has been played in all (seconds) and its
+ * place in the user's own order (0 none; these left out by older versions,
+ * which read the line's first fields only) */
 typedef struct {
-    char key[40];
+    char key[48];       /* user_key's */
     bool hidden, fav;
     char name[128];
-    int64_t played;
+    int64_t played, playtime;
+    int order;
 } Custom;
 
 static Custom *g_custom;
 static int g_ncustom;
 static bool g_custom_loaded, g_custom_broken, g_show_hidden = true;   /* the Games screen sets it while it draws */
 
+/* <data>/playtime.txt, beside xbased.ini where it's found and backed up with
+ * the settings (#587); before it, covers/custom.txt, a folder of art that
+ * looks fine to empty: moved over the first time */
 static void custom_path(char *out, size_t n)
 {
-    char d[1100];
-    covers_dir(d, sizeof(d));
-    snprintf(out, n, "%s/custom.txt", d);
+    snprintf(out, n, "%splaytime.txt", cfg_data_dir());
+    static bool moved;
+    if (!moved) {
+        moved = true;
+        char d[1100], old[1200];
+        covers_dir(d, sizeof(d));
+        snprintf(old, sizeof(old), "%s/custom.txt", d);
+        if (!SDL_GetPathInfo(out, NULL) && SDL_GetPathInfo(old, NULL) && rename(old, out) != 0) {
+            snprintf(out, n, "%s", old);    /* not moved (another drive's folder?): the old one still */
+            moved = false;
+        }
+    }
 }
 
+#ifdef XBASED_UWP
+/* The next line of a text read whole (its end made 0), NULL past the last */
+static char *next_line(char **s)
+{
+    char *l = *s;
+    if (!l || !*l) {
+        return NULL;
+    }
+    char *nl = strchr(l, '\n');
+    *s = nl ? nl + 1 : NULL;
+    if (nl) {
+        *nl = 0;
+    }
+    l[strcspn(l, "\r")] = 0;
+    return l;
+}
+
+/* playtime.txt read, no lock held (a file on the Xbox's USB drive takes a
+ * quarter second to open: not with the screen waiting for L.mu) */
+typedef struct {
+    Custom *v;
+    int n;
+    bool broken;
+} CustomRead;
+
+static CustomRead custom_read(void)
+{
+    CustomRead r = {calloc(MAX_GAMES, sizeof(Custom)), 0, false};
+    char p[1200];
+    custom_path(p, sizeof(p));
+    char *text = SDL_LoadFile(p, NULL);
+    if (!text || !r.v) {
+        /* there but not readable (in use, say): left alone, not written over */
+        r.broken = !r.v || (!text && SDL_GetPathInfo(p, NULL));
+        SDL_free(text);
+        return r;
+    }
+    char *s = text;
+    for (char *line; r.n < MAX_GAMES && (line = next_line(&s));) {
+        char *f = line, *key = tok(&f, "\t"), *hid = tok(&f, "\t"), *name = tok(&f, "\t");
+        char *fav = tok(&f, "\t"), *played = tok(&f, "\t"), *playtime = tok(&f, "\t"), *order = tok(&f, "\t");
+        if (!key || !*key || !hid) {
+            continue;
+        }
+        Custom *c = &r.v[r.n++];
+#else
 /* L.mu held */
 static void custom_load(void)
 {
@@ -134,21 +237,145 @@ static void custom_load(void)
     while (g_ncustom < MAX_GAMES && fgets(line, sizeof(line), f)) {
         line[strcspn(line, "\r\n")] = 0;
         char *s = line, *key = tok(&s, "\t"), *hid = tok(&s, "\t"), *name = tok(&s, "\t");
-        char *fav = tok(&s, "\t"), *played = tok(&s, "\t");
+        char *fav = tok(&s, "\t"), *played = tok(&s, "\t"), *playtime = tok(&s, "\t"), *order = tok(&s, "\t");
         if (!key || !*key || !hid) {
             continue;
         }
         Custom *c = &g_custom[g_ncustom++];
+#endif
         snprintf(c->key, sizeof(c->key), "%s", key);
         c->hidden = *hid == '1';
         snprintf(c->name, sizeof(c->name), "%s", name ? name : "");
         c->fav = fav && *fav == '1';
         c->played = played ? strtoll(played, NULL, 10) : 0;
+        c->playtime = playtime ? strtoll(playtime, NULL, 10) : 0;
+        c->order = order ? atoi(order) : 0;
     }
+#ifdef XBASED_UWP
+    SDL_free(text);
+    return r;
+}
+
+/* L.mu held: r (custom_read's) the user's, if they weren't yet */
+static void custom_take(CustomRead *r)
+{
+    if (!g_custom_loaded) {
+        g_custom_loaded = true;
+        g_custom = r->v;
+        g_ncustom = r->n;
+        g_custom_broken = r->broken;
+        r->v = NULL;
+    }
+    free(r->v);
+    r->v = NULL;
+}
+
+/* L.mu held */
+static void custom_load(void)
+{
+    if (!g_custom_loaded) {
+        CustomRead r = custom_read();
+        custom_take(&r);
+    }
+}
+
+static Custom *custom_of(const char *key, bool want);
+
+/* playtime.txt as text whole, then in the old one's place: a crash halfway
+ * keeps the old */
+static void custom_write(const char *t, size_t n)
+{
+    char p[1200], tmp[1210];
+    custom_path(p, sizeof(p));
+    snprintf(tmp, sizeof(tmp), "%s.new", p);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) {
+        return;
+    }
+    const bool put = fwrite(t, 1, n, f) == n;
+    if (fclose(f) == 0 && put) {
+        remove(p);
+        rename(tmp, p);
+    } else {
+        remove(tmp);
+    }
+}
+
+#ifdef XBASED_UWP
+/* The Xbox: playtime.txt written on a thread of its own (a file on the USB
+ * drive is the broker's quarter second a step and a save is four: the
+ * dashboard stood still 1.4 s as it counted a game's time played, the
+ * library's lock held). The newest text alone is written; lib_save_wait
+ * waits for it before the app ends or restarts. */
+static struct {
+    SDL_Mutex *mu;
+    SDL_Condition *cv;
+    SDL_Thread *th;
+    char *text;         /* the newest, not written yet (NULL none) */
+    size_t len;
+    bool busy;          /* one being written */
+} CW;
+
+static int SDLCALL custom_writer(void *arg)
+{
+    (void)arg;
+    SDL_LockMutex(CW.mu);
+    for (;;) {
+        while (!CW.text) {
+            SDL_WaitCondition(CW.cv, CW.mu);
+        }
+        char *t = CW.text;
+        const size_t n = CW.len;
+        CW.text = NULL;
+        CW.busy = true;
+        SDL_UnlockMutex(CW.mu);
+        custom_write(t, n);
+        free(t);
+        SDL_LockMutex(CW.mu);
+        CW.busy = false;
+        SDL_BroadcastCondition(CW.cv);
+    }
+    return 0;
+}
+
+/* L.mu held: t (allocated, taken) to the writer; false if it has none */
+static bool custom_behind(char *t, size_t n)
+{
+    if (!CW.th) {
+        CW.mu = CW.mu ? CW.mu : SDL_CreateMutex();
+        CW.cv = CW.cv ? CW.cv : SDL_CreateCondition();
+        CW.th = CW.mu && CW.cv ? SDL_CreateThread(custom_writer, "lib.custom", NULL) : NULL;
+    }
+    if (!CW.th) {
+        return false;
+    }
+    SDL_LockMutex(CW.mu);
+    free(CW.text);          /* (an older one not written yet: this one has it all) */
+    CW.text = t;
+    CW.len = n;
+    SDL_SignalCondition(CW.cv);
+    SDL_UnlockMutex(CW.mu);
+    return true;
+}
+
+void lib_save_wait(void)
+{
+    if (!CW.th) {
+        return;
+    }
+    SDL_LockMutex(CW.mu);
+    while (CW.text || CW.busy) {
+        SDL_WaitCondition(CW.cv, CW.mu);
+    }
+    SDL_UnlockMutex(CW.mu);
+}
+#endif
+#else
     fclose(f);
 }
 
 static Custom *custom_of(const char *key, bool want);
+#endif
 
 /* L.mu held */
 static void custom_save(void)
@@ -156,11 +383,17 @@ static void custom_save(void)
     if (g_custom_broken) {
         return;
     }
+#ifdef XBASED_UWP
+    size_t cap = 4096, n = 0;
+    char *t = malloc(cap);
+    if (!t) {
+#else
     char p[1200], tmp[1210];
     custom_path(p, sizeof(p));
     snprintf(tmp, sizeof(tmp), "%s.new", p);
     FILE *f = fopen(tmp, "wb");
     if (!f) {
+#endif
         return;
     }
     for (int i = 0; i < g_ncustom; i++) {
@@ -172,9 +405,39 @@ static void custom_save(void)
             *hash = 0;
         }
         /* a game's own line kept while an id line it overrides is there */
-        if (c->hidden || c->name[0] || c->fav || c->played || (hash && custom_of(base, false))) {
-            fprintf(f, "%s\t%d\t%s\t%d\t%lld\n", c->key, c->hidden ? 1 : 0, c->name, c->fav ? 1 : 0,
-                    (long long)c->played);
+        if (c->hidden || c->name[0] || c->fav || c->played || c->playtime || c->order ||
+            (hash && custom_of(base, false))) {
+#ifdef XBASED_UWP
+            char line[400];
+            const int l = snprintf(line, sizeof(line), "%s\t%d\t%s\t%d\t%lld\t%lld\t%d\n", c->key,
+                                   c->hidden ? 1 : 0, c->name, c->fav ? 1 : 0, (long long)c->played,
+                                   (long long)c->playtime, c->order);
+            if (l <= 0 || (size_t)l >= sizeof(line)) {
+                continue;
+            }
+            if (n + (size_t)l > cap) {
+                char *m = realloc(t, cap * 2 + (size_t)l);
+                if (!m) {
+                    free(t);
+                    return;
+                }
+                t = m;
+                cap = cap * 2 + (size_t)l;
+            }
+            memcpy(t + n, line, (size_t)l);
+            n += (size_t)l;
+        }
+    }
+#ifdef XBASED_UWP
+    if (custom_behind(t, n)) {
+        return;
+    }
+#endif
+    custom_write(t, n);
+    free(t);
+#else
+            fprintf(f, "%s\t%d\t%s\t%d\t%lld\t%lld\t%d\n", c->key, c->hidden ? 1 : 0, c->name, c->fav ? 1 : 0,
+                    (long long)c->played, (long long)c->playtime, c->order);
         }
     }
     /* whole, then in the old one's place: a crash halfway keeps the old */
@@ -184,6 +447,7 @@ static void custom_save(void)
     } else {
         remove(tmp);
     }
+#endif
 }
 
 /* L.mu held: the user's for key (made if want) */
@@ -213,34 +477,141 @@ static const char *cert_title(const LibGame *g)
 /* The user's key for g: its title id and version, and its disc's name
  * hashed. Prototypes, homebrew and modded discs often share a title id and
  * version with another game (He-Man with an Aliens vs Predator homebrew):
- * keyed by the id alone, hiding one hid both. An older custom.txt's line
+ * keyed by the id alone, hiding one hid both. An older file's line
  * (the id and version alone) still applies to a game with none of its own,
  * and is where a new line starts from. */
-static void user_key(const LibGame *g, char *out, size_t n)
+static void user_key(const LibGame *g, char *out, size_t n, bool disc)
 {
     uint32_t h = 2166136261u;
     for (const unsigned char *t = (const unsigned char *)cert_title(g); *t; t++) {
         h = (h ^ (uint32_t)SDL_tolower(*t)) * 16777619u;
     }
-    snprintf(out, n, "%s#%08x", g->g.key, h);
+    if (disc && g->g.disc_sig) {
+        snprintf(out, n, "%s#%08x#%08x", g->g.key, h, g->g.disc_sig);   /* a modified disc its own */
+    } else {
+        snprintf(out, n, "%s#%08x", g->g.key, h);
+    }
+}
+
+/* ------------------------------------------------------------ an entry's own cover
+ * Entries that share a title ID and version (a modified disc beside the
+ * game's, homebrews with no ID) shared covers/<key>.png: a cover chosen for
+ * one was every one's (#671). A cover chosen or taken off for an entry that
+ * shares its key is its own, covers/<user key>.png or .none (its disc's
+ * name and signature, as its name and hiding are), and stays its own; an
+ * entry with none of its own shows the key's, as before. Box art fetched
+ * goes to the key's still (its name finds it, not the entry). */
+
+static void own_path(const LibGame *g, const char *ext, char *out, size_t n)
+{
+    char d[1100], k[48];
+    covers_dir(d, sizeof(d));
+    user_key(g, k, sizeof(k), true);
+    snprintf(out, n, "%s/%s%s", d, k, ext);
+}
+
+/* g has a cover of its own, or had it taken off (any thread: looked at) */
+static bool own_on_disk(const LibGame *g)
+{
+    char p[1200];
+    own_path(g, ".png", p, sizeof(p));
+    if (SDL_GetPathInfo(p, NULL)) {
+        return true;
+    }
+    own_path(g, ".none", p, sizeof(p));
+    return SDL_GetPathInfo(p, NULL);
+}
+
+/* The UI's thread: the same, looked at once (g->own_cover) */
+static bool own_cover(const LibGame *g)
+{
+    LibGame *m = (LibGame *)g;      /* (the answer kept) */
+    if (!m->own_cover) {
+        m->own_cover = own_on_disk(g) ? 2 : 1;
+    }
+    return m->own_cover == 2;
+}
+
+/* g's cover, its own or the key's */
+static void cover_path(const LibGame *g, char *out, size_t n)
+{
+    if (own_cover(g)) {
+        own_path(g, ".png", out, n);
+    } else {
+        key_cover_path(&g->g, out, n);
+    }
+}
+
+static void none_path(const LibGame *g, char *out, size_t n)
+{
+    if (own_cover(g)) {
+        own_path(g, ".none", out, n);
+    } else {
+        key_none_path(&g->g, out, n);
+    }
+}
+
+static bool cover_none(const LibGame *g)
+{
+    if (!own_cover(g)) {
+        return key_cover_none(&g->g);
+    }
+    char p[1200];
+    own_path(g, ".none", p, sizeof(p));
+    return SDL_GetPathInfo(p, NULL);
+}
+
+/* The UI's thread: a cover chosen or taken off for g is its own from now
+ * on (true), or the key's: its own already, or another entry of the
+ * library has g's key and not its disc */
+static bool own_next(const LibGame *g)
+{
+    if (own_cover(g)) {
+        return true;
+    }
+    if (!L.mu) {
+        return false;
+    }
+    char k[48], k2[48];
+    user_key(g, k, sizeof(k), true);
+    bool shared = false;
+    SDL_LockMutex(L.mu);
+    for (int i = 0; i < L.n && !shared; i++) {
+        const LibGame *e = L.games[i];
+        if (e != g && !e->gone && !e->dup && !strcmp(e->g.key, g->g.key)) {
+            user_key(e, k2, sizeof(k2), true);
+            shared = strcmp(k, k2) != 0;
+        }
+    }
+    SDL_UnlockMutex(L.mu);
+    return shared;
 }
 
 /* L.mu held: the user's for g (made if want, from the id's own line) */
 static Custom *custom_get(const LibGame *g, bool want)
 {
-    char k[40];
-    user_key(g, k, sizeof(k));
+    char k[48], k2[48];
+    user_key(g, k, sizeof(k), true);
+    user_key(g, k2, sizeof(k2), false);
     Custom *c = custom_of(k, false);
     if (c || !want) {
+        if (!c) {
+            c = custom_of(k2, false);   /* a line from before the disc's signature */
+        }
         return c ? c : custom_of(g->g.key, false);
     }
-    const Custom *old = custom_of(g->g.key, false);
+    const Custom *old = custom_of(k2, false);
+    if (!old) {
+        old = custom_of(g->g.key, false);
+    }
     Custom from = old ? *old : (Custom){0};
     c = custom_of(k, true);
     if (c) {
         c->hidden = from.hidden;
         c->fav = from.fav;
         c->played = from.played;
+        c->playtime = from.playtime;
+        c->order = from.order;
         snprintf(c->name, sizeof(c->name), "%s", from.name);
     }
     return c;
@@ -253,6 +624,8 @@ static void custom_apply(LibGame *g)
     g->hidden = c && c->hidden;
     g->fav = c && c->fav;
     g->played = c ? c->played : 0;
+    g->playtime = c ? c->playtime : 0;
+    g->order = c ? c->order : 0;
     if (c && c->name[0]) {
         if (!g->orig[0]) {
             snprintf(g->orig, sizeof(g->orig), "%s", g->g.title);
@@ -338,13 +711,23 @@ static void insert(LibGame *g)
     L.by_path[h] = g;
 }
 
+/* two dumps of one disc, as far as their signatures tell (either unknown: alike) */
+static bool same_disc(const LibGame *a, const LibGame *b)
+{
+    return !a->g.disc_sig || !b->g.disc_sig || a->g.disc_sig == b->g.disc_sig;
+}
+
 static bool better(const LibGame *a, const LibGame *b)
 {
+    if (lib_locked(a) != lib_locked(b)) {
+        return !lib_locked(a);  /* a Chihiro game's copy with its MAME file beside it */
+    }
     return a->g.size != b->g.size ? a->g.size < b->g.size : strcmp(a->g.path, b->g.path) < 0;
 }
 
 /* L.mu held: one entry a game, version and regions shown, the smallest
- * file of those there (an XISO before a full dump of the same disc) */
+ * file of those there (an XISO before a full dump of the same disc); a
+ * modified disc of the same game (its own signature) an entry of its own */
 static void dedupe(LibGame *g)
 {
     g->dup = false;
@@ -355,7 +738,7 @@ static void dedupe(LibGame *g)
     for (int i = 0; i < L.n; i++) {
         LibGame *e = L.games[i];
         if (e->g.title_id == g->g.title_id && e->g.version == g->g.version && e->g.regions == g->g.regions &&
-            !SDL_strcasecmp(cert_title(e), cert_title(g))) {
+            !SDL_strcasecmp(cert_title(e), cert_title(g)) && same_disc(e, g)) {
             e->dup = true;
             if (!e->gone && (!best || better(e, best))) {
                 best = e;
@@ -383,6 +766,9 @@ static int cmp_key(const void *a, const void *b)
     if (t) {
         return t;
     }
+    if (x->g.disc_sig != y->g.disc_sig) {
+        return x->g.disc_sig < y->g.disc_sig ? -1 : 1;
+    }
     if (x->gone != y->gone) {
         return x->gone ? 1 : -1;
     }
@@ -401,7 +787,8 @@ static void dedupe_all(void)
     for (int i = 0; i < L.n; i++) {
         const bool first = !i || v[i]->g.title_id != v[i - 1]->g.title_id || v[i]->g.version != v[i - 1]->g.version ||
                            v[i]->g.regions != v[i - 1]->g.regions ||
-                           SDL_strcasecmp(cert_title(v[i]), cert_title(v[i - 1]));
+                           SDL_strcasecmp(cert_title(v[i]), cert_title(v[i - 1])) ||
+                           v[i]->g.disc_sig != v[i - 1]->g.disc_sig;
         v[i]->dup = v[i]->g.title_id && (!first || v[i]->gone);
     }
     free(v);
@@ -449,6 +836,16 @@ static int under(const ScanArgs *a, const char *path)
     return -1;
 }
 
+#ifdef XBASED_UWP
+/* L.mu held: the last run's games, those in a's folders (there: which of
+ * them are, looked at before; text: the cache read whole, NULL none) */
+static void cache_load(const ScanArgs *a, const bool *there, char *text)
+{
+    if (!text) {
+        return;
+    }
+    for (char *line, *rest = text; L.n < MAX_GAMES && (line = next_line(&rest));) {
+#else
 /* L.mu held: the last run's games, those in a's folders (there: which of
  * them are, looked at before) */
 static void cache_load(const ScanArgs *a, const bool *there)
@@ -466,9 +863,10 @@ static void cache_load(const ScanArgs *a, const bool *there)
         rewind(f);
     }
     while (L.n < MAX_GAMES && fgets(line, sizeof(line), f)) {
-        char *fld[8];
+#endif
+        char *fld[9];
         int k = 0;
-        for (char *s = line, *t; k < 8 && (t = tok(&s, "\t")); k++) {
+        for (char *s = line, *t; k < 9 && (t = tok(&s, "\t")); k++) {
             fld[k] = t;
         }
         if (k < 7) {
@@ -490,13 +888,13 @@ static void cache_load(const ScanArgs *a, const bool *there)
         g->version = (uint32_t)strtoul(fld[4], NULL, 10);
         g->regions = (uint32_t)strtoul(fld[5], NULL, 10);
         const char *title = fld[k - 1];
-        if (k == 8 && checked) {
+        if (k >= 8) {
             g->year = atoi(fld[6]);
-        } else if (k == 8) {
-            g->year = atoi(fld[6]);
-            e->mtime = -1;      /* written before the check: read again */
+        }
+        if (k == 9) {
+            g->disc_sig = (uint32_t)strtoul(fld[7], NULL, 16);
         } else {
-            e->mtime = -1;      /* written before the year was: read again */
+            e->mtime = -1;      /* written before the year or the disc's signature were: read again */
         }
         snprintf(g->title, sizeof(g->title), "%.*s", (int)strcspn(title, "\r\n"), title);
         xd_make_key(g);
@@ -504,7 +902,9 @@ static void cache_load(const ScanArgs *a, const bool *there)
         custom_apply(e);
         insert(e);
     }
+#ifndef XBASED_UWP
     fclose(f);
+#endif
     dedupe_all();
 }
 
@@ -533,8 +933,9 @@ static void cache_save(const ScanArgs *a)
                 continue;
             }
         }
-        fprintf(f, "%s\t%lld\t%lld\t%08X\t%u\t%u\t%d\t%s\n", g->g.path, (long long)g->g.size, (long long)g->mtime,
-                g->g.title_id, g->g.version, g->g.regions, g->g.year, g->orig[0] ? g->orig : g->g.title);
+        fprintf(f, "%s\t%lld\t%lld\t%08X\t%u\t%u\t%d\t%08X\t%s\n", g->g.path, (long long)g->g.size,
+                (long long)g->mtime, g->g.title_id, g->g.version, g->g.regions, g->g.year, g->g.disc_sig,
+                g->orig[0] ? g->orig : g->g.title);
     }
     SDL_UnlockMutex(L.mu);
     const bool ok = fclose(f) == 0;
@@ -553,6 +954,50 @@ static bool scan_stopped(void)
     return SDL_GetAtomicInt(&L.stop) || SDL_GetAtomicInt(&L.restart);
 }
 
+/* a Chihiro game's disc at path: 1 + nc_arc_key's (a MAME file put beside
+ * it or taken away since, whatever the disc); an extracted game's folder
+ * holds its files as they are, with no key to look for */
+static uint8_t arc_key_state(const char *path)
+{
+    SDL_PathInfo pi;
+    if ((SDL_GetPathInfo(path, &pi) && pi.type == SDL_PATHTYPE_DIRECTORY) || nc_fatx_image_name(path)) {
+        return 1 + NC_ARC_KEY_OK;       /* (an extracted game, an image already decrypted: no key needed) */
+    }
+    NcGdrom *d = nc_gdrom_open(path);
+    if (!d) {
+        return 1 + NC_ARC_KEY_NONE;
+    }
+    NcArcKey k;
+    const int r = nc_arc_key(path, d, &k);
+    nc_gdrom_close(d);
+    return (uint8_t)(1 + r);
+}
+
+/* g's key state now k: the copy shown of a game is the one that has it */
+static void arc_key_set(LibGame *g, uint8_t k)
+{
+    if (g->arc_key != k) {
+        SDL_LockMutex(L.mu);
+        g->arc_key = k;
+        dedupe(g);
+        SDL_UnlockMutex(L.mu);
+    }
+}
+
+int lib_arc_key(LibGame *g)
+{
+    if (!xd_is_arcade(&g->g)) {
+        return NC_ARC_KEY_OK;
+    }
+    arc_key_set(g, arc_key_state(g->g.path));
+    return g->arc_key - 1;
+}
+
+bool lib_locked(const LibGame *g)
+{
+    return xd_is_arcade(&g->g) && g->arc_key && g->arc_key != 1 + NC_ARC_KEY_OK;
+}
+
 static void add_game(const char *path, const SDL_PathInfo *pi)
 {
     SDL_LockMutex(L.mu);
@@ -563,7 +1008,11 @@ static void add_game(const char *path, const SDL_PathInfo *pi)
             e->gone = false;
             dedupe(e);
         }
+        const bool arc = xd_is_arcade(&e->g);
         SDL_UnlockMutex(L.mu);
+        if (arc) {
+            arc_key_set(e, arc_key_state(path));    /* (its entry stays: library.h) */
+        }
         return;
     }
     const bool full = !e && L.n >= MAX_GAMES;
@@ -574,6 +1023,19 @@ static void add_game(const char *path, const SDL_PathInfo *pi)
     /* new, or changed since: read */
     XdGame g;
     xd_read_game(path, &g);
+    if (g.foreign) {
+        /* another machine's disc (a CD's .cue): not listed (one that was
+         * a game's before, replaced by it, leaves) */
+        SDL_LockMutex(L.mu);
+        if (e) {
+            e->gone = e->replaced = true;
+            e->dup = false;
+            dedupe(e);
+        }
+        SDL_UnlockMutex(L.mu);
+        return;
+    }
+    const uint8_t arc_key = xd_is_arcade(&g) ? arc_key_state(path) : 0;
     if (!g.valid) {
         /* not an Xbox disc image (another system's, or some other file): not a game of the
          * library; one cached before this check goes out of the list */
@@ -602,6 +1064,7 @@ static void add_game(const char *path, const SDL_PathInfo *pi)
             return;
         }
         e->g = g;
+        e->arc_key = arc_key;
         e->mtime = pi->modify_time;
         e->seen = L.pass;
         custom_apply(e);
@@ -616,6 +1079,7 @@ static void add_game(const char *path, const SDL_PathInfo *pi)
             return;
         }
         n->g = g;
+        n->arc_key = arc_key;
         n->mtime = pi->modify_time;
         n->seen = L.pass;
         custom_apply(n);
@@ -680,9 +1144,19 @@ static void scan_dir(const char *dir, int depth)
         if (!SDL_GetPathInfo(p, &pi)) {
             continue;
         }
-        if (pi.type == SDL_PATHTYPE_DIRECTORY) {
+        char img[1200];
+        SDL_PathInfo ii;
+        if (pi.type == SDL_PATHTYPE_DIRECTORY && is_game_folder(p) && nc_fold_attached_image(p, img, sizeof(img)) &&
+            SDL_GetPathInfo(img, &ii) && strlen(img) < sizeof(((XdGame *)0)->path) - 1) {
+            add_game(img, &ii);     /* an attacher's folder (#367): the image is the disc */
+        } else if (pi.type == SDL_PATHTYPE_DIRECTORY && is_game_folder(p) &&
+                   strlen(p) < sizeof(((XdGame *)0)->path) - 1) {
+            add_game(p, &pi);       /* an extracted game: the folder is the disc */
+        } else if (pi.type == SDL_PATHTYPE_DIRECTORY) {
             scan_dir(p, depth + 1);
-        } else if (pi.type == SDL_PATHTYPE_FILE && is_image_name(names[i]) && pi.size > 1 << 20 &&
+        } else if (pi.type == SDL_PATHTYPE_FILE &&
+                   ((is_image_name(names[i]) && pi.size > 1 << 20) || is_list_name(names[i]) ||
+                    (pi.size > 1 << 20 && nc_fatx_image_name(p))) &&
                    strlen(p) < sizeof(((XdGame *)0)->path) - 1) {
             add_game(p, &pi);
         }
@@ -696,22 +1170,48 @@ static void scan_dir(const char *dir, int depth)
 static int scan_thread(void *arg)
 {
     ScanArgs *a = arg;
+#ifdef XBASED_UWP
+    for (;;) {
+        bool there[48];
+        char *cache = NULL;
+        CustomRead custom = {0};
+        if (!L.loaded) {
+            for (int i = 0; i < a->n; i++) {
+                there[i] = SDL_GetPathInfo(a->dirs[i], NULL);
+            }
+            /* the files read before L.mu is taken: the screen doesn't wait on them */
+            char p[1200];
+            cache_file(p, sizeof(p));
+            cache = SDL_LoadFile(p, NULL);
+            custom = custom_read();
+#else
     for (;;) {
         bool there[48];
         for (int i = 0; i < a->n && !L.loaded; i++) {
             there[i] = SDL_GetPathInfo(a->dirs[i], NULL);
+#endif
         }
         SDL_LockMutex(L.mu);
         L.pass++;
         if (!L.loaded) {
             L.loaded = true;
+#ifdef XBASED_UWP
+            custom_take(&custom);
+            cache_load(a, there, cache);    /* the library at once, as the last run left it */
+        }
+        SDL_UnlockMutex(L.mu);
+        SDL_free(cache);
+        free(custom.v);
+#else
             cache_load(a, there);   /* the library at once, as the last run left it */
         }
         SDL_UnlockMutex(L.mu);
+#endif
         for (int i = 0; i < a->n && !scan_stopped(); i++) {
             SDL_PathInfo pi;
-            if (SDL_GetPathInfo(a->dirs[i], &pi) && pi.type == SDL_PATHTYPE_FILE) {
-                add_game(a->dirs[i], &pi);  /* any name: it was chosen */
+            if (SDL_GetPathInfo(a->dirs[i], &pi) &&
+                (pi.type == SDL_PATHTYPE_FILE || is_game_folder(a->dirs[i]))) {
+                add_game(a->dirs[i], &pi);  /* any name: it was chosen (a game's folder, too) */
             } else {
                 scan_dir(a->dirs[i], 0);
             }
@@ -752,6 +1252,7 @@ void lib_scan(const char *const *folders, int n)
 {
     if (!L.mu) {
         L.mu = SDL_CreateMutex();
+        L.names_mu = SDL_CreateMutex();
     }
     ScanArgs *a = calloc(1, sizeof(*a));
     if (!a) {
@@ -866,6 +1367,9 @@ static const struct {
 
 const char *lib_publisher(const LibGame *g)
 {
+    if (xd_is_arcade(&g->g)) {
+        return "Sega Chihiro";  /* the machine, as the footer says it: "Sega Chihiro · 2003" */
+    }
     const char c[3] = {(char)(g->g.title_id >> 24), (char)(g->g.title_id >> 16), 0};
     for (size_t i = 0; i < sizeof(k_publishers) / sizeof(k_publishers[0]); i++) {
         if (!strcmp(k_publishers[i].code, c)) {
@@ -887,6 +1391,174 @@ UiTex *lib_load_png(const char *path)
     return t;
 }
 
+#ifdef XBASED_UWP
+/* ------------------------------------------------------------ pictures
+ * The games' icons and covers read and decoded on a thread of their own,
+ * the textures made on the UI's (lib_poll): on the Xbox a file on the USB
+ * drive is the broker's quarter second to open, and a screen of covers read
+ * on the UI's thread stood the menu still. The newest asked are read first
+ * (those on the screen now, scrolled to). */
+typedef struct PicJob {
+    LibGame *g;
+    bool cover;
+    unsigned asked;         /* g->pic_asked[cover] then */
+    char path[1200];
+    uint8_t *px;
+    int w, h;
+} PicJob;
+
+#define PIC_MAX 256
+static struct {
+    SDL_Mutex *mu;
+    SDL_Condition *cv;
+    SDL_Thread *th;
+    PicJob *want[PIC_MAX];  /* asked, the newest last */
+    PicJob *done[PIC_MAX];  /* read, for lib_poll */
+    int nwant, ndone, out;  /* out: asked and not yet taken by lib_poll */
+    bool stop;
+} PIC;
+
+static int pic_thread(void *arg)
+{
+    (void)arg;
+    SDL_LockMutex(PIC.mu);
+    for (;;) {
+        while (!PIC.stop && !PIC.nwant) {
+            SDL_WaitCondition(PIC.cv, PIC.mu);
+        }
+        if (PIC.stop) {
+            break;
+        }
+        PicJob *j = PIC.want[--PIC.nwant];
+        SDL_UnlockMutex(PIC.mu);
+        int c;
+        j->px = stbi_load(j->path, &j->w, &j->h, &c, 4);
+        SDL_LockMutex(PIC.mu);
+        PIC.done[PIC.ndone++] = j;  /* (out <= PIC_MAX: room) */
+    }
+    SDL_UnlockMutex(PIC.mu);
+    return 0;
+}
+
+/* The UI's thread: g's picture asked for; false if not (too many waiting:
+ * asked again on a later frame) */
+static bool pic_ask(LibGame *g, bool cover)
+{
+    if (!PIC.mu) {
+        PIC.mu = SDL_CreateMutex();
+        PIC.cv = SDL_CreateCondition();
+        if (!PIC.mu || !PIC.cv) {
+            return false;
+        }
+    }
+    PicJob *j = calloc(1, sizeof(*j));
+    if (!j) {
+        return false;
+    }
+    j->g = g;
+    j->cover = cover;
+    j->asked = ++g->pic_asked[cover];
+    if (cover) {
+        cover_path(g, j->path, sizeof(j->path));
+    } else {
+        icon_path(&g->g, j->path, sizeof(j->path));
+    }
+    SDL_LockMutex(PIC.mu);
+    if (PIC.out >= PIC_MAX && PIC.nwant) {
+        /* the oldest asked, scrolled away by now: asked again when it's back */
+        PicJob *old = PIC.want[0];
+        memmove(PIC.want, PIC.want + 1, (size_t)--PIC.nwant * sizeof(PIC.want[0]));
+        PIC.out--;
+        if (old->cover) {
+            old->g->cover_tried = false;
+        } else {
+            old->g->icon_tried = false;
+        }
+        free(old);
+    }
+    if (PIC.out >= PIC_MAX) {
+        SDL_UnlockMutex(PIC.mu);
+        free(j);
+        return false;
+    }
+    PIC.want[PIC.nwant++] = j;
+    PIC.out++;
+    if (!PIC.th) {
+        PIC.stop = false;
+        PIC.th = SDL_CreateThread(pic_thread, "lib-pictures", NULL);
+    }
+    SDL_SignalCondition(PIC.cv);
+    SDL_UnlockMutex(PIC.mu);
+    return true;
+}
+
+/* The UI's thread: the pictures read made textures, a few a frame */
+static void pic_poll(void)
+{
+    if (!PIC.mu) {
+        return;
+    }
+    PicJob *got[8];
+    int n = 0;
+    SDL_LockMutex(PIC.mu);
+    while (PIC.ndone && n < 8) {
+        got[n++] = PIC.done[--PIC.ndone];
+        PIC.out--;
+    }
+    SDL_UnlockMutex(PIC.mu);
+    for (int i = 0; i < n; i++) {
+        PicJob *j = got[i];
+        LibGame *g = j->g;
+        UiTex *t = j->px ? ui_texture_rgba(j->px, j->w, j->h) : NULL;
+        if (j->asked != g->pic_asked[j->cover]) {
+            /* asked again since (a new cover): that read's */
+        } else if (j->cover) {
+            if (g->cover_tried && !g->cover_tex) {
+                g->cover_tex = t;
+                t = NULL;
+            }
+        } else if (g->icon_tried && !g->icon_tex) {
+            g->icon_tex = t;
+            t = NULL;
+        }
+        if (t) {
+            ui_texture_free(t);
+        }
+        stbi_image_free(j->px);
+        free(j);
+    }
+}
+
+static void pic_shutdown(void)
+{
+    if (!PIC.mu) {
+        return;
+    }
+    SDL_LockMutex(PIC.mu);
+    PIC.stop = true;
+    SDL_SignalCondition(PIC.cv);
+    SDL_UnlockMutex(PIC.mu);
+    if (PIC.th) {
+        SDL_WaitThread(PIC.th, NULL);
+        PIC.th = NULL;
+    }
+    for (int i = 0; i < PIC.nwant; i++) {
+        free(PIC.want[i]);
+    }
+    for (int i = 0; i < PIC.ndone; i++) {
+        stbi_image_free(PIC.done[i]->px);
+        free(PIC.done[i]);
+    }
+    PIC.nwant = PIC.ndone = PIC.out = 0;
+}
+
+UiTex *lib_icon(LibGame *g)
+{
+    if (!g->icon_tex && !g->icon_tried) {
+        g->icon_tried = pic_ask(g, false);
+    }
+    return g->icon_tex;
+#else
 UiTex *lib_icon(LibGame *g)
 {
     if (!g->icon_tex) {
@@ -898,15 +1570,20 @@ UiTex *lib_icon(LibGame *g)
         }
     }
     return g->icon_tex == (UiTex *)1 ? NULL : g->icon_tex;
+#endif
 }
 
 UiTex *lib_cover(LibGame *g)
 {
     if (!g->cover_tex && !g->cover_tried) {
+#ifdef XBASED_UWP
+        g->cover_tried = pic_ask(g, true);
+#else
         char p[1200];
-        cover_path(&g->g, p, sizeof(p));
+        cover_path(g, p, sizeof(p));
         g->cover_tex = lib_load_png(p);
         g->cover_tried = true;
+#endif
     }
     return g->cover_tex;
 }
@@ -926,7 +1603,8 @@ UiTex *lib_cover3d(LibGame *g)
 /* the same game as g (its key), not merely two discs that couldn't be read */
 static bool same_game(const LibGame *e, const LibGame *g)
 {
-    return g->g.title_id && !strcmp(e->g.key, g->g.key) && !SDL_strcasecmp(cert_title(e), cert_title(g));
+    return g->g.title_id && !strcmp(e->g.key, g->g.key) && !SDL_strcasecmp(cert_title(e), cert_title(g)) &&
+           same_disc(e, g);
 }
 
 void lib_set_name(LibGame *g, const char *name)
@@ -934,7 +1612,16 @@ void lib_set_name(LibGame *g, const char *name)
     SDL_LockMutex(L.mu);
     Custom *c = custom_get(g, true);
     if (c) {
-        snprintf(c->name, sizeof(c->name), "%s", name ? name : "");
+        /* as many whole characters as the name holds (a long one pasted, #603) */
+        size_t k = name ? strlen(name) : 0;
+        if (k >= sizeof(c->name)) {
+            k = sizeof(c->name) - 1;
+            while (k > 0 && ((unsigned char)name[k] & 0xC0) == 0x80) {
+                k--;
+            }
+        }
+        memcpy(c->name, name ? name : "", k);
+        c->name[k] = 0;
         for (int i = 0; i < L.n; i++) {
             LibGame *e = L.games[i];
             if (e != g && !same_game(e, g)) {
@@ -982,6 +1669,7 @@ static void custom_sync(const LibGame *g)
         if (e == g || same_game(e, g)) {
             e->fav = c && c->fav;
             e->played = c ? c->played : 0;
+            e->playtime = c ? c->playtime : 0;
         }
     }
 }
@@ -998,6 +1686,67 @@ void lib_set_favorite(LibGame *g, bool fav)
     SDL_UnlockMutex(L.mu);
 }
 
+typedef struct {
+    LibGame *g;
+    int at;     /* its place in L.games (by title) */
+} OrderItem;
+
+static int cmp_order(const void *a, const void *b)
+{
+    const OrderItem *x = a, *y = b;
+    const unsigned ox = (unsigned)x->g->order - 1, oy = (unsigned)y->g->order - 1;   /* (0: after all) */
+    if (ox != oy) {
+        return ox < oy ? -1 : 1;
+    }
+    return x->at - y->at;
+}
+
+void lib_order_move(LibGame *g, LibGame *before)
+{
+    if (!L.mu || !g) {
+        return;
+    }
+    SDL_LockMutex(L.mu);
+    OrderItem *v = malloc(((size_t)L.n + 1) * sizeof(*v));
+    if (!v) {
+        SDL_UnlockMutex(L.mu);
+        return;
+    }
+    /* every game once (hidden ones too, in their places), g taken out */
+    int n = 0;
+    for (int i = 0; i < L.n; i++) {
+        LibGame *e = L.games[i];
+        if (!e->gone && !e->dup && e != g) {
+            v[n++] = (OrderItem){e, i};
+        }
+    }
+    qsort(v, (size_t)n, sizeof(*v), cmp_order);
+    int at = n;
+    for (int i = 0; before && i < n; i++) {
+        if (v[i].g == before) {
+            at = i;
+            break;
+        }
+    }
+    memmove(v + at + 1, v + at, (size_t)(n - at) * sizeof(*v));
+    v[at] = (OrderItem){g, 0};
+    n++;
+    for (int i = 0; i < n; i++) {
+        Custom *c = custom_get(v[i].g, true);
+        if (c) {
+            c->order = i + 1;
+        }
+    }
+    free(v);
+    /* each entry its game's place (a second copy of it the same) */
+    for (int i = 0; i < L.n; i++) {
+        const Custom *c = custom_get(L.games[i], false);
+        L.games[i]->order = c ? c->order : 0;
+    }
+    custom_save();
+    SDL_UnlockMutex(L.mu);
+}
+
 void lib_set_played(LibGame *g)
 {
     SDL_LockMutex(L.mu);
@@ -1010,28 +1759,324 @@ void lib_set_played(LibGame *g)
     SDL_UnlockMutex(L.mu);
 }
 
+void lib_add_playtime(LibGame *g, int64_t seconds)
+{
+    if (!g || seconds <= 0) {
+        return;
+    }
+    SDL_LockMutex(L.mu);
+    Custom *c = custom_get(g, true);
+    if (c) {
+        c->playtime += seconds;
+        custom_save();
+        custom_sync(g);
+    }
+    SDL_UnlockMutex(L.mu);
+}
+
+int64_t lib_last_played_time(void)
+{
+    int64_t last = 0;
+    SDL_LockMutex(L.mu);
+    for (int i = 0; i < g_ncustom; i++) {
+        last = g_custom[i].played > last ? g_custom[i].played : last;
+    }
+    SDL_UnlockMutex(L.mu);
+    return last;
+}
+
 void lib_show_hidden(bool show)
 {
     g_show_hidden = show;
 }
 
-bool lib_set_cover_file(LibGame *g, const char *path)
+int lib_hidden_count(void)
+{
+    if (!L.mu) {
+        return 0;
+    }
+    SDL_LockMutex(L.mu);
+    int k = 0;
+    for (int i = 0; i < L.n; i++) {
+        k += !L.games[i]->gone && !L.games[i]->dup && L.games[i]->hidden;
+    }
+    SDL_UnlockMutex(L.mu);
+    return k;
+}
+
+/* ------------------------------------------------------------ a game's own covers
+ * covers/<key>/: the pictures a game's cover can be, those downloaded, set
+ * from a file or copied there by hand; its .current names the one in use
+ * (the cover itself is covers/<key>.png, as the rest of the library reads
+ * it). An entry with a cover of its own (#671) has its own .current there,
+ * .current#<name>#<disc>, as its cover is covers/<user key>.png. */
+
+void lib_cover_dir(const LibGame *g, char *out, size_t n)
+{
+    char d[1100];
+    covers_dir(d, sizeof(d));
+    snprintf(out, n, "%s/%s", d, g->g.key);
+}
+
+static void make_dir(const char *p)
+{
+#ifdef XBASED_UWP
+    cfg_make_dir(p);
+#else
+    SDL_CreateDirectory(p);
+#endif
+}
+
+static bool is_pic_name(const char *name)
+{
+    const char *dot = strrchr(name, '.');
+    return name[0] != '.' && dot &&
+           (!SDL_strcasecmp(dot, ".png") || !SDL_strcasecmp(dot, ".jpg") || !SDL_strcasecmp(dot, ".jpeg"));
+}
+
+/* a name as a file's: what Windows refuses in one left out, its length kept short */
+static void file_safe(const char *in, char *out, size_t n)
+{
+    size_t k = 0;
+    for (const char *c = in; *c && k + 1 < n && k < 120; c++) {
+        if (!strchr("<>:\"/\\|?*", *c) && (uint8_t)*c >= 32) {
+            out[k++] = *c;
+        }
+    }
+    while (k && (out[k - 1] == ' ' || out[k - 1] == '.')) {
+        k--;
+    }
+    out[k] = 0;
+    if (!k) {
+        snprintf(out, n, "cover");
+    }
+}
+
+static void current_path(const LibGame *g, char *out, size_t n)
+{
+    char d[1100];
+    lib_cover_dir(g, d, sizeof(d));
+    if (own_cover(g)) {
+        char k[48];
+        user_key(g, k, sizeof(k), true);    /* (the key, then its disc's part) */
+        snprintf(out, n, "%s/.current%s", d, k + strlen(g->g.key));
+    } else {
+        snprintf(out, n, "%s/.current", d);
+    }
+}
+
+static void current_get(const LibGame *g, char *out, size_t n)
+{
+    char p[1200];
+    current_path(g, p, sizeof(p));
+    size_t len = 0;
+    char *d = SDL_LoadFile(p, &len);
+    snprintf(out, n, "%.*s", d ? (int)len : 0, d ? d : "");
+    SDL_free(d);
+    out[strcspn(out, "\r\n")] = 0;
+}
+
+static void current_set(const LibGame *g, const char *name)
+{
+    char p[1200];
+    current_path(g, p, sizeof(p));
+    if (!name || !name[0]) {
+        SDL_RemovePath(p);
+        return;
+    }
+    SDL_SaveFile(p, name, strlen(name));
+}
+
+static void cover_reload(LibGame *g)
+{
+    if (g->cover_tex) {
+        ui_texture_free(g->cover_tex);
+        g->cover_tex = NULL;
+    }
+    g->cover_tried = false;
+}
+
+/* The picture at path as g's cover, kept in its folder as keep's (a file
+ * name there, made safe; NULL: it is the folder's file `as` already). */
+static bool cover_from(LibGame *g, const char *path, const char *keep, const char *as)
 {
     int w, h, c;
     uint8_t *px = stbi_load(path, &w, &h, &c, 4);
     if (!px) {
         return false;
     }
-    char to[1200];
-    cover_path(&g->g, to, sizeof(to));
-    const bool ok = stbi_write_png(to, w, h, 4, px, w * 4) != 0;
-    stbi_image_free(px);
-    if (g->cover_tex) {
-        ui_texture_free(g->cover_tex);
-        g->cover_tex = NULL;
+    char to[1200], dir[1200], name[256], safe[200];
+    const bool own = own_next(g);
+    if (own) {
+        own_path(g, ".png", to, sizeof(to));
+    } else {
+        key_cover_path(&g->g, to, sizeof(to));
     }
-    g->cover_tried = false;
+    bool ok = stbi_write_png(to, w, h, 4, px, w * 4) != 0;
+    snprintf(name, sizeof(name), "%s", as ? as : "");
+    if (ok && keep) {
+        lib_cover_dir(g, dir, sizeof(dir));
+        make_dir(dir);
+        file_safe(keep, safe, sizeof(safe));
+        snprintf(name, sizeof(name), "%s.png", safe);
+        char kp[1500];
+        snprintf(kp, sizeof(kp), "%s/%s", dir, name);
+        stbi_write_png(kp, w, h, 4, px, w * 4);
+    }
+    stbi_image_free(px);
+    if (ok) {
+        if (own) {
+            g->own_cover = 2;   /* (its .current and .none its own too) */
+        }
+        current_set(g, name);
+        char np[1200];
+        none_path(g, np, sizeof(np));
+        SDL_RemovePath(np);
+    }
+    cover_reload(g);
     return ok;
+}
+
+bool lib_set_cover_file(LibGame *g, const char *path)
+{
+    /* its name as the folder keeps it: the file's, without its extension */
+    const char *base = path + strlen(path);
+    while (base > path && base[-1] != '/' && base[-1] != '\\') {
+        base--;
+    }
+    char keep[256];
+    snprintf(keep, sizeof(keep), "%s", base);
+    char *dot = strrchr(keep, '.');
+    if (dot && dot != keep) {
+        *dot = 0;
+    }
+    return cover_from(g, path, keep, NULL);
+}
+
+static int name_cmp(const void *a, const void *b)
+{
+    return SDL_strcasecmp((const char *)a, (const char *)b);
+}
+
+int lib_cover_files(LibGame *g, char (*names)[256], int max)
+{
+    char dir[1200], cur[1200], in_use[256];
+    lib_cover_dir(g, dir, sizeof(dir));
+    cover_path(g, cur, sizeof(cur));
+    current_get(g, in_use, sizeof(in_use));
+    char used[1500];
+    snprintf(used, sizeof(used), "%s/%s", dir, in_use);
+    if (SDL_GetPathInfo(cur, NULL) && (!in_use[0] || !SDL_GetPathInfo(used, NULL))) {
+        /* a cover from before the folder (fetched, or set): kept in it */
+        char safe[200], kp[1500];
+        file_safe(g->g.title, safe, sizeof(safe));
+        make_dir(dir);
+        snprintf(kp, sizeof(kp), "%s/%s.png", dir, safe);
+        for (int i = 2; SDL_GetPathInfo(kp, NULL) && i < 100; i++) {
+            snprintf(kp, sizeof(kp), "%s/%s %d.png", dir, safe, i);
+        }
+        size_t len = 0;
+        void *d = SDL_LoadFile(cur, &len);
+        if (d && SDL_SaveFile(kp, d, len)) {
+            current_set(g, strrchr(kp, '/') + 1);
+        }
+        SDL_free(d);
+    }
+    int n = 0, count = 0;
+    char **l = SDL_GlobDirectory(dir, NULL, 0, &count);
+    for (int i = 0; l && i < count && n < max; i++) {
+        if (is_pic_name(l[i]) && !strchr(l[i], '/') && !strchr(l[i], '\\')) {
+            snprintf(names[n++], 256, "%s", l[i]);
+        }
+    }
+    SDL_free(l);
+    qsort(names, (size_t)n, sizeof(names[0]), name_cmp);
+    return n;
+}
+
+bool lib_cover_is(const LibGame *g, const char *name)
+{
+    char in_use[256];
+    current_get(g, in_use, sizeof(in_use));
+    return in_use[0] && !SDL_strcasecmp(in_use, name);
+}
+
+bool lib_use_cover(LibGame *g, const char *name)
+{
+    char dir[1200], p[1500];
+    lib_cover_dir(g, dir, sizeof(dir));
+    snprintf(p, sizeof(p), "%s/%s", dir, name);
+    return cover_from(g, p, NULL, name);
+}
+
+bool lib_delete_cover_file(LibGame *g, const char *name)
+{
+    char dir[1200], p[1500];
+    lib_cover_dir(g, dir, sizeof(dir));
+    snprintf(p, sizeof(p), "%s/%s", dir, name);
+    if (!SDL_RemovePath(p)) {
+        return false;
+    }
+    if (lib_cover_is(g, name)) {
+        /* the one in use: the game's cover goes with it (kept, it would be
+         * copied into the folder again), none fetched for it again */
+        char cp[1200];
+        cover_path(g, cp, sizeof(cp));
+        SDL_RemovePath(cp);
+        current_set(g, NULL);
+        none_path(g, cp, sizeof(cp));
+        SDL_SaveFile(cp, "", 0);
+        cover_reload(g);
+    }
+    return true;
+}
+
+bool lib_has_cover(const LibGame *g)
+{
+    char p[1200];
+    cover_path(g, p, sizeof(p));
+    return SDL_GetPathInfo(p, NULL);
+}
+
+bool lib_remove_cover(LibGame *g)
+{
+    char names[1][256];
+    lib_cover_files(g, names, 0);   /* (kept in the folder first, if it isn't) */
+    if (own_next(g)) {
+        g->own_cover = 2;           /* taken off this entry alone, the others keep theirs */
+    }
+    char p[1200];
+    cover_path(g, p, sizeof(p));
+    SDL_RemovePath(p);
+    current_set(g, NULL);
+    none_path(g, p, sizeof(p));
+    const bool ok = SDL_SaveFile(p, "", 0);
+    cover_reload(g);
+    return ok;
+}
+
+UiTex *lib_cover_file_tex(const LibGame *g, const char *name)
+{
+    static UiTex *s_tex;
+    static char s_key[600];
+    char key[600];
+    snprintf(key, sizeof(key), "%s/%s", g->g.key, name ? name : "");
+    if (!name || !name[0]) {
+        return NULL;
+    }
+    if (s_tex && !strcmp(s_key, key)) {
+        return s_tex;
+    }
+    if (s_tex) {
+        ui_texture_free(s_tex);
+        s_tex = NULL;
+    }
+    char dir[1200], p[1500];
+    lib_cover_dir(g, dir, sizeof(dir));
+    snprintf(p, sizeof(p), "%s/%s", dir, name);
+    s_tex = lib_load_png(p);
+    snprintf(s_key, sizeof(s_key), "%s", key);
+    return s_tex;
 }
 
 bool lib_icon_files(const LibGame *g, char *png, size_t pn, char *ico, size_t in)
@@ -1072,6 +2117,13 @@ bool lib_icon_files(const LibGame *g, char *png, size_t pn, char *ico, size_t in
 
 /* ------------------------------------------------------------ box art */
 
+#ifdef XBASED_UWP
+static bool download(const char *url, const char *to)
+{
+    char tmp[1200];
+    snprintf(tmp, sizeof(tmp), "%s.part", to);
+    if (!cfg_fetch(url, tmp, 60, NULL)) {
+#else
 static bool run(const char *const *args)
 {
     return cfg_run(args);
@@ -1083,6 +2135,7 @@ static bool download(const char *url, const char *to)
     snprintf(tmp, sizeof(tmp), "%s.part", to);
     const char *args[] = {"curl", "-sfL", "--max-time", "60", "-A", "xbased", "-o", tmp, url, NULL};
     if (!run(args)) {
+#endif
         remove(tmp);
         return false;
     }
@@ -1090,13 +2143,24 @@ static bool download(const char *url, const char *to)
     return rename(tmp, to) == 0;
 }
 
-/* lowercase words, "&" as "and", groups dropped */
+/* lowercase words, "&" as "and", groups dropped; a dotted acronym one word
+ * (the list's Codename Kids Next Door - Operation V.I.D.E.O.G.A.M.E.), a
+ * symbol or a dash between words (U+0080-00BF, U+2000-2BFF, U+3000-303F: a
+ * title's trade marks kept "007™: NightFire™" from "007 - Nightfire", #385) */
 static void norm(const char *s, char *out, size_t n)
 {
+    const unsigned char *u = (const unsigned char *)s;
     size_t o = 0;
     int depth = 0;
-    for (; *s && o + 5 < n; s++) {
-        const unsigned char c = (unsigned char)*s;
+    for (size_t i = 0; u[i] && o + 5 < n; i++) {
+        const unsigned char c = u[i];
+        int sym = 0;    /* a symbol: its bytes after the first */
+        if (c == 0xC2 && u[i + 1] >= 0x80 && u[i + 1] <= 0xBF) {
+            sym = 1;
+        } else if ((c == 0xE2 && u[i + 1] >= 0x80 && u[i + 1] <= 0xAF && u[i + 2] >= 0x80) ||
+                   (c == 0xE3 && u[i + 1] == 0x80 && u[i + 2] >= 0x80)) {
+            sym = 2;
+        }
         if (c == '(' || c == '[') {
             depth++;
         } else if ((c == ')' || c == ']') && depth) {
@@ -1106,6 +2170,14 @@ static void norm(const char *s, char *out, size_t n)
         } else if (c == '&') {
             memcpy(out + o, " and ", 5);
             o += 5;
+        } else if (c == '.' && i && isalnum(u[i - 1]) && (i < 2 || !isalnum(u[i - 2])) && isalnum(u[i + 1]) &&
+                   !isalnum(u[i + 2])) {
+            continue;   /* a dot between two letters alone */
+        } else if (sym) {
+            if (o && out[o - 1] != ' ') {
+                out[o++] = ' ';
+            }
+            i += sym;
         } else if (isalnum(c) || c >= 0x80) {
             out[o++] = (char)tolower(c);
         } else if (o && out[o - 1] != ' ') {
@@ -1118,24 +2190,28 @@ static void norm(const char *s, char *out, size_t n)
     out[o] = 0;
 }
 
+enum { NWORDS = 32 };
+typedef char Word[32];
+
+/* norm's words, "the", "and" and "of" left out */
+static int words_of(const char *s, Word *w)
+{
+    char tmp[512];
+    snprintf(tmp, sizeof(tmp), "%s", s);
+    int n = 0;
+    for (char *p = tmp, *t; n < NWORDS && (t = tok(&p, " "));) {
+        if (*t && strcmp(t, "the") && strcmp(t, "and") && strcmp(t, "of")) {
+            snprintf(w[n++], sizeof(Word), "%s", t);
+        }
+    }
+    return n;
+}
+
 /* words shared, over the words of both (articles and "the" ignored) */
 static float score(const char *a, const char *b)
 {
-    char wa[32][32], wb[32][32];
-    int na = 0, nb = 0;
-    char tmp[512];
-    snprintf(tmp, sizeof(tmp), "%s", a);
-    for (char *s = tmp, *t; na < 32 && (t = tok(&s, " "));) {
-        if (*t && strcmp(t, "the") && strcmp(t, "and") && strcmp(t, "of")) {
-            snprintf(wa[na++], 32, "%s", t);
-        }
-    }
-    snprintf(tmp, sizeof(tmp), "%s", b);
-    for (char *s = tmp, *t; nb < 32 && (t = tok(&s, " "));) {
-        if (*t && strcmp(t, "the") && strcmp(t, "and") && strcmp(t, "of")) {
-            snprintf(wb[nb++], 32, "%s", t);
-        }
-    }
+    Word wa[NWORDS], wb[NWORDS];
+    const int na = words_of(a, wa), nb = words_of(b, wb);
     int common = 0;
     for (int i = 0; i < na; i++) {
         for (int j = 0; j < nb; j++) {
@@ -1213,37 +2289,260 @@ static bool names_load(void)
     return g_nnames > 0;
 }
 
+/* How well a box art name fits a game whose title and file name are a and f
+ * (norm's): their words', the file name's a hair over a tie (a title two
+ * editions share: Dead or Alive Ultimate's two discs, the second's name in
+ * its file's, #318), the disc's region first (1 North America, 2 Japan, 4
+ * the rest), no demos; under 0: not it. */
+/* a pre-release's picture: an alpha, a beta, a prototype, a demo, a kiosk
+ * disc (in its name's groups: "(Beta)", "( Beta 2004 06 28)") */
+static bool prerelease(const char *nm)
+{
+    const char *g = strchr(nm, '(');
+    return g && (strstr(g, "Alpha") || strstr(g, "Beta") || strstr(g, "Proto") || strstr(g, "Demo") ||
+                 strstr(g, "Kiosk") || strstr(g, "Sample"));
+}
+
+static float bonus(const XdGame *g, const char *raw, const char *nm, float s)
+{
+    if (prerelease(nm)) {
+        s -= 0.3f;
+    }
+    if (((g->regions & 4) && strstr(nm, "(Europe")) || ((g->regions & 1) && strstr(nm, "(USA")) ||
+        ((g->regions & 2) && strstr(nm, "(Japan"))) {
+        s += 0.05f;
+    }
+    /* the file's own region group, as a set's names have it: a disc for
+     * every region (Halo 2's "(USA, Europe)") had every region's bonus, the
+     * Japanese cover first by its name */
+    const char *o = strchr(nm, '('), *c = o ? strchr(o, ')') : NULL;
+    if (c && c - o < 64) {
+        char grp[72];
+        snprintf(grp, sizeof(grp), "%.*s", (int)(c - o + 1), o);
+        if (strstr(raw, grp)) {
+            s += 0.04f;
+        }
+    }
+    return s;
+}
+
+/* (the names' ".png" a word of theirs, as the 0.6 was found with) */
+static float game_score(const XdGame *g, const char *a, const char *f, const char *raw, const char *nm)
+{
+    char b[256];
+    norm(nm, b, sizeof(b));
+    const float st = score(a, b), sf = score(f, b);
+    const float s = (st > sf ? st : sf) + 0.02f * sf;
+    return s < 0.6f ? -1 : bonus(g, raw, nm, s);
+}
+
+/* The second try, for a game no name fits by game_score: a name with the
+ * title's words or the file name's but a licence's around them ("Motor Trend
+ * presents" Lotus Challenge, Wakeboarding Unleashed "featuring Shaun Murray",
+ * "Tom Clancy's" Splinter Cell Double Agent for Splinter Cell-DA, initials
+ * for words), or the title without its subtitle (NightCaster for NightCaster -
+ * Defeat the Darkness, a sequel's number not left out), #385. A game some
+ * name fits is never given another's. */
+
+/* w the first letters of b's words from k, none of them matched */
+static bool initials_at(const char *w, Word *b, int nb, const bool *mb, int k)
+{
+    const int n = (int)strlen(w);
+    if (k + n > nb) {
+        return false;
+    }
+    for (int j = 0; j < n; j++) {
+        if (mb[k + j] || b[k + j][0] != w[j]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* a's words not matched yet, initials of a run of b's (DA: Double Agent) */
+static void initials(Word *a, int na, bool *ma, Word *b, int nb, bool *mb)
+{
+    for (int i = 0; i < na; i++) {
+        const int n = (int)strlen(a[i]);
+        bool letters = !ma[i] && n >= 2;
+        for (int j = 0; letters && j < n; j++) {
+            letters = isalpha((unsigned char)a[i][j]) != 0;
+        }
+        for (int k = 0; letters && k + n <= nb; k++) {
+            if (initials_at(a[i], b, nb, mb, k)) {
+                ma[i] = true;
+                for (int j = 0; j < n; j++) {
+                    mb[k + j] = true;
+                }
+                break;
+            }
+        }
+    }
+}
+
+/* every word of a matched in b and every word of b in a, one the same word
+ * at least */
+static bool same_words(Word *a, int na, Word *b, int nb)
+{
+    if (!na || !nb) {
+        return false;
+    }
+    bool ma[NWORDS] = {false}, mb[NWORDS] = {false};
+    int same = 0;
+    for (int i = 0; i < na; i++) {
+        for (int j = 0; j < nb; j++) {
+            if (!strcmp(a[i], b[j])) {
+                same += !ma[i];
+                ma[i] = mb[j] = true;
+            }
+        }
+    }
+    initials(a, na, ma, b, nb, mb);
+    initials(b, nb, mb, a, na, ma);
+    for (int i = 0; i < na; i++) {
+        if (!ma[i]) {
+            return false;
+        }
+    }
+    for (int j = 0; j < nb; j++) {
+        if (!mb[j]) {
+            return false;
+        }
+    }
+    return same > 0;
+}
+
+/* a series' number: digits, or II to X */
+static bool sequel_word(const char *w)
+{
+    static const char *const roman[] = {"ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x"};
+    for (int i = 0; i < (int)(sizeof(roman) / sizeof(roman[0])); i++) {
+        if (!strcmp(w, roman[i])) {
+            return true;
+        }
+    }
+    size_t k = 0;
+    while (isdigit((unsigned char)w[k])) {
+        k++;
+    }
+    return k && !w[k];
+}
+
+/* a title's words before its subtitle (" - ", " – ", ": "); "" none */
+static void main_title(const char *t, char *out, size_t n)
+{
+    static const char *const seps[] = {" - ", " \xE2\x80\x93 ", ": "};
+    const char *at = NULL;
+    for (int i = 0; i < 3; i++) {
+        const char *p = strstr(t, seps[i]);
+        if (p && p > t && (!at || p < at)) {
+            at = p;
+        }
+    }
+    out[0] = 0;
+    if (at) {
+        snprintf(out, n, "%.*s", (int)(at - t), t);
+    }
+}
+
+/* t (a title or file name, as it is and norm's) against a name's words: 0.6
+ * it fits, else 0 */
+static float fits2(const char *t, const char *tn, Word *b, int nb)
+{
+    Word a[NWORDS];
+    const int na = words_of(tn, a);
+    if (!na || !nb) {
+        return 0;
+    }
+    /* the name's words without a licence's before or after them */
+    int pre[6] = {0}, npre = 1, suf[NWORDS], nsuf = 0;
+    for (int k = 1; k < nb - 1 && k < 5; k++) {
+        if (!strcmp(b[k], "presents") || (!strcmp(b[k], "s") && k <= 3)) {
+            pre[npre++] = k + 1;
+        }
+    }
+    suf[nsuf++] = nb;
+    for (int k = 2; k < nb; k++) {
+        if (!strcmp(b[k], "featuring") || !strcmp(b[k], "starring")) {
+            suf[nsuf++] = k;
+        }
+    }
+    for (int i = 0; i < npre; i++) {
+        for (int j = 0; j < nsuf; j++) {
+            if ((pre[i] || suf[j] != nb) && suf[j] > pre[i] && same_words(a, na, b + pre[i], suf[j] - pre[i])) {
+                return 0.6f;
+            }
+        }
+    }
+    /* the name the title's words before its subtitle */
+    char m[256], mn[256];
+    main_title(t, m, sizeof(m));
+    if (m[0]) {
+        Word w[NWORDS];
+        norm(m, mn, sizeof(mn));
+        const int nw = words_of(mn, w);
+        bool eq = nw == nb && nb <= na;
+        for (int i = 0; eq && i < nb; i++) {
+            eq = !strcmp(w[i], b[i]) && !strcmp(a[i], b[i]);
+        }
+        for (int i = nb; eq && i < na; i++) {
+            eq = !sequel_word(a[i]);
+        }
+        if (eq) {
+            return 0.6f;
+        }
+    }
+    return 0;
+}
+
+/* game_score's for the second try: tr and fr the title and file name as they
+ * are, a and f norm's */
+static float game_score2(const XdGame *g, const char *tr, const char *a, const char *fr, const char *f,
+                         const char *raw, const char *nm)
+{
+    char bn[256];
+    Word b[NWORDS];
+    norm(nm, bn, sizeof(bn));
+    int nb = words_of(bn, b);
+    if (nb && !strcmp(b[nb - 1], "png")) {
+        nb--;
+    }
+    const float st = fits2(tr, a, b, nb), sf = fits2(fr, f, b, nb);
+    const float s = (st > sf ? st : sf) + 0.02f * sf;
+    return s < 0.6f ? -1 : bonus(g, raw, nm, s);
+}
+
+/* a game's title and file name, normalised (norm), the file's name as it
+ * is (its groups kept) and without its groups (name) */
+static void game_words(const XdGame *g, char *a, size_t an, char *f, size_t fn, char *raw, size_t rn, char *name,
+                       size_t nn)
+{
+    norm(g->title, a, an);
+    xd_clean_name(g->path, name, nn);
+    norm(name, f, fn);
+    const char *base = g->path;
+    for (const char *q = g->path; *q; q++) {
+        if (*q == '/' || *q == '\\') {
+            base = q + 1;
+        }
+    }
+    snprintf(raw, rn, "%s", base);
+}
+
 static const char *best_name(const XdGame *g)
 {
-    char a[256], b[256], f[256];
-    norm(g->title, a, sizeof(a));
-    char fn[256];
-    xd_clean_name(g->path, fn, sizeof(fn));
-    norm(fn, f, sizeof(f));
+    char a[256], f[256], raw[512], name[256];
+    game_words(g, a, sizeof(a), f, sizeof(f), raw, sizeof(raw), name, sizeof(name));
     const char *best = NULL;
     float bs = 0;
-    for (int i = 0; i < g_nnames; i++) {
-        norm(g_names[i], b, sizeof(b));
-        float s = score(a, b);
-        const float s2 = score(f, b);
-        if (s2 > s) {
-            s = s2;
-        }
-        if (s < 0.6f) {
-            continue;
-        }
-        /* the disc's region first (1 North America, 2 Japan, 4 the rest), no demos */
-        const char *nm = g_names[i];
-        if (strstr(nm, "(Demo)") || strstr(nm, "(Beta)") || strstr(nm, "(Proto)")) {
-            s -= 0.3f;
-        }
-        if (((g->regions & 4) && strstr(nm, "(Europe")) || ((g->regions & 1) && strstr(nm, "(USA")) ||
-            ((g->regions & 2) && strstr(nm, "(Japan"))) {
-            s += 0.05f;
-        }
-        if (s > bs) {
-            bs = s;
-            best = nm;
+    for (int pass = 0; pass < 2 && !best; pass++) {     /* none fits: the second try */
+        for (int i = 0; i < g_nnames; i++) {
+            const float s = pass ? game_score2(g, g->title, a, name, f, raw, g_names[i])
+                                 : game_score(g, a, f, raw, g_names[i]);
+            if (s > bs) {
+                bs = s;
+                best = g_names[i];
+            }
         }
     }
     return best;
@@ -1264,6 +2563,37 @@ static void url_escape(const char *s, char *out, size_t n)
     out[o] = 0;
 }
 
+/* the cover asked for on a game's screen (lib_fetch_cover): how its search
+ * ended, for the screen to say (a game no name fits showed nothing, #385) */
+static struct {
+    LibGame *g;         /* L.mu */
+    int end;            /* LIB_COVER_*, 0 not yet */
+    uint64_t at;        /* when (SDL_GetTicks) */
+} g_asked;
+
+static void fetch_ended(LibGame *g, int end)
+{
+    SDL_LockMutex(L.mu);
+    if (g == g_asked.g && !g_asked.end) {
+        g_asked.end = end;
+        g_asked.at = SDL_GetTicks();
+    }
+    SDL_UnlockMutex(L.mu);
+}
+
+int lib_fetch_ended(const LibGame *g)
+{
+    int end = 0;
+    SDL_LockMutex(L.mu);
+    if (g == g_asked.g && g_asked.end) {
+        end = SDL_GetTicks() - g_asked.at < 5000 ? g_asked.end : 0;     /* (long ago: the screen left) */
+        g_asked.g = NULL;
+        g_asked.end = 0;
+    }
+    SDL_UnlockMutex(L.mu);
+    return end;
+}
+
 static int fetch_thread(void *arg)
 {
     for (;;) {
@@ -1274,9 +2604,32 @@ static int fetch_thread(void *arg)
         }
         LibGame *g = L.queue[--L.nq];
         const int left = L.nq;
+#ifdef XBASED_UWP
+        const bool if_none = g->fetch_if_none;
+        g->fetch_if_none = false;
         SDL_UnlockMutex(L.mu);
+        if (if_none) {
+            char have[1200];
+            key_cover_path(&g->g, have, sizeof(have));
+            if (SDL_GetPathInfo(have, NULL) || key_cover_none(&g->g) || own_on_disk(g)) {
+                continue;   /* it has one, or it was taken off */
+            }
+        }
+#else
+        SDL_UnlockMutex(L.mu);
+#endif
+        if (xd_is_arcade(&g->g)) {
+            /* an arcade game: the Xbox list's boxes aren't its (OutRun 2's
+             * is its Xbox port's) */
+            fetch_ended(g, LIB_COVER_NONE);
+            continue;
+        }
         snprintf(L.status, sizeof(L.status), "%s (%d)", g->g.title, left + 1);
-        if (!names_load()) {
+        SDL_LockMutex(L.names_mu);
+        const bool have = names_load();
+        SDL_UnlockMutex(L.names_mu);
+        if (!have) {
+            fetch_ended(g, LIB_COVER_FAILED);
             break;
         }
         XdGame named = g->g;            /* matched by the disc's name, not the user's */
@@ -1285,14 +2638,18 @@ static int fetch_thread(void *arg)
         }
         const char *nm = best_name(&named);
         if (!nm) {
+            fetch_ended(g, LIB_COVER_NONE);
             continue;
         }
         char esc[600], url[800], to[1200];
         url_escape(nm, esc, sizeof(esc));
         snprintf(url, sizeof(url), THUMBS "%s", esc);
-        cover_path(&g->g, to, sizeof(to));
+        key_cover_path(&g->g, to, sizeof(to));
         if (download(url, to)) {
             g->cover_tried = false;     /* the UI's thread loads it */
+            fetch_ended(g, LIB_COVER_GOT);
+        } else {
+            fetch_ended(g, LIB_COVER_FAILED);
         }
     }
     L.status[0] = 0;
@@ -1315,24 +2672,321 @@ static void fetch_start(void)
 void lib_fetch_cover(LibGame *g)
 {
     SDL_LockMutex(L.mu);
+    g_asked.g = g;
+    g_asked.end = 0;
+#ifdef XBASED_UWP
+    g->fetch_if_none = false;   /* asked for: fetched */
+#endif
     for (int i = 0; i < L.n; i++) {
         if (L.games[i] == g && L.nq < MAX_GAMES) {
             L.queue[L.nq++] = g;
         }
     }
+    if (g->loose && L.nq < MAX_GAMES) {
+        L.queue[L.nq++] = g;    /* (the disc in a drive's: not in the list) */
+    }
     SDL_UnlockMutex(L.mu);
     fetch_start();
 }
 
+void lib_adopt(LibGame *g, bool fetch)
+{
+    g->loose = true;
+    if (!g->g.title_id) {
+        return;
+    }
+    char p[1200];
+    if (g->g.icon) {
+        icon_path(&g->g, p, sizeof(p));
+        if (!SDL_GetPathInfo(p, NULL)) {
+            stbi_write_png(p, g->g.icon_w, g->g.icon_h, 4, g->g.icon, g->g.icon_w * 4);
+        }
+    }
+    cover_path(g, p, sizeof(p));
+    if (fetch && !SDL_GetPathInfo(p, NULL) && !cover_none(g)) {
+        SDL_LockMutex(L.mu);
+        if (L.nq < MAX_GAMES) {
+            L.queue[L.nq++] = g;
+        }
+        SDL_UnlockMutex(L.mu);
+        fetch_start();
+    }
+}
+
+/* ------------------------------------------------------------ the cover picker
+ * Box art names for a game to choose from (the Games screen's game, its
+ * cover chosen by hand: the one found first was another edition's, or none
+ * was found, #318): libretro-thumbnails' list, read on a thread of its own;
+ * the names that fit the game best, or the words typed; a name's picture
+ * fetched into covers/preview while it is the one looked at. */
+
+static SDL_AtomicInt g_names_state;    /* 0 not asked, 1 being read, 2 read, 3 failed */
+
+static int names_thread(void *arg)
+{
+    (void)arg;
+    SDL_LockMutex(L.names_mu);
+    const bool ok = names_load();
+    SDL_UnlockMutex(L.names_mu);
+    L.status[0] = 0;
+    SDL_SetAtomicInt(&g_names_state, ok ? 2 : 3);
+    return 0;
+}
+
+void lib_cover_picker_open(void)
+{
+    SDL_CompareAndSwapAtomicInt(&g_names_state, 3, 0);     /* failed: tried again */
+}
+
+/* the words typed, each one a word of the name starts with (all of them),
+ * the names with fewer others first; under 0: not it */
+static float query_score(const char *q, const char *nm)
+{
+    char b[256], qq[128], tmp[256];
+    norm(nm, b, sizeof(b));
+    norm(q, qq, sizeof(qq));
+    int nq = 0, hit = 0;
+    char qcopy[128];
+    snprintf(qcopy, sizeof(qcopy), "%s", qq);
+    for (char *s = qcopy, *w; (w = tok(&s, " "));) {
+        if (!*w) {
+            continue;
+        }
+        nq++;
+        const size_t wl = strlen(w);
+        snprintf(tmp, sizeof(tmp), "%s", b);
+        for (char *t = tmp, *x; (x = tok(&t, " "));) {
+            if (!strncmp(x, w, wl)) {
+                hit++;
+                break;
+            }
+        }
+    }
+    if (!nq || hit < nq) {
+        return -1;
+    }
+    return 1.0f + score(qq, b);
+}
+
+int lib_cover_candidates(const LibGame *lg, const char *query, const char **out, int max)
+{
+    const int st = SDL_GetAtomicInt(&g_names_state);
+    if (st == 3) {
+        return -2;
+    }
+    if (st != 2) {
+        if (L.names_mu && SDL_CompareAndSwapAtomicInt(&g_names_state, 0, 1)) {
+            SDL_Thread *t = SDL_CreateThread(names_thread, "lib-names", NULL);
+            if (t) {
+                SDL_DetachThread(t);
+            } else {
+                SDL_SetAtomicInt(&g_names_state, 3);
+            }
+        }
+        return -1;
+    }
+    /* the last answer kept: the same game and words give the same names */
+    enum { KEEP = 64 };
+    static const LibGame *s_game;
+    static char s_query[128];
+    static const char *s_names[KEEP];
+    static int s_n = -1;
+    if (s_game != lg || strcmp(s_query, query ? query : "") || s_n < 0) {
+        s_game = lg;
+        snprintf(s_query, sizeof(s_query), "%s", query ? query : "");
+        XdGame named = lg->g;           /* the disc's name, not the user's */
+        if (lg->orig[0]) {
+            snprintf(named.title, sizeof(named.title), "%s", lg->orig);
+        }
+        char a[256], f[256], raw[512], name[256];
+        game_words(&named, a, sizeof(a), f, sizeof(f), raw, sizeof(raw), name, sizeof(name));
+        float sc[KEEP];
+        s_n = 0;
+        for (int i = 0; i < g_nnames; i++) {
+            float s = s_query[0] ? query_score(s_query, g_names[i]) : game_score(&named, a, f, raw, g_names[i]);
+            if (s < 0 && !s_query[0]) {
+                /* the second try's, after the others */
+                const float s2 = game_score2(&named, named.title, a, name, f, raw, g_names[i]);
+                s = s2 < 0 ? -1 : s2 - 0.5f;
+            }
+            if (s < 0) {
+                continue;
+            }
+            int at = s_n < KEEP ? s_n : KEEP - 1;
+            if (s_n == KEEP && s <= sc[KEEP - 1]) {
+                continue;
+            }
+            while (at > 0 && sc[at - 1] < s) {
+                sc[at] = sc[at - 1];
+                s_names[at] = s_names[at - 1];
+                at--;
+            }
+            sc[at] = s;
+            s_names[at] = g_names[i];
+            if (s_n < KEEP) {
+                s_n++;
+            }
+        }
+    }
+    const int n = s_n < max ? s_n : max;
+    for (int i = 0; i < n; i++) {
+        out[i] = s_names[i];
+    }
+    return n;
+}
+
+static void preview_path(const char *name, char *out, size_t n)
+{
+    char d[1100];
+    covers_dir(d, sizeof(d));
+    uint64_t h = 1469598103934665603ull;
+    for (const char *c = name; *c; c++) {
+        h = (h ^ (uint8_t)*c) * 1099511628211ull;
+    }
+    snprintf(out, n, "%s/preview", d);
+#ifdef XBASED_UWP
+    cfg_make_dir(out);
+#else
+    SDL_CreateDirectory(out);
+#endif
+    snprintf(out, n, "%s/preview/%016llx.png", d, (unsigned long long)h);
+}
+
+static struct {
+    SDL_Mutex *mu;
+    char want[512];             /* the name whose picture is looked at */
+    char failed[512];           /* the last one that couldn't be had */
+    SDL_AtomicInt busy;
+} P;
+
+static int preview_thread(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        char nm[512], p[1200];
+        SDL_LockMutex(P.mu);
+        snprintf(nm, sizeof(nm), "%s", P.want);
+        SDL_UnlockMutex(P.mu);
+        preview_path(nm, p, sizeof(p));
+        SDL_PathInfo pi;
+        if (nm[0] && !SDL_GetPathInfo(p, &pi)) {
+            char esc[1600], url[1800];
+            url_escape(nm, esc, sizeof(esc));
+            snprintf(url, sizeof(url), THUMBS "%s", esc);
+            if (!download(url, p)) {
+                SDL_LockMutex(P.mu);
+                snprintf(P.failed, sizeof(P.failed), "%s", nm);
+                SDL_UnlockMutex(P.mu);
+            }
+        }
+        SDL_LockMutex(P.mu);
+        const bool same = !strcmp(nm, P.want);
+        if (same) {
+            SDL_SetAtomicInt(&P.busy, 0);
+        }
+        SDL_UnlockMutex(P.mu);
+        if (same) {
+            return 0;
+        }
+    }
+}
+
+UiTex *lib_cover_preview(const char *name, bool *failed)
+{
+    static UiTex *s_tex;
+    static char s_name[512];
+    *failed = false;
+    if (!name || !name[0]) {
+        return NULL;
+    }
+    if (s_tex && !strcmp(s_name, name)) {
+        return s_tex;
+    }
+    char p[1200];
+    preview_path(name, p, sizeof(p));
+    SDL_PathInfo pi;
+    if (SDL_GetPathInfo(p, &pi) && pi.size > 0) {
+        UiTex *t = lib_load_png(p);
+        if (t) {
+            if (s_tex) {
+                ui_texture_free(s_tex);
+            }
+            s_tex = t;
+            snprintf(s_name, sizeof(s_name), "%s", name);
+            return s_tex;
+        }
+    }
+    if (!P.mu) {
+        P.mu = SDL_CreateMutex();
+    }
+    SDL_LockMutex(P.mu);
+    *failed = !strcmp(P.failed, name);
+    if (!*failed) {
+        snprintf(P.want, sizeof(P.want), "%s", name);
+    }
+    SDL_UnlockMutex(P.mu);
+    if (!*failed && SDL_CompareAndSwapAtomicInt(&P.busy, 0, 1)) {
+        SDL_Thread *t = SDL_CreateThread(preview_thread, "lib-preview", NULL);
+        if (t) {
+            SDL_DetachThread(t);
+        } else {
+            SDL_SetAtomicInt(&P.busy, 0);
+        }
+    }
+    return NULL;
+}
+
+bool lib_set_cover_name(LibGame *g, const char *name)
+{
+    char p[1200], keep[512];
+    preview_path(name, p, sizeof(p));
+    SDL_PathInfo pi;
+    if (!SDL_GetPathInfo(p, &pi) || pi.size <= 0) {
+        return false;
+    }
+    snprintf(keep, sizeof(keep), "%s", name);   /* kept by its name in the list, without ".png" */
+    const size_t l = strlen(keep);
+    if (l > 4 && !SDL_strcasecmp(keep + l - 4, ".png")) {
+        keep[l - 4] = 0;
+    }
+    return cover_from(g, p, keep, NULL);
+}
+
+bool lib_has_key(const char *key)
+{
+    if (!L.mu) {
+        return false;
+    }
+    bool have = false;
+    SDL_LockMutex(L.mu);
+    for (int i = 0; i < L.n && !have; i++) {
+        have = !L.games[i]->gone && !SDL_strcasecmp(L.games[i]->g.key, key);
+    }
+    SDL_UnlockMutex(L.mu);
+    return have;
+}
+
 void lib_fetch_all_covers(void)
 {
+#ifdef XBASED_UWP
+    /* those with a cover already left out by the fetching thread: a look at
+     * a file is the broker's quarter second on the Xbox, not for this one */
+    SDL_LockMutex(L.mu);
+    for (int i = L.n - 1; i >= 0; i--) {
+        LibGame *g = L.games[i];
+        if (!g->gone && !g->dup && !g->fetch_tried && L.nq < MAX_GAMES) {
+            g->fetch_tried = true;      /* once a run (none online: not asked again each scan) */
+            g->fetch_if_none = true;
+#else
     SDL_LockMutex(L.mu);
     for (int i = L.n - 1; i >= 0; i--) {
         char p[1200];
-        cover_path(&L.games[i]->g, p, sizeof(p));
         LibGame *g = L.games[i];
-        if (!g->gone && !g->dup && !g->fetch_tried && !SDL_GetPathInfo(p, NULL) && L.nq < MAX_GAMES) {
+        cover_path(g, p, sizeof(p));
+        if (!g->gone && !g->dup && !g->fetch_tried && !SDL_GetPathInfo(p, NULL) && !cover_none(g) &&
+            L.nq < MAX_GAMES) {
             g->fetch_tried = true;      /* once a run (none online: not asked again each scan) */
+#endif
             L.queue[L.nq++] = g;
         }
     }
@@ -1348,6 +3002,9 @@ const char *lib_fetch_status(void)
 void lib_poll(void)
 {
     /* covers fetched: their textures reload (cover_tried cleared) */
+#ifdef XBASED_UWP
+    pic_poll();
+#endif
     if (!L.mu) {
         return;
     }
@@ -1371,9 +3028,16 @@ void lib_shutdown(void)
     if (L.fetch) {
         SDL_WaitThread(L.fetch, NULL);
     }
+#ifdef XBASED_UWP
+    pic_shutdown();
+    for (int i = 0; i < L.n; i++) {
+        LibGame *g = L.games[i];
+        if (g->icon_tex) {
+#else
     for (int i = 0; i < L.n; i++) {
         LibGame *g = L.games[i];
         if (g->icon_tex && g->icon_tex != (UiTex *)1) {
+#endif
             ui_texture_free(g->icon_tex);
         }
         if (g->cover_tex) {

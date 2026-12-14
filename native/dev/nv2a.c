@@ -2,7 +2,7 @@
  * xbased native core — NV2A register space (0xFD000000, 16 MiB), first cut.
  *
  * A register file (reads return what was last written) plus the behavior the
- * XDK's D3D needs, added as the frontier shows it:
+ * XDK's D3D needs, added as titles showed it needed:
  *   PMC_BOOT_0      0x000000  chip identification
  *   PMC_INTR_0      0x000100  pending summary (bit 24 PCRTC, 20 PTIMER), read-only
  *   PMC_INTR_EN_0   0x000140  bit 0: interrupts to the CPU
@@ -23,10 +23,11 @@
  *                   FIFO's CACHE1 DMA_PUT/GET/REF; a DMA_PUT write in
  *                   push-buffer mode kicks the HLE's decoder (hle_pb_kick)
  * Vblank comes from the host clock at 60 Hz. The interrupt goes out on bus
- * level 3. Written from the register map, without the LLE device.
+ * level 3. Written from the register map.
  */
 #include "native/dev/dev.h"
 #include "hw/xbox/hle/host.h"
+#include "hw/xbox/hle/pb/kelvin.h"
 #include "hw/xbox/hle/pb/pbdraw.h"
 #include "hw/xbox/hle/pb/pbmode.h"
 #include "native/core/irq.h"
@@ -36,12 +37,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/system_properties.h>
+#include "native/core/props.h"
 #include "hw/xbox/hle/prop.h"
 #include <time.h>
 #ifdef _WIN32
 #include <windows.h>
-#elif defined(NC_DESKTOP)
+#else
 #include <linux/futex.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -63,6 +64,7 @@
 #define NV_PFIFO_CACHE1_DMA_SUBROUTINE 0x00324Cu
 #define NV_PGRAPH_INTR      0x400100u
 #define NV_PGRAPH_INTR_EN   0x400140u
+#define NV_PGRAPH_STATUS    0x400700u
 #define NV_PGRAPH_SURFACE   0x400710u
 #define NV_PGRAPH_INCREMENT 0x40071Cu
 #define NV_PGRAPH_FIFO      0x400720u
@@ -76,12 +78,14 @@
 #define NV_PTIMER_TIME_0    0x009400u
 #define NV_PTIMER_TIME_1    0x009410u
 #define NV_PTIMER_ALARM_0   0x009420u
+#define NV_PFB_CFG0         0x100200u
 #define NV_PFB_CSTATUS      0x10020Cu
 #define NV_PFB_WBC          0x100410u
 #define NV_PCRTC_INTR_0     0x600100u
 #define NV_PCRTC_INTR_EN_0  0x600140u
 #define NV_PCRTC_START      0x600800u
 #define NV_PCRTC_RASTER     0x600808u
+#define NV_PRAMDAC_NVPLL_COEFF 0x680500u
 
 #define PMC_INTR_PCRTC   (1u << 24)
 #define PMC_INTR_PTIMER  (1u << 20)
@@ -92,12 +96,31 @@
 #define PFIFO_DMA_BUSY   (1u << 4) /* CACHE1_DMA_PUSH state */
 
 #define FRAME_NS   16683333ull /* 59.94 Hz */
-#define LINES      525u
 
 static uint8_t *g_regs;
 static uint64_t g_vblanks;
 static uint64_t g_frame_ns = FRAME_NS;
 static uint64_t g_last_vblank_ns;     /* when the last vblank came (the raster counts from it) */
+static uint32_t g_av_mode;            /* the AV mode the title set (AvSetDisplayMode) */
+
+/* The lines the raster counts through between two vblanks, as the video
+ * mode's timing has them (the AV mode's bits 15:8): 750 at 720p (0x0A),
+ * 1125 at 1080i (0x0C), 525 for the 480-line, 480p and PAL modes. D3D's
+ * GetRasterStatus is in the vertical blank from the display's height on:
+ * counted to 525 in every mode, the raster never reached 720, and
+ * Soulcalibur II in its 720p mode waited for a blank that never came after
+ * its sixth frame, a black screen (#491). */
+static uint32_t raster_lines(void)
+{
+    switch ((__atomic_load_n(&g_av_mode, __ATOMIC_RELAXED) >> 8) & 0xFFu) {
+    case 0x0A:
+        return 750;
+    case 0x0C:
+        return 1125;
+    default:
+        return 525;
+    }
+}
 
 /* The panel's vsync (the app's Choreographer, nc_dev_nv2a_display_vsync):
  * when the display's period is a whole multiple of a frame's (60 Hz, 120 Hz),
@@ -105,11 +128,8 @@ static uint64_t g_last_vblank_ns;     /* when the last vblank came (the raster c
  * frames now and then fell in one refresh and one was never shown (JSRF at
  * 60 fps: one a second). Its phase: half a period from where the presenter
  * picks frames up (nc_dev_nv2a_display_pickup), the most either may jitter
- * before a frame is shown twice and the next never. The presenter's loop is
- * paced by its window's buffer queue, not the vsync: on the RP5 it picked up
- * 1-3 ms before vblanks set VSYNC_LEAD before the vsync, and one ~3 ms late
- * pickup skipped a frame (NGB at 60 fps: one every ~20 s). VSYNC_LEAD is the
- * phase until pickups are seen. */
+ * before a frame is shown twice and the next never. VSYNC_LEAD is the phase
+ * until pickups are seen. */
 static uint64_t g_disp_vsync_ns, g_disp_period_ns;
 /* The display mode's refresh period (nc_dev_nv2a_display_nominal; 0: not
  * known). The vsyncs seen apart from it aren't the panel's: a variable
@@ -119,12 +139,38 @@ static uint64_t g_disp_vsync_ns, g_disp_period_ns;
  * the vblank followed its own presents, and the game ran at 57 or 62 fps:
  * it runs free instead. */
 static uint64_t g_disp_nominal_ns;
+/* The display's refreshes as its vsyncs counted them (a late one's
+ * interval spans whole periods; two wakes in a refresh count one), for the
+ * limit's cap (cap_refresh_slot). */
+static uint64_t g_disp_refreshes;
+/* The vsyncs as the presenter's swapchain has them (hle_host_display_sync:
+ * the driver's own instants, where the compositor's above are a thread's
+ * wake after each), the lead its timed presents keep, and when they came
+ * (stale after VSYNC_STALE: the others again). */
+static uint64_t g_sync_vsync_ns, g_sync_period_ns, g_sync_lead_ns, g_sync_fed_ns;
 static bool g_vblank_locked;          /* next_vblank's last: locked to the vsyncs */
+static bool g_vblank_timed;           /* ... and placed for the presenter's timed presents */
 static int64_t g_pick_off_ns = -1;    /* pickups after a vsync (smoothed, 0..period) */
+/* The pickups' turn round the refresh over the last PICK_TURN_N of them
+ * (each one's step from the one before, and their sum): a presenter that
+ * picks frames up as its GPU finishes them, not by the vsyncs (a GPU at its
+ * limit), takes them round the refresh at its own pace, and the estimate
+ * that followed them took the vblank's grid along: Crash Bandicoot at Up to
+ * 60 on a laptop's GPU at 3x ran at 64 fps for minutes (#411), and
+ * simulated (a picture every 15 ms at the soonest beside 60 Hz vsyncs) at
+ * 60.9. While they turn more than a quarter of a refresh, the estimate
+ * stays where it was; a presenter's jitter, back and forth, adds up to
+ * less. */
+#define PICK_TURN_N 64
+static int64_t g_pick_step[PICK_TURN_N], g_pick_turn, g_pick_last = -1;
+static unsigned g_pick_n;
 #define VSYNC_LEAD   3000000ll
 #define VSYNC_STALE  200000000ull
 /* Push-buffer mode (hle_host_pb_mode): the HLE consumes channel 0's FIFO. */
 static bool g_pbmode;
+static void flip_waits(void);
+static int64_t wrap_half(int64_t x, int64_t pd);
+#define JUMP_WATCH 16
 
 /* debug: NC_NV2A_CENSUS=1 / debug.xbased.nvcensus=1 at boot: the registers the
  * guest reads and writes, by offset: each new one logged as it first comes
@@ -159,6 +205,11 @@ static uint32_t ld(uint32_t off)
 
 static void census(uint32_t off, bool write, uint32_t v)
 {
+#if !XBASED_DIAG
+    (void)off;                          /* (a build's made to investigate) */
+    (void)write;
+    (void)v;
+#else
     uint32_t key = off & ~3u;
     unsigned i = (key * 2654435761u) >> 20 & (CENSUS_SLOTS - 1);
     for (unsigned k = 0; k < 16; k++, i = (i + 1) & (CENSUS_SLOTS - 1)) {
@@ -180,6 +231,7 @@ static void census(uint32_t off, bool write, uint32_t v)
         g_census.r[i].rd++;
     }
     g_census.r[i].last = v;
+#endif
 }
 
 /* Once a second from the vblank thread: the busiest registers since. */
@@ -221,8 +273,9 @@ static bool fifo_empty(void)
     return !g_pbmode || ld(NV_PFIFO_CACHE1_DMA_GET) == ld(NV_PFIFO_CACHE1_DMA_PUT);
 }
 
-/* ---- debug: the GPU event trace (host.h hle_host_gpu_trace) ---- */
 uint64_t nc_ke_now_ns(void);           /* native/kernel/ke.c */
+#if XBASED_DIAG
+/* ---- debug: the GPU event trace (host.h hle_host_gpu_trace) ---- */
 #define GTR_N 32768u
 static struct {
     uint64_t ns;
@@ -297,6 +350,7 @@ void hle_host_gpu_trace_dump(const char *why, uint32_t mark)
         }
     }
 }
+#endif
 
 static uint32_t pmc_intr(void)
 {
@@ -313,9 +367,20 @@ static uint32_t pmc_intr(void)
     return v;
 }
 
+/* The line as the registers have it, looked at and set as one step. The
+ * vblank and alarm threads, the decoder (a trap) and the guest (its ISR
+ * clearing what it handled) each change a register and then come here: with
+ * the look and the set apart, one of them set the level it had seen before
+ * another's change, after that one's: a line left low with an interrupt
+ * pending (taken a vblank late), or high with none (its ISR run for nothing
+ * until the next change). */
+static pthread_mutex_t g_irq_mu = PTHREAD_MUTEX_INITIALIZER;
+
 static void update_irq(void)
 {
+    pthread_mutex_lock(&g_irq_mu);
     nc_irq_set(NV2A_IRQ, (ld(NV_PMC_INTR_EN_0) & 1) && pmc_intr());
+    pthread_mutex_unlock(&g_irq_mu);
 }
 
 /* ---- PTIMER's alarm ---- */
@@ -443,6 +508,11 @@ static uint64_t nv2a_read_reg(uint32_t off, unsigned size)
         case NV_PFB_WBC:
             v = 0; /* no write-combine flush pending (Riddick spins on it) */
             break;
+        case NV_PGRAPH_STATUS:
+            if (g_pbmode && fifo_empty()) {
+                hle_pbd_idle_seen();    /* the guest waited for the GPU */
+            }
+            goto plain;
         default:
             goto plain;
         }
@@ -458,7 +528,7 @@ plain:
         return (uint32_t)(nc_ke_now_ns() >> 32) & 0x1FFFFFFFu;
     case NV_PCRTC_RASTER: { /* the line since the last vblank */
         const uint64_t since = now_ns() - __atomic_load_n(&g_last_vblank_ns, __ATOMIC_ACQUIRE);
-        return (uint32_t)((since % g_frame_ns) * LINES / g_frame_ns);
+        return (uint32_t)((since % g_frame_ns) * raster_lines() / g_frame_ns);
     }
     default:
         break;
@@ -577,6 +647,7 @@ static void nv2a_write(void *opaque, uint32_t off, uint64_t value, unsigned size
                        (n >> 24) & 7, (n >> 20) & 7, ld(NV_PCRTC_START));
             }
             hle_host_gpu_trace(HLE_GTR_INCREMENT, (n >> 24) & 7);
+            hle_pb_flip_read();
             hle_pb_flipped(ld(NV_PCRTC_START));
             hle_pb_kick();
         }
@@ -589,6 +660,9 @@ static void nv2a_write(void *opaque, uint32_t off, uint64_t value, unsigned size
         hle_host_gpu_trace(HLE_GTR_PCRTC_CLR, (uint32_t)value);
         __atomic_fetch_and(reg(off), ~(uint32_t)value, __ATOMIC_ACQ_REL);
         update_irq();
+        if ((value & PCRTC_VBLANK) && g_pbmode) {
+            flip_waits();   /* a frame's next early vblank waits for this (wait_vblank) */
+        }
         return;
     case NV_PTIMER_INTR_0:
         __atomic_fetch_and(reg(off), ~(uint32_t)value, __ATOMIC_ACQ_REL);
@@ -647,18 +721,145 @@ static void nv2a_write(void *opaque, uint32_t off, uint64_t value, unsigned size
 
 void nc_dev_nv2a_display_vsync(uint64_t ns)
 {
-    const uint64_t last = __atomic_load_n(&g_disp_vsync_ns, __ATOMIC_ACQUIRE);
+    uint64_t last = __atomic_load_n(&g_disp_vsync_ns, __ATOMIC_ACQUIRE);
+#if defined(_WIN32) && !defined(XBASED_UWP)
+    /* Windows: the compositor's wakes (app/vsync.c DwmFlush) on a laptop's
+     * Intel GPU now and then came a good part of a refresh off the ones
+     * before, from then on, the panel's refreshes going on as before (the
+     * period they measured stayed the panel's, 16.68 ms, those intervals
+     * left out of it). Kept to where they went, the vblank moved with each
+     * of them: Crash Bandicoot at 60.2 fps beside a 59.95 Hz panel, a frame
+     * too many every 4 s, and the presenter's pickups seen jumping each time,
+     * the vblank held and let go in turn (#616). Simulated on a 60 Hz panel
+     * (the wakes 6 ms earlier every 90): 60.2 to 60.3 fps and 247 turns in
+     * 60 s, 59.7 to 59.8 with them later. A wake more than a quarter of a
+     * refresh off the whole periods since the one before moves the timeline
+     * the vsyncs are kept on no more: the vblank and the pickups stay on the
+     * panel's, as its period does (60.0 fps both ways, 1 turn). */
+    static uint64_t s_raw;      /* the last wake as it came */
+    static int64_t s_moved;     /* how far the wakes moved since the first, all told (within half a refresh) */
+    static int64_t s_jump, s_since;     /* the last move, and the wakes' offsets since it */
+    static unsigned s_watch;    /* the wakes left to see whether it stays */
+    last = s_raw ? s_raw : last;
+    s_raw = ns;
+#endif
     if (last && ns > last) {
         const uint64_t d = ns - last;
-        uint64_t p = __atomic_load_n(&g_disp_period_ns, __ATOMIC_RELAXED);
+        /* the estimate (0: being measured; the published one stays meanwhile) */
+        static uint64_t s_p, s_first[9];
+        static unsigned s_nfirst, s_off, s_odd;
+        uint64_t p = s_p;
+        const uint64_t pc = p ? p : __atomic_load_n(&g_disp_period_ns, __ATOMIC_RELAXED);
         /* a callback that came late spans whole periods */
-        const uint64_t n = p ? (d + p / 2) / p : 1;
+        const uint64_t n = pc ? (d + pc / 2) / pc : 1;
         const uint64_t one = n ? d / n : d;
-        if (n >= 1 && n <= 4 && one > 5000000ull && one < 50000000ull) {
-            p = p ? p + ((int64_t)one - (int64_t)p) / 16 : one;
+        if (!p) {
+            /* the first: the middle of 9 intervals (one alone can be a
+             * short one, and a period under two thirds of the display's
+             * counts its intervals two to one from then on) */
+            if (d > 5000000ull && d < 50000000ull) {
+                s_first[s_nfirst++] = d;
+                if (s_nfirst == 9) {
+                    for (unsigned i = 1; i < 9; i++) {
+                        for (unsigned j = i; j > 0 && s_first[j - 1] > s_first[j]; j--) {
+                            const uint64_t x = s_first[j];
+                            s_first[j] = s_first[j - 1];
+                            s_first[j - 1] = x;
+                        }
+                    }
+                    p = s_first[4];
+                    s_nfirst = 0;
+                }
+            }
+        } else if (n >= 1 && n <= 4 && one > 5000000ull && one < 50000000ull) {
+            if (llabs((int64_t)d - (int64_t)(n * pc)) <= (int64_t)(pc / 4)) {
+                /* every interval, as it was: a wake's lateness counts in the
+                 * one before it and against the one after, and the average
+                 * keeps clear of it (taken only near whole periods, vsyncs up
+                 * to 4 ms late gave 16.0 to 17.2 ms against 16.6 to 16.8).
+                 * Not one and a half: the Xbox's display, variable refresh
+                 * allowed, now and then moves its vsyncs half a refresh after
+                 * a present (25.2 ms between two at 16.8), and counted as one
+                 * refresh, or two of 12.6, that put the period 0.5 ms off at
+                 * once and the vblank off the display (17.2 ms). */
+                p = p + ((int64_t)one - (int64_t)p) / 16;
+                s_odd = 0;
+            } else if (++s_odd >= 64) {
+                p = 0;          /* none near whole periods for a while: measured again */
+                s_nfirst = 0;
+                s_odd = 0;
+            }
+        }
+        /* A period a whole part of the display mode's (the first interval a
+         * short one, the rest counted two to one since): the mode's. Off it
+         * by more than a tenth for long otherwise, measured again: 60 Hz
+         * vsyncs seen through wakes on a 280 Hz grid (14.3, 17.9, 17.9 ms
+         * apart) hold a period of 10.8 once under 11.9, the 17.9 ones counted
+         * as two of 8.9, and the grid stayed off for the whole run. */
+        const uint64_t nominal = __atomic_load_n(&g_disp_nominal_ns, __ATOMIC_RELAXED);
+        if (p && nominal && llabs((int64_t)p - (int64_t)nominal) > (int64_t)(nominal / 10)) {
+            uint64_t j = 2;
+            while (j <= 4 && llabs((int64_t)(j * p) - (int64_t)nominal) > (int64_t)(nominal / 50)) {
+                j++;
+            }
+#ifdef __linux__
+            /* Linux: the vsyncs are the presents' completions, a 30 fps
+             * game's one every second refresh: a whole number of the mode's
+             * periods, the mode's */
+            const uint64_t k = (p + nominal / 2) / nominal;
+            if (j > 4 && k >= 2 && k <= 4 && llabs((int64_t)p - (int64_t)(k * nominal)) <= (int64_t)(k * nominal / 50)) {
+                p /= k;
+                j = 1;
+            }
+#endif
+            if (j <= 4) {
+                p *= j;
+                s_off = 0;
+            } else if (++s_off >= 64) {
+                p = 0;
+                s_nfirst = 0;
+                s_off = 0;
+            }
+        } else {
+            s_off = 0;
+        }
+        s_p = p;
+        if (p) {
             __atomic_store_n(&g_disp_period_ns, p, __ATOMIC_RELAXED);
         }
+        /* the refreshes since the first (cap_refresh_slot) */
+        __atomic_store_n(&g_disp_refreshes, __atomic_load_n(&g_disp_refreshes, __ATOMIC_RELAXED) + n,
+                         __ATOMIC_RELEASE);
+#if defined(_WIN32) && !defined(XBASED_UWP)
+        /* A wake late and the next ones back (a loaded PC's thread, on time
+         * again at once or over a few) is no move: its jump undone when the
+         * wakes after it make up for it within JUMP_WATCH, kept when they
+         * don't (one 5 ms late and the next 3 ms every 30: 60.0 fps, as
+         * without this). Not under 3 ms (above 166 Hz a quarter of a refresh
+         * is a wake's own lateness). */
+        const int64_t off = pc ? (int64_t)d - (int64_t)(n * pc) : 0;
+        const int64_t big = (int64_t)pc / 4 > 3000000 ? (int64_t)pc / 4 : 3000000;
+        bool back = false;
+        if (s_watch) {
+            s_since += off;
+            if (llabs(s_since) <= big / 2) {
+                s_moved = wrap_half(s_moved - s_jump, (int64_t)pc);
+                s_watch = 0;
+                back = true;
+            } else {
+                s_watch--;
+            }
+        }
+        if (!back && pc && llabs(off) > big) {
+            s_moved = wrap_half(s_moved + off, (int64_t)pc);
+            s_jump = s_since = off;
+            s_watch = JUMP_WATCH;
+        }
+#endif
     }
+#if defined(_WIN32) && !defined(XBASED_UWP)
+    ns = (uint64_t)((int64_t)ns - s_moved);
+#endif
     __atomic_store_n(&g_disp_vsync_ns, ns, __ATOMIC_RELEASE);
 }
 
@@ -667,10 +868,45 @@ bool nc_dev_nv2a_vblank_locked(void)
     return __atomic_load_n(&g_vblank_locked, __ATOMIC_RELAXED);
 }
 
+bool nc_dev_nv2a_vblank_timed(void)
+{
+    return __atomic_load_n(&g_vblank_timed, __ATOMIC_RELAXED);
+}
+
+void hle_host_display_sync(uint64_t vsync_ns, uint64_t period_ns, uint64_t lead_ns)
+{
+    __atomic_store_n(&g_sync_vsync_ns, vsync_ns, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_sync_period_ns, period_ns, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_sync_lead_ns, lead_ns, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_sync_fed_ns, now_ns(), __ATOMIC_RELEASE);
+}
+
+bool hle_host_vblank_timed(void)
+{
+    return nc_dev_nv2a_vblank_timed();
+}
+
+void hle_host_display_vsync(uint64_t vsync_ns)
+{
+    nc_dev_nv2a_display_vsync(vsync_ns);
+}
+
 void nc_dev_nv2a_display_nominal(uint64_t period_ns)
 {
     __atomic_store_n(&g_disp_nominal_ns, period_ns, __ATOMIC_RELAXED);
 }
+
+#ifdef XBASED_UWP
+uint64_t nc_dev_nv2a_display_period(void)
+{
+    return __atomic_load_n(&g_disp_period_ns, __ATOMIC_RELAXED);
+}
+
+uint64_t nc_dev_nv2a_last_vblank(void)
+{
+    return __atomic_load_n(&g_last_vblank_ns, __ATOMIC_ACQUIRE);
+}
+#endif
 
 uint64_t nc_dev_nv2a_next_vsync(uint64_t after)
 {
@@ -705,6 +941,21 @@ void nc_dev_nv2a_display_pickup(uint64_t ns)
     int64_t off = ((int64_t)ns - (int64_t)vs) % pd;
     off = off < 0 ? off + pd : off;
     int64_t est = __atomic_load_n(&g_pick_off_ns, __ATOMIC_RELAXED);
+    const int64_t step = g_pick_last < 0 ? 0 : wrap_half(off - g_pick_last, pd);
+    g_pick_last = off;
+    g_pick_turn += step - g_pick_step[g_pick_n % PICK_TURN_N];
+    g_pick_step[g_pick_n++ % PICK_TURN_N] = step;
+    static bool s_turning;
+    const bool turning = g_pick_n >= PICK_TURN_N && llabs(g_pick_turn) > pd / 4;
+    if (turning != s_turning) {
+        s_turning = turning;
+        nc_log("xbased-native", "nv2a: the presenter's pickups %s (%.1f ms over the last %u)",
+               turning ? "turn round the refresh (it waits for its GPU): the vblank keeps its place" :
+                         "keep to the vsyncs again", g_pick_turn / 1e6, PICK_TURN_N);
+    }
+    if (turning && est >= 0) {
+        return;
+    }
     est = est < 0 ? off : est + wrap_half(off - est, pd) / 16;
     est = (est % pd + pd) % pd;
     __atomic_store_n(&g_pick_off_ns, est, __ATOMIC_RELAXED);
@@ -716,39 +967,224 @@ void nc_dev_nv2a_display_pickup(uint64_t ns)
     }
 }
 
-/* The next vblank after one at prev: a frame later, or locked to the panel
- * (its period times the vsyncs per frame, the phase nudged at most 0.5 ms a
- * vblank so the guest's clock never jumps). */
-static uint64_t next_vblank(uint64_t prev)
+/* How long before a vsync a timed present goes (display_grid): half a
+ * refresh at 60 Hz and below, above it PRESENT_AFTER past the vsync before,
+ * up to PRESENT_ROOM (120 Hz 6.8 ms, 144 Hz 5.4, 240 Hz 2.7). */
+#define PRESENT_AFTER 1500000ll
+#define PRESENT_ROOM  8333333ll
+
+static int64_t present_room(uint64_t pd)
 {
-    const uint64_t frame = __atomic_load_n(&g_frame_ns, __ATOMIC_RELAXED);
-    const uint64_t vs = __atomic_load_n(&g_disp_vsync_ns, __ATOMIC_ACQUIRE);
-    const uint64_t pd = __atomic_load_n(&g_disp_period_ns, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_vblank_locked, false, __ATOMIC_RELAXED);
-    if (!vs || !pd || now_ns() - vs > VSYNC_STALE) {
-        return prev + frame;                /* no panel (the app in the background) */
+    const int64_t h = (int64_t)pd / 2, r = (int64_t)pd - PRESENT_AFTER;
+    const int64_t d = r < PRESENT_ROOM ? r : PRESENT_ROOM;
+    return d > h ? d : h;
+}
+
+/* The display's vsyncs as the vblank keeps to them: one's instant, the
+ * period, and the phase a vblank takes after a vsync (*timed: placed for the
+ * presenter's timed presents); false while there are none to keep to (no
+ * panel: the app in the background; not the panel's own: a variable refresh
+ * rate display's, which follow the presents). */
+static bool display_grid(uint64_t *vs_out, uint64_t *pd_out, int64_t *at_out, bool *timed)
+{
+    uint64_t vs = __atomic_load_n(&g_disp_vsync_ns, __ATOMIC_ACQUIRE);
+    uint64_t pd = __atomic_load_n(&g_disp_period_ns, __ATOMIC_RELAXED);
+    /* the presenter's own, while they come: exact where the compositor's
+     * are a thread's wake */
+    const uint64_t now = now_ns();
+    const uint64_t fed = __atomic_load_n(&g_sync_fed_ns, __ATOMIC_ACQUIRE);
+    const bool exact = fed && now - fed < VSYNC_STALE && __atomic_load_n(&g_sync_period_ns, __ATOMIC_RELAXED);
+    uint64_t lead = 0;
+    if (exact) {
+        vs = __atomic_load_n(&g_sync_vsync_ns, __ATOMIC_RELAXED);
+        pd = __atomic_load_n(&g_sync_period_ns, __ATOMIC_RELAXED);
+        lead = __atomic_load_n(&g_sync_lead_ns, __ATOMIC_RELAXED);
     }
-    const uint64_t k = (frame + pd / 2) / pd;
-    if (k < 1 || k > 4 || llabs((int64_t)(k * pd) - (int64_t)frame) > (int64_t)(frame / 20)) {
-        return prev + frame;                /* 90 Hz and the like: free running */
+    if (!vs || !pd || (!exact && now - vs > VSYNC_STALE)) {
+        return false;
     }
     const uint64_t nominal = __atomic_load_n(&g_disp_nominal_ns, __ATOMIC_RELAXED);
     if (nominal && llabs((int64_t)pd - (int64_t)nominal) > (int64_t)(nominal / 50)) {
-        return prev + frame;                /* not the panel's vsyncs (variable refresh): free running */
+        return false;
     }
-    __atomic_store_n(&g_vblank_locked, true, __ATOMIC_RELAXED);
-    const uint64_t next = prev + k * pd;
     const int64_t pick = __atomic_load_n(&g_pick_off_ns, __ATOMIC_RELAXED);
-    const int64_t at = pick < 0 ? -VSYNC_LEAD : pick + (int64_t)pd / 2;  /* after a vsync */
+    int64_t at = pick < 0 ? -VSYNC_LEAD : pick + (int64_t)pd / 2;  /* after a vsync */
+    if (lead) {
+        /* The presenter shows a frame `lead` after its vblank (timed
+         * presents): the vblank that much before the middle of a refresh, so
+         * the present falls midway between two vsyncs, as far as can be from
+         * both, and each frame is on for the same refreshes. Placed by where
+         * the presenter happened to pick frames up, which the queue behind
+         * it moves, a flip now and then fell on the pickup: one frame shown
+         * twice and the next never (Burnout 3 at 60 Hz with V-Sync: once in
+         * 45 s). Not nearer the vsync for less latency: a quarter of a
+         * refresh before it (4.2 ms at 60 Hz, 5 ms off the 14 from a vblank
+         * to the screen), presents made at that instant like their
+         * neighbours missed it, 3 to 5 in 12 s (Crash Bandicoot at Up to 60,
+         * a high priority queue for the presenter the same): the screen
+         * takes a present some ms before its vsync, by the GPU's load.
+         * Above 60 Hz half a refresh is less than that (4.2 ms at 120 Hz:
+         * Crash at Up to 30, presents midway like their neighbours, 2 in
+         * 12 s a refresh late): there the present goes PRESENT_AFTER after
+         * the vsync before, as near the next one as that leaves (timed, a
+         * present comes no earlier than its place), PRESENT_ROOM at most. */
+        at = (int64_t)pd - present_room(pd) - (int64_t)(lead % pd);
+    }
+    *vs_out = vs;
+    *pd_out = pd;
+    *at_out = at;
+    if (timed) {
+        *timed = lead != 0;
+    }
+    return true;
+}
+
+/* The first instant at or after t of the grid display_grid gives. */
+static uint64_t grid_at_or_after(uint64_t t, uint64_t vs, uint64_t pd, int64_t at)
+{
+    const int64_t base = (int64_t)vs + at, d = (int64_t)t - base, p = (int64_t)pd;
+    const int64_t n = d >= 0 ? (d + p - 1) / p : -((-d) / p);
+    return (uint64_t)(base + n * p);
+}
+
+/* The next vblank after one at prev: a frame later, or locked to the panel
+ * (its period times the vsyncs per frame, the phase nudged at most 0.5 ms a
+ * vblank so the guest's clock never jumps). */
+/* How near whole refreshes a frame (or a limit's pace) must be to keep to
+ * them: 1 %, a 59.94 Hz vblank beside a 60 Hz display (0.1 %) and a display's
+ * own clock a little off. At 5 % a 50 Hz title's vblank kept to three
+ * refreshes of a 144 Hz display (20.8 ms) or five of 240 Hz: it ran at 48
+ * fps, 4 % slow (Crash Bandicoot's European disc at Original). */
+#ifdef XBASED_UWP
+/* The Xbox: 4 %. The vsyncs an app gets (WaitForVBlank) are the console's
+ * compositor's, not the HDMI output's: its own clock, 59.94 Hz on one launch
+ * and 59.6, 59.4 or 58.4 on another (16.68 to 17.13 ms; the output at 119.88
+ * Hz or asked for 59.94 alike), and what a variable refresh display shows.
+ * At 2 % the vblank ran free on the 58.4 Hz launches, a frame dropped every
+ * 0.6 s. Kept to them, a title paced by its vblank runs that much slower
+ * (2.7 % at most seen) and steady. */
+#define LOCK_PART 25
+#else
+#define LOCK_PART 100
+#endif
+
+static unsigned g_vblank_k;     /* the display's refreshes a vblank, locked (0: not) */
+static unsigned g_lock_max = 4; /* ... at most (nc_dev_nv2a_set_lock_max) */
+
+static uint64_t place_vblank(uint64_t prev, bool *locked, bool *timed)
+{
+    const uint64_t frame = __atomic_load_n(&g_frame_ns, __ATOMIC_RELAXED);
+    uint64_t vs, pd;
+    int64_t at;
+    bool lead;
+    if (!display_grid(&vs, &pd, &at, &lead)) {
+        return prev + frame;                /* no panel's vsyncs to keep to: free running */
+    }
+    const uint64_t k = (frame + pd / 2) / pd;
+    if (k < 1 || k > __atomic_load_n(&g_lock_max, __ATOMIC_RELAXED) ||
+        llabs((int64_t)(k * pd) - (int64_t)frame) > (int64_t)(frame / LOCK_PART)) {
+        return prev + frame;                /* 90 Hz and the like: free running */
+    }
+    *locked = true;
+    *timed = lead;
+    __atomic_store_n(&g_vblank_k, (unsigned)k, __ATOMIC_RELAXED);
+    const uint64_t next = prev + k * pd;
     const int64_t ph = wrap_half((int64_t)next - (int64_t)vs - at, (int64_t)pd);
     int64_t c = -ph / 8;
     c = c > 500000 ? 500000 : c < -500000 ? -500000 : c;
     return next + (uint64_t)c;
 }
 
+static bool cap_grid(uint64_t *vs, uint64_t *pd, int64_t *at, bool *timed);
+
+static uint64_t next_vblank(uint64_t prev)
+{
+    bool locked = false, timed = false;
+    const uint64_t next = place_vblank(prev, &locked, &timed);
+    uint64_t vs, pd;
+    int64_t at;
+    bool cap_timed = false;
+    if (!timed && cap_grid(&vs, &pd, &at, &cap_timed)) {
+        timed = cap_timed;              /* the limit's frames on the vsyncs, the vblank not */
+    }
+    __atomic_store_n(&g_vblank_locked, locked, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_vblank_timed, timed, __ATOMIC_RELAXED);
+    if (!locked) {
+        __atomic_store_n(&g_vblank_k, 0u, __ATOMIC_RELAXED);
+    }
+    return next;
+}
+
+void nc_dev_nv2a_set_lock_max(unsigned k)
+{
+    __atomic_store_n(&g_lock_max, k < 4 ? 4u : k > 8 ? 8u : k, __ATOMIC_RELAXED);
+}
+
+unsigned nc_dev_nv2a_vblank_refreshes(void)
+{
+    return __atomic_load_n(&g_vblank_locked, __ATOMIC_RELAXED) ? __atomic_load_n(&g_vblank_k, __ATOMIC_RELAXED) : 0;
+}
+
 /* Uncapped (the app's setting: XBASED_HLE_UNCAP; debug.xbased.uncap 1 / 0
  * on demand), read by the vblank thread now and then. */
 static uint64_t g_cap_ns;           /* uncapped: a frame at most this often (0: no limit) */
+static uint64_t g_frame_due_ns;     /* uncapped: the instant the limit's last frame stands for (frame_due) */
+static uint64_t g_trap_slot_ns;     /* a trap's handler's next flip: its slot (hle_host_flip_slot; 0: none) */
+static uint64_t g_trap_every_ns;    /* ... and its pace */
+static volatile int g_own_pace;     /* the title runs at its own rate whatever the options say */
+static uint32_t g_title_id;         /* the title that boots (nc_dev_nv2a_title_pace) */
+
+/* The titles that break with their frame rate lifted (Up to 60, Up to 120,
+ * Unlocked, fast forward too): it stays their own, and their game settings
+ * show it locked at Original (app/ui/dash_settings.c), with why. Only the
+ * early vblanks go: a frame rate patch made for the game (a mod) paces it
+ * itself on the vblanks as they come, a mod's vblank multiple included.
+ * Every edition: the id and the certificate's title.
+ *
+ * Prince of Persia: Warrior Within draws at 30 fps (a presentation interval
+ * of 2) and counts its time in vblanks: lifted, it runs fast (by half again
+ * at Up to 45), and from 50 fps on its own threads race: one walks a list
+ * of objects that still holds one another thread of the same priority has
+ * freed meanwhile, its page decommitted, a fault no handler of the title's
+ * takes, and the picture stops (from the savestate before the ship's hold:
+ * every run at 50 and 60 within seconds, the same instruction; at its own 30
+ * fps none in 120 s, though the object is freed there too). Its disc's speed
+ * is the same race (native/kernel/io.c nc_io_title_device_mode). The Sands
+ * of Time and The Two Thrones, on its engine, ran 60 s each at 60 fps
+ * without a fault: not here. */
+int nc_dev_nv2a_title_pace_mode(uint32_t title_id, const char *name)
+{
+    static const struct {
+        uint32_t id;
+        const char *name;   /* in the certificate's title, any case (NULL: the id only) */
+    } k_titles[] = {
+        {0x5553003B, "prince of persia ww"},
+    };
+    char low[64] = "";
+    for (unsigned i = 0; name && name[i] && i < sizeof(low) - 1; i++) {
+        low[i] = (char)(name[i] >= 'A' && name[i] <= 'Z' ? name[i] + 32 : name[i]);
+    }
+    for (unsigned i = 0; i < sizeof(k_titles) / sizeof(k_titles[0]); i++) {
+        if ((k_titles[i].id && k_titles[i].id == title_id) || (k_titles[i].name && strstr(low, k_titles[i].name))) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void nc_dev_nv2a_title_pace(uint32_t title_id, const char *name)
+{
+    g_title_id = title_id;
+    hle_kelvin_title(title_id, name);
+    hle_pb_title(title_id, name);
+    g_own_pace = nc_dev_nv2a_title_pace_mode(title_id, name);
+    if (g_own_pace) {
+        nc_log("xbased-native", "nv2a: the frame rate stays %08x's own (%s): uncapped, its threads race",
+               title_id, name ? name : "");
+    }
+}
+
+static volatile int g_uncap_on;     /* uncapped(), as it last read: the frame rate lifted */
 
 static bool uncapped(void)
 {
@@ -760,7 +1196,7 @@ static bool uncapped(void)
         cap = e ? atoi(e) : 0;
     }
     if (polls++ % 32 == 0) {
-        char v[PROP_VALUE_MAX] = "";
+        char v[NC_PROP_VALUE_MAX] = "";
         if (hle_prop_get("debug.xbased.uncap", v) > 0) {
             on = atoi(v) != 0;
         }
@@ -769,12 +1205,121 @@ static bool uncapped(void)
             cap = atoi(v);
         }
     }
-    g_cap_ns = cap > 0 ? 1000000000ull / (uint64_t)cap : 0;
-    return on;
+    __atomic_store_n(&g_cap_ns, cap > 0 ? 1000000000ull / (uint64_t)cap : 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_uncap_on, on && !g_own_pace, __ATOMIC_RELAXED);
+    return on && !g_own_pace;
+}
+
+/* A frame limit of whole refreshes of a display the vblank keeps to (Up to
+ * 30 or 60 on a 60 Hz one, Unlocked's limit at the display's rate): its
+ * frames flip on the display's vsyncs (wait_vblank), whatever the vblank's
+ * own rate. *timed: placed for the presenter's timed presents (V-Sync), so
+ * it is told the frames are on the vsyncs, as at Original. A 50 Hz title
+ * (Crash Bandicoot's European disc) at Up to 60 ran so with its vblank free
+ * beside the display: the presenter was told nothing, queued each picture
+ * behind the one before, and once one missed its vsync every one after it
+ * was a refresh late, for good (the lead driven to its most, 33 ms from a
+ * flip to the screen instead of 13).
+ *
+ * A limit of a whole fraction of a refresh (Up to 120 on a 60 Hz display)
+ * likewise, on the vsyncs' grid cut in as many steps (*pd the step): the
+ * frame of the step the display's grid has is the one on screen (its
+ * present midway between two vsyncs), the others' presents a moment after
+ * a vsync, replaced before the next. Free of the grid, its presents fell
+ * anywhere in a refresh and the one shown changed from one to the next;
+ * queued, with V-Sync, they ran into the same late state (Crash Bandicoot:
+ * 34 ms from a flip to the screen). */
+#define CAP_STEP_AFTER 500000ll     /* a step's present after a vsync: past it, sure */
+
+/* The grid frames `every` apart flip on (display_grid's, or its steps for a
+ * fraction of a refresh); false: none (no display grid, or a pace of no
+ * whole refreshes or fraction of one). */
+static bool every_grid(uint64_t every, uint64_t *vs, uint64_t *pd, int64_t *at, bool *timed)
+{
+    if (!every || !display_grid(vs, pd, at, timed)) {
+        return false;
+    }
+    const uint64_t m = (every + *pd / 2) / *pd;
+    if (m >= 1 && llabs((int64_t)(m * *pd) - (int64_t)every) <= (int64_t)(every / LOCK_PART)) {
+        return true;
+    }
+    /* (half a 60 Hz refresh rounds to one as often as to none) */
+    const uint64_t n = (*pd + every / 2) / every;
+    if (n < 2 || n > 4 || llabs((int64_t)(*pd / n) - (int64_t)every) > (int64_t)(every / LOCK_PART)) {
+        return false;
+    }
+    /* steps of pd/n from the display grid's place, all a moment later: the
+     * one before a vsync's is then past it too */
+    *pd /= n;
+    *at += CAP_STEP_AFTER;
+    return true;
+}
+
+static bool cap_grid(uint64_t *vs, uint64_t *pd, int64_t *at, bool *timed)
+{
+    return g_pbmode && __atomic_load_n(&g_uncap_on, __ATOMIC_RELAXED) &&
+           every_grid(__atomic_load_n(&g_cap_ns, __ATOMIC_RELAXED), vs, pd, at, timed);
+}
+
+/* The least time between the flips a trap's handler does (D3D's IMMEDIATE
+ * presents, hw/xbox/hle/pb/pbmode.c pace_flip): a vblank's at Original (the
+ * console's display rate, 60 or 50 Hz, a mod's multiple included), the
+ * limit's lifted (Up to 30, 60, 120, the global one), 0 for none (Unlocked
+ * without a limit, fast forward). */
+int64_t hle_host_flip_min_ns(void)
+{
+    if (__atomic_load_n(&g_uncap_on, __ATOMIC_RELAXED)) {
+        return (int64_t)__atomic_load_n(&g_cap_ns, __ATOMIC_RELAXED);
+    }
+    return (int64_t)__atomic_load_n(&g_frame_ns, __ATOMIC_RELAXED);
+}
+
+/* The flips a trap's handler does on the display's vsyncs too, where the
+ * pace is whole refreshes of a display the vblank keeps to (display_grid):
+ * on a grid of their own beside the display's, as the limit's frames were
+ * (wait_vblank), they fell anywhere in a refresh (Total Immersion Racing at
+ * Original, 60 Hz with V-Sync: in 12 s 11 pictures on for two refreshes and
+ * 11 never shown; on the grid, every one for one). A pace of a fraction of
+ * a refresh (Up to 120 on 60 Hz) on its steps (every_grid). */
+static uint64_t cap_refresh_slot(uint64_t slot, uint64_t pd, uint64_t every, bool take);
+
+int64_t hle_host_flip_slot(int64_t want, int64_t every)
+{
+    uint64_t vs, pd;
+    int64_t at;
+    int64_t slot = want;
+    if (every > 0 && want > 0 && every_grid((uint64_t)every, &vs, &pd, &at, NULL)) {
+        slot = (int64_t)grid_at_or_after((uint64_t)want - pd / 2, vs, pd, at);
+        if (__atomic_load_n(&g_uncap_on, __ATOMIC_RELAXED)) {
+            slot = (int64_t)cap_refresh_slot((uint64_t)slot, pd, (uint64_t)every, true);
+        }
+    }
+    __atomic_store_n(&g_trap_every_ns, every > 0 ? (uint64_t)every : 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_trap_slot_ns, every > 0 && slot > 0 ? (uint64_t)slot : 0, __ATOMIC_RELEASE);
+    return slot;
 }
 
 #define EARLY_GAP_NS 1000000ull     /* uncapped: early vblanks at most this often */
+/* ... and a frame's further ones (a presentation interval of 2 flips on the
+ * second), once the guest took the one before: a millisecond each was a
+ * millisecond a frame its flip waited (007 Everything or Nothing uncapped,
+ * 2 to 3 ms a frame of the decoder's in flip stalls, #429) */
+#define EARLY_GAP_AGAIN_NS 100000ull
 #define EARLY_POLL_NS 250000ull
+/* Waits this short are spun (spin_until): the timer's least is about half a
+ * millisecond on Windows */
+#define SPIN_NS 600000ull
+
+static void spin_until(uint64_t until)
+{
+    while (now_ns() < until) {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
+    }
+}
+
+#define FRAME_DUE_SPAN 4000000ull   /* a limit's frame's further early vblanks come within this of its first */
 
 /* Uncapped push-buffer mode: the title's own D3D flips in its vblank
  * handler (and with a presentation interval of n, every n vblanks), so
@@ -783,7 +1328,6 @@ static bool uncapped(void)
  * comes once the last one was handled; the frame rate then follows
  * rendering, as IMMEDIATE swaps do in D3D mode. Titles that count vblanks run fast, as frame-locked ones do
  * there. Returns when the vblank is due: next, or earlier. */
-#ifdef NC_DESKTOP
 /* Windows: the decoder's FLIP_STALL wakes the uncapped vblank thread at once
  * (WakeByAddress on the count) instead of at its next look, up to 250 us
  * later each frame: at 370 fps Conker's vCPU idled waiting for it. */
@@ -809,7 +1353,132 @@ static void flip_waits(void)
     __atomic_add_fetch(&g_flip_waits, 1, __ATOMIC_RELEASE);
     WakeByAddressAll((void *)&g_flip_waits);
 }
-#endif
+
+/* A frame limit on the display's grid (wait_vblank): the vsync's place a
+ * frame waiting at t flips at, the limit's refreshes after the last frame's
+ * (at last), or one just gone by (the timer woke late: a quarter of a
+ * refresh). */
+/* A limit's frame, its early vblank's instant: its place on the limit's
+ * grid when the timer woke just after it, not the wake (as a vblank's own
+ * instant is the grid's, not its thread's wake): the presenter shows the
+ * frame a lead after that instant, and a variable refresh rate display at
+ * that time. With the wake, Otogi at Up to 30 on a 280 Hz G-Sync display
+ * went on screen 32.9 to 34.8 ms apart, at Original 33.4 to 33.7. */
+#define ON_LIMIT_WAKE 1000000ull
+
+/* A limit's frame: the instant its first early vblank stands for, which its
+ * flip is due at whichever of its vblanks it comes on (hle_host_flip_vblank_ns):
+ * a presentation interval of 2 flips on the second, EARLY_GAP_NS and a poll
+ * after the first, and its picture went on screen that much past its place
+ * (Otogi at Up to 30 on a 120 Hz display: presents 3 ms before a vsync, not
+ * 4.2, one picture in eight a refresh late). */
+static uint64_t frame_due(uint64_t at)
+{
+    __atomic_store_n(&g_frame_due_ns, at, __ATOMIC_RELEASE);
+    return at;
+}
+
+static uint64_t on_limit(uint64_t t, uint64_t at)
+{
+    return at <= t && t - at <= ON_LIMIT_WAKE ? at : t;
+}
+
+/* The limit on the display's vsyncs (cap_grid, a trap's handler's flips
+ * lifted: hle_host_flip_slot) lets no more frames through than the display
+ * has refreshes, counted by its vsyncs (g_disp_refreshes) and the time
+ * since the last one. Each frame goes on a step of the grid at least the
+ * limit's pace after the last's, but that is from where the last went: a
+ * grid that moves (its vsyncs a busy compositor's wakes, late and early;
+ * the phase the presenter's pickups give) lets a frame go early each step
+ * it moves back. Spyro A Hero's Tail at Up to 60 ran at 64.5 fps for whole
+ * runs beside a 60 Hz display whose vsyncs counted 16.69 ms (#430): more
+ * frames than refreshes, which this keeps from being whatever the grid
+ * does. Frames are
+ * in units of the grid's steps (a refresh is one, or n of a pace of n a
+ * refresh; a frame one, or the m refreshes of a pace of m), the refresh
+ * under way counted; CAP_CREDIT frames past that are let through, for
+ * vsyncs seen late (counted up to the last refresh only, Crash Bandicoot at
+ * Up to 120 on 60 Hz lost a frame now and then: its two a refresh took the
+ * whole credit). While
+ * frames keep within the refreshes, which is whenever the grid keeps to
+ * the display, nothing waits on it. */
+#define CAP_CREDIT 2
+static struct {
+    uint32_t lock;
+    uint64_t used;              /* the units the frames took, at least the count's (GCRA) */
+    uint64_t gain, cost;        /* units a refresh, a frame (a change starts the count over) */
+} g_cap_rf;
+
+/* the refreshes by t in units, the one under way included */
+static uint64_t cap_refresh_units(uint64_t t, uint64_t gain)
+{
+    const uint64_t w = __atomic_load_n(&g_disp_vsync_ns, __ATOMIC_ACQUIRE);
+    const uint64_t r = __atomic_load_n(&g_disp_refreshes, __ATOMIC_ACQUIRE);
+    const uint64_t p = __atomic_load_n(&g_disp_period_ns, __ATOMIC_RELAXED);
+    return (r + 1 + (p && w && t > w ? (t - w) / p : 0)) * gain;
+}
+
+/* The first step of the grid (pd apart) from slot on where a frame of
+ * every keeps within the refreshes; taken when `take` (it goes there). */
+static uint64_t cap_refresh_slot(uint64_t slot, uint64_t pd, uint64_t every, bool take)
+{
+    const uint64_t p = __atomic_load_n(&g_disp_period_ns, __ATOMIC_RELAXED);
+    if (!p || !pd || !every) {
+        return slot;
+    }
+    /* (the vsyncs' period whole steps of the grid's, else no count to go by:
+     * one a step and a half counted as two or one lets too many or too few) */
+    const uint64_t gain = (p + pd / 2) / pd, cost = (every + pd / 2) / pd;
+    if (gain < 1 || gain > 4 || cost < 1 || cost > 4 || llabs((int64_t)p - (int64_t)(gain * pd)) > (int64_t)(pd / 10)) {
+        return slot;
+    }
+    while (__atomic_exchange_n(&g_cap_rf.lock, 1u, __ATOMIC_ACQUIRE)) {
+    }
+    if (gain != g_cap_rf.gain || cost != g_cap_rf.cost) {
+        g_cap_rf.gain = gain;
+        g_cap_rf.cost = cost;
+        g_cap_rf.used = cap_refresh_units(slot, gain) - gain;
+    }
+    for (unsigned k = 0; k < 8 && g_cap_rf.used + cost > cap_refresh_units(slot, gain) + CAP_CREDIT * cost; k++) {
+        slot += pd;
+    }
+    if (take) {
+        /* (from the start of the refresh under way at the least: no
+         * refreshes left unused before it kept for later) */
+        const uint64_t u = cap_refresh_units(slot, gain) - gain;
+        g_cap_rf.used = (g_cap_rf.used > u ? g_cap_rf.used : u) + cost;
+    }
+    __atomic_store_n(&g_cap_rf.lock, 0u, __ATOMIC_RELEASE);
+    return slot;
+}
+
+/* Unlocked's limit at the display's rate (or Up to that rate) on a 120 Hz
+ * or faster mode: a frame that comes a period of the limit or more after
+ * the last one's (the limit holds none of it) flips at once, not on the
+ * display's next vsync's place. Held to it, it waited half a refresh on
+ * average, the guest's next frame with it: 007 Everything or Nothing at
+ * Unlocked on a 280 Hz display, 1 ms a frame of 11 at 85 fps (#429); and a
+ * variable refresh rate display, which refreshes as the presents come, gains
+ * nothing by it. At 60 Hz the refresh is long, a picture's place in it what
+ * keeps a steady rate even: held as before. */
+#define LATE_UNHELD_PD 8400000ull   /* a 120 Hz mode's period, a little over */
+
+static bool late_unheld(uint64_t t, uint64_t last)
+{
+    const uint64_t cap = __atomic_load_n(&g_cap_ns, __ATOMIC_RELAXED);
+    const uint64_t nominal = __atomic_load_n(&g_disp_nominal_ns, __ATOMIC_RELAXED);
+    return cap && nominal && nominal < LATE_UNHELD_PD && llabs((int64_t)cap - (int64_t)nominal) <= (int64_t)(nominal / 100) &&
+           t >= last + cap;
+}
+
+static uint64_t cap_slot(uint64_t t, uint64_t last, uint64_t vs, uint64_t pd, int64_t at)
+{
+    const uint64_t cap = __atomic_load_n(&g_cap_ns, __ATOMIC_RELAXED);
+    const uint64_t earliest = last + cap - pd / 2;
+    uint64_t from = t > pd / 4 ? t - pd / 4 : 0;
+    from = from > earliest ? from : earliest;
+    return cap_refresh_slot(grid_at_or_after(from, vs, pd, at), pd, cap, false);
+}
 
 static uint64_t wait_vblank(uint64_t next, uint64_t last)
 {
@@ -820,18 +1489,55 @@ static uint64_t wait_vblank(uint64_t next, uint64_t last)
          * 2 flips on the second) as they come. */
         static uint32_t s_stall;
         static uint64_t s_frame_t;
+        /* A limit of whole refreshes of the display (Up to 30 or 60 on a
+         * 60 Hz one, Unlocked's limit at the display's rate): each frame's
+         * first early vblank on the display's vsyncs, where the vblank keeps
+         * to them (display_grid), at least the limit's refreshes after the
+         * last frame's. On a grid of its own, the limit's period beside the
+         * display's, the frames fell anywhere in a refresh, and those near a
+         * vsync were shown a refresh early or late: Otogi at Up to 30 with
+         * one picture in four on for 50 or 17 ms instead of 33 (12 s at 60 Hz
+         * with V-Sync), Crash Bandicoot's 60 fps at Up to 60 without V-Sync
+         * one in four 8 or 26 ms; another run's at the display's limit, on
+         * the same grid, none, its phase by chance. */
+        uint64_t gvs = 0, gpd = 0;
+        int64_t gat = 0;
+        bool gtimed;
+        const bool aligned = cap_grid(&gvs, &gpd, &gat, &gtimed);
         for (uint64_t t = now_ns(); t < next; t = now_ns()) {
-#ifdef NC_DESKTOP
             const uint32_t seen = __atomic_load_n(&g_flip_waits, __ATOMIC_ACQUIRE);
-#endif
             const uint32_t stall = hle_pb_flip_stalls();
             const bool paced = !g_cap_ns || stall == s_stall || t - s_frame_t >= g_cap_ns;
-            if (t - last >= EARLY_GAP_NS && hle_pb_flip_waiting() &&
+            const uint64_t gap = stall == s_stall ? EARLY_GAP_AGAIN_NS : EARLY_GAP_NS;
+            if (t - last >= gap && hle_pb_flip_waiting() &&
                 !(ld(NV_PCRTC_INTR_0) & PCRTC_VBLANK)) {
+                if (aligned && stall != s_stall) {
+                    const uint64_t slot = cap_slot(t, s_frame_t, gvs, gpd, gat);
+                    if (t + EARLY_POLL_NS >= slot) {
+                        cap_refresh_slot(slot, gpd, g_cap_ns, true);
+                        s_stall = stall;
+                        s_frame_t = slot;
+                        frame_due(slot);
+                        return t;
+                    }
+                    if (late_unheld(t, s_frame_t) && cap_refresh_slot(t, gpd, g_cap_ns, false) <= t + EARLY_POLL_NS) {
+                        cap_refresh_slot(t, gpd, g_cap_ns, true);
+                        s_stall = stall;
+                        s_frame_t = t;
+                        return frame_due(t);
+                    }
+                    const uint64_t until = next < slot ? next : slot;
+                    const struct timespec ts = {(time_t)(until / 1000000000ull), (long)(until % 1000000000ull)};
+                    clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
+                    continue;
+                }
                 if (paced) {
                     if (stall != s_stall) {
                         s_stall = stall;
-                        s_frame_t = t;
+                        /* on the limit's grid while frames keep up with it (the
+                         * timer wakes a little late), else from now */
+                        s_frame_t = g_cap_ns && t - s_frame_t < 2 * g_cap_ns ? s_frame_t + g_cap_ns : t;
+                        return frame_due(on_limit(t, s_frame_t));
                     }
                     return t;
                 }
@@ -841,23 +1547,85 @@ static uint64_t wait_vblank(uint64_t next, uint64_t last)
                 clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
                 continue;
             }
-#ifdef NC_DESKTOP
             /* waiting for a stall (not for the guest's handler to take the
              * last vblank: that it is polled for): until the stall, or a ms
              * short of the vblank due (its wait's timeout is in whole ms) */
-            if (!hle_pb_flip_waiting() && t - last >= EARLY_GAP_NS && next - t > 1500000) {
+            const bool waiting = hle_pb_flip_waiting();
+            if (!waiting && t - last >= EARLY_GAP_NS && next - t > 1500000) {
                 WaitOnAddress((void *)&g_flip_waits, (void *)&seen, 4, (unsigned)((next - t - 500000) / 1000000));
                 continue;
             }
-#endif
-            const uint64_t until = next < t + EARLY_POLL_NS ? next : t + EARLY_POLL_NS;
+            /* a waiting frame's vblank the guest's handler has yet to take:
+             * till it acknowledges it (nv2a_write wakes this), a ms at most;
+             * polled, a frame's second vblank came 0.5 ms after it at best
+             * (the timer's least wait here, below) */
+            if (waiting && (ld(NV_PCRTC_INTR_0) & PCRTC_VBLANK) && next - t > 1500000) {
+                WaitOnAddress((void *)&g_flip_waits, (void *)&seen, 4, 1);
+                continue;
+            }
+            /* The gap's end, near: waited out on the clock. Windows' timers
+             * end half a millisecond late at best (a high resolution one's
+             * wait of 50, 100 or 250 us took 0.51 to 0.53 ms here): 007
+             * Everything or Nothing uncapped waited 0.5 ms a frame for its
+             * second vblank instead of the 0.1 ms gap (#429). */
+            if (waiting && t - last < gap && last + gap - t <= SPIN_NS) {
+                spin_until(last + gap < next ? last + gap : next);
+                continue;
+            }
+            uint64_t until = next < t + EARLY_POLL_NS ? next : t + EARLY_POLL_NS;
+            if (waiting && t - last < gap && last + gap < until) {
+                until = last + gap;             /* the gap's end, not a poll's */
+            }
             const struct timespec ts = {(time_t)(until / 1000000000ull), (long)(until % 1000000000ull)};
             clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
+        }
+        /* The vblank due, a waiting frame's first: under a limit, not before
+         * the limit's period after the last frame's either. It came at the
+         * display's rate, and a frame of a presentation interval of 2 had its
+         * second at once: Prince of Persia - Warrior Within ran at 53 fps
+         * under Up to 30, at 56 under Up to 60; a frame of 1 flipped at the
+         * display's rate whatever the limit below it. */
+        if (aligned && hle_pb_flip_waiting() && hle_pb_flip_stalls() != s_stall) {
+            /* the vblank due, a waiting frame's first, on the display's grid
+             * too: held till its vsync's place if it comes before */
+            const uint64_t slot = cap_slot(now_ns(), s_frame_t, gvs, gpd, gat);
+            for (uint64_t t = now_ns(); t + EARLY_POLL_NS < slot && hle_pb_flip_waiting(); t = now_ns()) {
+                const uint64_t u = slot < t + EARLY_POLL_NS * 4 ? slot : t + EARLY_POLL_NS * 4;
+                const struct timespec ts = {(time_t)(u / 1000000000ull), (long)(u % 1000000000ull)};
+                clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
+            }
+            const uint64_t t = now_ns();
+            if (hle_pb_flip_waiting() && hle_pb_flip_stalls() != s_stall) {
+                cap_refresh_slot(slot, gpd, g_cap_ns, true);
+                s_stall = hle_pb_flip_stalls();
+                s_frame_t = slot;
+                frame_due(slot > next ? slot : next);
+            }
+            return t > next ? t : next;
+        }
+        if (g_cap_ns && hle_pb_flip_waiting() && hle_pb_flip_stalls() != s_stall &&
+            now_ns() < s_frame_t + g_cap_ns) {
+            /* (held only while it would come before the limit allows: past
+             * that, as it always came) */
+            const uint64_t until = s_frame_t + g_cap_ns;
+            for (uint64_t t = now_ns(); t < until && hle_pb_flip_waiting(); t = now_ns()) {
+                const uint64_t u = until < t + EARLY_POLL_NS * 4 ? until : t + EARLY_POLL_NS * 4;
+                const struct timespec ts = {(time_t)(u / 1000000000ull), (long)(u % 1000000000ull)};
+                clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
+            }
+            const uint64_t t = now_ns();
+            if (hle_pb_flip_waiting() && hle_pb_flip_stalls() != s_stall) {
+                s_stall = hle_pb_flip_stalls();
+                s_frame_t = until;          /* on the limit's grid (the wake's overshoot left out) */
+                return frame_due(on_limit(t, until > next ? until : next));
+            }
+            return t > next ? t : next;
         }
         /* the vblank due takes a waiting frame on: the limit counts from it */
         if (hle_pb_flip_waiting() && hle_pb_flip_stalls() != s_stall) {
             s_stall = hle_pb_flip_stalls();
             s_frame_t = next;
+            frame_due(next);
         }
         return next;
     }
@@ -867,9 +1635,39 @@ static uint64_t wait_vblank(uint64_t next, uint64_t last)
     return next;
 }
 
+/* A vblank thread that woke late (held up: a loaded PC, a laptop's power
+ * saving putting the run on its slow cores and its timers together) sent
+ * the vblanks it had missed one after the other, as fast as the guest took
+ * them; a game that flips at each vblank flipped at that rate (made to stall
+ * for 150 ms: 7 vblanks 0.0 ms apart after it), and its fps count read over
+ * its rate after reading under it. The console's vblanks come at their time
+ * whatever the CPU does, and a guest that takes its interrupt late takes one:
+ * the vblanks missed by more than a period are dropped, the grid kept, and
+ * the first few reported (each its lateness). */
+static uint64_t late_skip(uint64_t at, uint64_t step)
+{
+    const uint64_t t = now_ns();
+    if (!step || t <= at + step) {
+        return at;
+    }
+    const uint64_t n = (t - at) / step;
+    static unsigned s_logged;
+    const unsigned c = ++s_logged;
+    if (c <= 8 || !(c & (c - 1))) {
+        nc_log("xbased-native", "nv2a: the vblank thread woke %.1f ms late: %llu vblanks dropped, not sent "
+               "one after the other (#%u)", (double)(t - at) / 1e6, (unsigned long long)n, c);
+    }
+    return at + n * step;
+}
+
 static void *vblank_thread(void *arg)
 {
     nc_pause_register("vblank");
+#ifdef _WIN32
+    /* the console's clock: before the emulation's busy threads (the vCPU's
+     * is above normal), which a loaded PC can't run all at once */
+    nc_win_thread_priority(2);
+#endif
     uint64_t next = now_ns();
     for (;;) {
         if (nc_paused()) {
@@ -878,8 +1676,9 @@ static void *vblank_thread(void *arg)
             nc_pause_wait();
             next = now_ns();
         }
-        const uint64_t due = next_vblank(next);
-        next = wait_vblank(due, next);
+        const uint64_t prev = next;
+        const uint64_t due = next_vblank(prev);
+        next = wait_vblank(due, prev);
         __atomic_store_n(&g_last_vblank_ns, next, __ATOMIC_RELEASE);
         __atomic_fetch_or(reg(NV_PCRTC_INTR_0), PCRTC_VBLANK, __ATOMIC_ACQ_REL);
         __atomic_fetch_add(&g_vblanks, 1, __ATOMIC_RELAXED);
@@ -890,8 +1689,11 @@ static void *vblank_thread(void *arg)
         }
         if (g_census.on && next - g_census.t_log >= 1000000000ull) {
             g_census.t_log = next;
-            census_log();
+            if (XBASED_DIAG) {
+                census_log();
+            }
         }
+        next = late_skip(next, due > prev ? due - prev : __atomic_load_n(&g_frame_ns, __ATOMIC_RELAXED));
     }
     return NULL;
 }
@@ -905,10 +1707,16 @@ void nc_dev_nv2a_set_ram(uint32_t bytes)
 
 void nc_dev_nv2a_init(void)
 {
-    g_regs = calloc(1, NV2A_SIZE); /* pages are touched only where the guest writes */
+    g_regs = calloc(1, NV2A_SIZE + 16); /* pages are touched only where the guest writes (a word of slack past the end) */
     nc_wr32(g_regs + NV_PMC_BOOT_0, 0x02A000A1u);
     nc_wr32(g_regs + NV_PFB_CSTATUS, 64u << 20);
-    char v[PROP_VALUE_MAX] = "";
+    /* What the console's own start-up leaves in them, for code that programs
+     * the chip itself rather than through D3D (pbkit checks both before it
+     * sets its channel up, and gives up on a core clock that isn't the
+     * console's 233.33 MHz: 16.67 MHz * 28 / 2). */
+    nc_wr32(g_regs + NV_PFB_CFG0, 3);                       /* memory partitions */
+    nc_wr32(g_regs + NV_PRAMDAC_NVPLL_COEFF, 0x00011C01u);  /* P 1, N 28, M 1 */
+    char v[NC_PROP_VALUE_MAX] = "";
     hle_prop_get("debug.xbased.nvcensus", v);
     const char *e = getenv("NC_NV2A_CENSUS");
     g_census.on = !strcmp(v, "1") || (e && !strcmp(e, "1"));
@@ -925,23 +1733,149 @@ void nc_dev_nv2a_init(void)
  * times this; a frame-locked title paced by vblanks then runs that much
  * faster unless the mod halves its steps. */
 static unsigned g_mode_hz = 60, g_vblank_mul = 1;
+static bool g_pal60_vblank;     /* a 50 Hz mode's vblank at 60 Hz (nc_dev_nv2a_pal60_vblank) */
 
 void nc_dev_nv2a_refresh(unsigned hz)
 {
     g_mode_hz = hz == 50 ? 50 : 60;
-    const uint64_t f = (hz == 50 ? 20000000ull : FRAME_NS) / g_vblank_mul;
+    const unsigned run = g_mode_hz == 50 && g_pal60_vblank ? 60 : g_mode_hz;
+    const uint64_t f = (run == 50 ? 20000000ull : FRAME_NS) / g_vblank_mul;
     if (__atomic_exchange_n(&g_frame_ns, f, __ATOMIC_RELAXED) != f) {
-        nc_log("xbased-native", "nv2a: vblank at %u Hz (the video mode%s)", g_mode_hz * g_vblank_mul,
+        nc_log("xbased-native", "nv2a: vblank at %u Hz (the video mode%s%s)", run * g_vblank_mul,
+               run != g_mode_hz ? " at 50 Hz, PAL-60's rate" : "",
                g_vblank_mul > 1 ? ", a mod's rate" : "");
+    }
+}
+
+void nc_dev_nv2a_pal60_vblank(bool on)
+{
+    g_pal60_vblank = on;
+    nc_dev_nv2a_refresh(g_mode_hz);
+}
+
+/* A standard-definition or 480p mode's width by its timing (the AV mode's
+ * bits 15:8), as titles' frame buffers show them: 640 at 0x01, 0x03, 0x05,
+ * 0x07 (480p), 0x0D - 0x0F; 720 at 0x02, 0x04, 0x08 (480p). 0 for the others
+ * (HD among them): the frame buffer's pitch tells. */
+static uint32_t av_mode_width(uint32_t mode)
+{
+    switch ((mode >> 8) & 0xFFu) {
+    case 0x01: case 0x03: case 0x05: case 0x07: case 0x0D: case 0x0E: case 0x0F:
+        return 640;
+    case 0x02: case 0x04: case 0x08:
+        return 720;
+    default:
+        return 0;
     }
 }
 
 void nc_dev_nv2a_display_mode(uint32_t pitch, uint32_t xfmt, unsigned hz, uint32_t fb)
 {
-    hle_pb_display_mode(pitch, xfmt, hz);
+    hle_pb_display_mode(pitch, xfmt, hz, av_mode_width(__atomic_load_n(&g_av_mode, __ATOMIC_RELAXED)));
     if (fb) {
         hle_pb_display_fb(fb);
     }
+}
+
+
+void nc_dev_nv2a_av_mode_set(uint32_t mode)
+{
+    __atomic_store_n(&g_av_mode, mode, __ATOMIC_RELAXED);
+}
+
+uint32_t nc_dev_nv2a_av_mode(void)
+{
+    return __atomic_load_n(&g_av_mode, __ATOMIC_RELAXED);
+}
+
+static uint32_t g_av_title;
+
+/* Each title's shape as last seen (1 4:3, 2 16:9), kept across runs in the
+ * HLE cache's folder (shapes.txt, "<title id> <shape>" lines): a savestate
+ * from before the shape was saved in it (NV2A v1, v2) has nothing that tells
+ * at 480p, whose AV mode is the same for both, and its title doesn't set the
+ * mode again. Buffy the Vampire Slayer and XIII, 4:3 at 480p, came up 16:9
+ * (the console's setting) from every such state. */
+#define SHAPES_MAX 4096
+
+static unsigned shapes_read(uint32_t (*e)[2], unsigned cap)
+{
+    char path[512];
+    snprintf(path, sizeof(path), "%sshapes.txt", hle_host_base_path());
+    FILE *f = fopen(path, "r");
+    unsigned n = 0;
+    if (f) {
+        unsigned id, shape;
+        while (n < cap && fscanf(f, "%x %u", &id, &shape) == 2) {
+            e[n][0] = id;
+            e[n][1] = shape;
+            n++;
+        }
+        fclose(f);
+    }
+    return n;
+}
+
+static void shape_remember(uint32_t id, uint32_t shape)
+{
+    static uint32_t s_id, s_shape;      /* the last one written (a title sets the mode again and again) */
+    if (!id || !shape || (id == s_id && shape == s_shape)) {
+        return;
+    }
+    s_id = id;
+    s_shape = shape;
+    static uint32_t e[SHAPES_MAX][2];
+    unsigned n = shapes_read(e, SHAPES_MAX), i = 0;
+    while (i < n && e[i][0] != id) {
+        i++;
+    }
+    if (i < n && e[i][1] == shape) {
+        return;
+    }
+    if (i == n) {
+        if (n == SHAPES_MAX) {
+            return;
+        }
+        n++;
+    }
+    e[i][0] = id;
+    e[i][1] = shape;
+    char path[512], tmp[520];
+    snprintf(path, sizeof(path), "%sshapes.txt", hle_host_base_path());
+    snprintf(tmp, sizeof(tmp), "%s.new", path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) {
+        return;
+    }
+    for (unsigned k = 0; k < n; k++) {
+        fprintf(f, "%08X %u\n", e[k][0], e[k][1]);
+    }
+    fclose(f);
+    remove(path);
+    rename(tmp, path);
+}
+
+uint32_t nc_dev_nv2a_av_title_remembered(void)
+{
+    static uint32_t e[SHAPES_MAX][2];
+    const unsigned n = shapes_read(e, SHAPES_MAX);
+    for (unsigned i = 0; i < n; i++) {
+        if (e[i][0] == g_title_id && (e[i][1] == 1 || e[i][1] == 2)) {
+            return e[i][1];
+        }
+    }
+    return 0;
+}
+
+void nc_dev_nv2a_av_title_set(uint32_t shape)
+{
+    __atomic_store_n(&g_av_title, shape, __ATOMIC_RELAXED);
+    shape_remember(g_title_id, shape);
+}
+
+uint32_t nc_dev_nv2a_av_title(void)
+{
+    return __atomic_load_n(&g_av_title, __ATOMIC_RELAXED);
 }
 
 void nc_dev_nv2a_vblank_multiply(unsigned n)
@@ -953,6 +1887,70 @@ void nc_dev_nv2a_vblank_multiply(unsigned n)
 uint64_t hle_host_vblank_count(void)
 {
     return __atomic_load_n(&g_vblanks, __ATOMIC_RELAXED);
+}
+
+/* A flip's vblank, the one its frame is due on screen from: the last one's,
+ * or the next one's for a flip in the last quarter of a frame, which on the
+ * console is on screen whole from the next scan (a vblank handler's flip
+ * comes just after its vblank). Total Immersion Racing flips its IMMEDIATE
+ * presents 1.4 ms before each vblank: due at the one before, its pictures
+ * were ready 17 ms after it, later than any lead, and went to the screen as
+ * they came, untimed, wherever its flips fell against the vsyncs (3 ms
+ * before one: in one run of 12 s 19 never shown). */
+uint64_t hle_host_flip_vblank_ns(void)
+{
+    const uint64_t last = __atomic_load_n(&g_last_vblank_ns, __ATOMIC_ACQUIRE);
+    const uint64_t frame = __atomic_load_n(&g_frame_ns, __ATOMIC_RELAXED);
+    const uint64_t now = now_ns();
+    /* a trap's handler's flip on its pace: due at its slot, the place the
+     * pace gave it, a little before or after (held to it, or let go less
+     * than an eighth of the pace early): at 120 Hz Total Immersion Racing's
+     * slots at Up to 30 fell between two vblanks, its flips went to the one
+     * before, 8 ms earlier, ready 12 ms after it and 18 ms to the screen
+     * (12 where they fell on vblanks); on a variable refresh rate display
+     * the pace's own instants */
+    /* (a flip that came late, up to half its pace past the slot it is on:
+     * pbmode.c pace_flip) */
+    const uint64_t ts = __atomic_load_n(&g_trap_slot_ns, __ATOMIC_ACQUIRE);
+    const uint64_t te = __atomic_load_n(&g_trap_every_ns, __ATOMIC_RELAXED);
+    const uint64_t late = te / 2 > FRAME_DUE_SPAN ? te / 2 + EARLY_POLL_NS : FRAME_DUE_SPAN;
+    static uint64_t s_given;    /* the trap's pace's slot given last */
+    if (ts && now + FRAME_DUE_SPAN >= ts && now < ts + late) {
+        /* a slot is one picture's: one that comes before the pace has
+         * moved on (a late frame on its slot, the next drawn at once after
+         * it) is due at the slot after the last one given (it was due at the
+         * same instant as that one, or a slot before it, one never on
+         * screen) */
+        const uint64_t d = te && ts <= s_given && s_given - ts < te ? s_given + te : ts;
+        s_given = d;
+        return d;
+    }
+    /* On the pace, outside its slot's window (the decoder met the flip
+     * before pace_flip, or a while after): the slot after the last one given,
+     * the one a picture a slot keeps to, when that is within a slot of now.
+     * The vblank's rules below gave such flips an instant off the pace's grid
+     * (at Up to 60 the console's 59.94 Hz vblank drifts past the limit's 60:
+     * Republic Commando had one picture due 2 to 10 ms after the one before
+     * and the next 30 to 23 after it, a few times in 30 s), or the last
+     * one's. */
+    if (ts && te && s_given && now < ts + 3 * te && now + te > s_given + te && now < s_given + 2 * te) {
+        s_given += te;
+        return s_given;
+    }
+    /* a limit's frame: due at its first early vblank's place (frame_due) */
+    const uint64_t fd = __atomic_load_n(&g_frame_due_ns, __ATOMIC_ACQUIRE);
+    uint64_t d = fd && __atomic_load_n(&g_uncap_on, __ATOMIC_RELAXED) && now + EARLY_POLL_NS >= fd && now < fd + FRAME_DUE_SPAN
+                     ? fd
+                     : last && now >= last + frame - frame / 4 && now < last + frame + frame / 2 ? last + frame : last;
+    /* and a flip on the trap's pace those rules put at the slot given last,
+     * before it or less than half a slot after it (a late frame drawn at once
+     * after the one before: due at its instant, one of the two never on
+     * screen) is on the slot after it */
+    if (ts && te && s_given && now < ts + 3 * te && d < s_given + te / 2 && s_given + te < now + 2 * te) {
+        s_given += te;
+        d = s_given;
+    }
+    return d;
 }
 
 int64_t hle_host_vblank_period_ns(void)
@@ -992,9 +1990,7 @@ void hle_host_gpu_irq_update(void)
 
 void hle_host_pb_mode(bool on)
 {
-#ifdef NC_DESKTOP
     hle_pb_on_flip_wait(flip_waits);
-#endif
     __atomic_store_n(&g_pbmode, on, __ATOMIC_RELEASE);
     nc_log("xbased-native", "nv2a: push-buffer mode %s", on ? "on" : "off");
 }
@@ -1024,7 +2020,7 @@ static void misc_write(void *opaque, uint32_t off, uint64_t value, unsigned size
 
 void nc_dev_misc_init(void)
 {
-    g_misc = calloc(1, MISC_SIZE);
+    g_misc = calloc(1, MISC_SIZE + 16);
     const NcMmioDev dev = {"misc", MISC_BASE, MISC_SIZE, misc_read, misc_write, NULL};
     nc_mmio_register(&dev);
 }
@@ -1034,6 +2030,9 @@ void nc_dev_misc_init(void)
 typedef struct NcNv2aState {
     uint64_t vblanks, frame_ns;
     uint32_t npages;
+    uint32_t pt_set;                /* (v2: the PTIMER rework's, kept 0 here for the record's layout) */
+    uint64_t pt_ticks, pt_ns;
+    uint32_t av_mode, av_title;     /* (v3) the AV mode and the title's shape: g_av_mode, g_av_title */
 } NcNv2aState;
 
 typedef struct NcMiscState {
@@ -1095,7 +2094,8 @@ static bool pages_get(NcRd *r, uint8_t *base, uint32_t size, uint32_t n)
 bool nc_nv2a_state_save(NcBuf *b)
 {
     const NcNv2aState st = {__atomic_load_n(&g_vblanks, __ATOMIC_RELAXED), g_frame_ns,
-                            pages_put(NULL, g_regs, NV2A_SIZE, true)};
+                            pages_put(NULL, g_regs, NV2A_SIZE, true), 0, 0, 0,
+                            nc_dev_nv2a_av_mode(), nc_dev_nv2a_av_title()};
     nc_rec_put(b, &nc_rec_NcNv2aState, &st);
     pages_put(b, g_regs, NV2A_SIZE, false);
     return true;
@@ -1103,8 +2103,10 @@ bool nc_nv2a_state_save(NcBuf *b)
 
 bool nc_nv2a_state_load(NcRd *r, unsigned v)
 {
-    NcNv2aState st = {0, FRAME_NS, 0};
+    NcNv2aState st = {0, FRAME_NS, 0, 0, 0, 0, 0, 0};
     nc_rec_get(r, &nc_rec_NcNv2aState, &st, v);
+    nc_dev_nv2a_av_mode_set(st.av_mode);    /* (v1 - v2: 0, not known; kstate.c looks for the shape) */
+    nc_dev_nv2a_av_title_set(st.av_title);
     if (!pages_get(r, g_regs, NV2A_SIZE, st.npages)) {
         return false;
     }
@@ -1115,6 +2117,10 @@ bool nc_nv2a_state_load(NcRd *r, unsigned v)
     g_last_vblank_ns = now_ns();
     g_disp_vsync_ns = 0;
     g_pick_off_ns = -1;
+    memset(g_pick_step, 0, sizeof(g_pick_step));    /* the pickups' turn counted afresh */
+    g_pick_turn = 0;
+    g_pick_last = -1;
+    g_pick_n = 0;
     if (ld(NV_PTIMER_ALARM_0) || ld(NV_PTIMER_INTR_EN_0)) {
         alarm_set();                    /* due from the state's alarm, on its clock */
     }

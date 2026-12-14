@@ -31,7 +31,6 @@ typedef struct Snap {
     int64_t acc[HLE_HT_N][HLE_ACT_N];   /* in-progress spans included */
     uint32_t n[HLE_HT_N][HLE_ACT_N];
     uint64_t draws, swaps, vblanks, tl_sub, tl_done;
-    uint64_t dvd_ops, dvd_bytes, dvd_ns;
     unsigned jit;
     int64_t cpu_ns[HLE_HT_N];
 } Snap;
@@ -39,7 +38,7 @@ typedef struct Snap {
 typedef struct Eip {
     uint32_t eip[EIP_SLOTS], cnt[EIP_SLOTS];
     uint32_t n, halted;
-    uint32_t host_jit, host_call;       /* host code samples: FEX / kernel calls */
+    uint32_t host_jit, host_call;       /* host code samples: the translator / kernel calls */
 } Eip;
 
 typedef struct Last {
@@ -71,6 +70,9 @@ static struct {
     float stutter_ms_env, hang_ms;
     clockid_t clk[HLE_HT_N];
     bool clk_ok[HLE_HT_N];
+#ifdef _WIN32
+    uintptr_t wclk[HLE_HT_N];           /* (nc_thread_cpu_clock: winpthreads' clocks gave none) */
+#endif
     /* the open window */
     bool have_win, paused;
     Snap win;
@@ -134,7 +136,12 @@ void hle_hitch_thread(int slot)
     memset(h, 0, sizeof(*h));
     h->since = hle_prof_now();
     h->act = HLE_ACT_RUN;
+#ifdef _WIN32
+    /* (a slot's again, a restart's: its old handle left open, a reader may hold it) */
+    __atomic_store_n(&g_h.wclk[slot], nc_thread_cpu_clock(pthread_self()), __ATOMIC_RELEASE);
+#else
     g_h.clk_ok[slot] = pthread_getcpuclockid(pthread_self(), &g_h.clk[slot]) == 0;
+#endif
 }
 
 void hle_hitch_gpu_done(void)
@@ -144,11 +151,22 @@ void hle_hitch_gpu_done(void)
 
 static int64_t cpu_ns(int slot)
 {
+#ifdef _WIN32
+    return (int64_t)nc_thread_cpu_ns(__atomic_load_n(&g_h.wclk[slot], __ATOMIC_ACQUIRE));
+#else
     struct timespec ts;
     if (!g_h.clk_ok[slot] || clock_gettime(g_h.clk[slot], &ts)) {
         return 0;
     }
     return ts.tv_sec * 1000000000ll + ts.tv_nsec;
+#endif
+}
+
+bool hle_hitch_cpu(int slot, uint64_t *ns)
+{
+    const int64_t v = slot >= 0 && slot < HLE_HT_N ? cpu_ns(slot) : 0;
+    *ns = (uint64_t)v;
+    return v > 0;
 }
 
 /* Racy reads of the other threads' counters: diagnostics only. */
@@ -175,9 +193,6 @@ static void snap_take(Snap *s)
     s->vblanks = hle_host_vblank_count();
     s->tl_sub = hle_tl_submitted();
     s->tl_done = hle_tl_completed();
-    if (!hle_host_disc_stats(&s->dvd_ops, &s->dvd_bytes, &s->dvd_ns)) {
-        s->dvd_ops = s->dvd_bytes = s->dvd_ns = 0;
-    }
     s->jit = hle_host_code_flushes();
 }
 
@@ -290,8 +305,6 @@ static void explain(const Snap *a, const Snap *b, const Eip *e, double w, char *
     unsigned ncomp = b->n[HLE_HT_RENDER][HLE_ACT_COMPILE] - a->n[HLE_HT_RENDER][HLE_ACT_COMPILE];
     double vcpu = (b->cpu_ns[HLE_HT_VCPU] - a->cpu_ns[HLE_HT_VCPU]) / 1e6;
     double rcpu = (b->cpu_ns[HLE_HT_RENDER] - a->cpu_ns[HLE_HT_RENDER]) / 1e6;
-    unsigned dops = (unsigned)(b->dvd_ops - a->dvd_ops);
-    double dmb = (b->dvd_bytes - a->dvd_bytes) / 1048576.0, dms = (b->dvd_ns - a->dvd_ns) / 1e6;
     unsigned jit = b->jit - a->jit;
     bool gpu_stuck = b->tl_done == a->tl_done && a->tl_sub > a->tl_done;
     double halted = e->n ? 100.0 * e->halted / e->n : -1.0;
@@ -317,8 +330,6 @@ static void explain(const Snap *a, const Snap *b, const Eip *e, double w, char *
         snprintf(r, rn, "decoder waited %.0f ms on the guest's GPU interrupt handler", dtrap);
     } else if (dcpu >= 0.6 * w && didle < 0.2 * w) {
         snprintf(r, rn, "decoder busy: %.0f ms CPU decoding the push buffer", dcpu);
-    } else if (dops && (dms >= 0.25 * w || (halted >= 40.0))) {
-        snprintf(r, rn, "disc reads: %u, %.1f MB, %.0f ms", dops, dmb, dms);
     } else if (jit) {
         snprintf(r, rn, "JIT cache flush (%u)", jit);
     } else if (halted >= 50.0) {
@@ -326,7 +337,7 @@ static void explain(const Snap *a, const Snap *b, const Eip *e, double w, char *
     } else if (vcpu > 0 && vcpu < 0.5 * w) {
         snprintf(r, rn, "vCPU starved: %.0f ms CPU of %.0f (host)", vcpu, w);
     } else if (e->n >= 8 && e->host_jit * 100 >= 40u * e->n) {
-        snprintf(r, rn, "JIT compiling: %u%% of the vCPU in FEX", 100 * e->host_jit / e->n);
+        snprintf(r, rn, "JIT compiling: %u%% of the vCPU in the translator", 100 * e->host_jit / e->n);
     } else if (e0) {
         snprintf(r, rn, "%s: %s %08x (%u%%)", is_host(e0) ? "vCPU in host code" : "guest CPU-bound",
                  region(e0), shown(e0), e->n ? 100 * c0 / e->n : 0);
@@ -337,15 +348,15 @@ static void explain(const Snap *a, const Snap *b, const Eip *e, double w, char *
              "vCPU cpu %.0f ms halted %.0f%% | render cpu %.0f run %.0f idle %.0f "
              "compile %.0f (%u) submit %.0f (%u) gpu %.0f display %.0f | "
              "GPU %llu/%llu, last done %.0f ms ago | swaps %llu vblanks %llu draws %llu "
-             "| dvd %u ops %.1f MB %.0f ms | jit %u | eip %08x(%s) %u, "
-             "%08x %u, %08x %u of %u, host: FEX %u kernel %u | decoder cpu %.0f idle %.0f "
+             "| jit %u | eip %08x(%s) %u, "
+             "%08x %u, %08x %u of %u, host: translator %u kernel %u | decoder cpu %.0f idle %.0f "
              "flip %.0f trap %.0f ring %.0f arena %.0f gpu %.0f",
              vcpu, halted, rcpu, rrun, idle, comp, ncomp, sub,
              b->n[HLE_HT_RENDER][HLE_ACT_SUBMIT] - a->n[HLE_HT_RENDER][HLE_ACT_SUBMIT], rgpu,
              disp, (unsigned long long)b->tl_done, (unsigned long long)b->tl_sub, since_done,
              (unsigned long long)(b->swaps - a->swaps),
              (unsigned long long)(b->vblanks - a->vblanks),
-             (unsigned long long)(b->draws - a->draws), dops, dmb, dms, jit, shown(e0),
+             (unsigned long long)(b->draws - a->draws), jit, shown(e0),
              region(e0), c0, shown(e1), c1, shown(e2), c2, e->n, e->host_jit, e->host_call,
              dcpu, didle, dflip, dtrap, dring, darena, dgpu);
 }
@@ -526,8 +537,8 @@ static bool start(void)
     }
     const char *e = getenv("XBASED_HLE_HITCH");
     g_h.started = true;
-    if (e && atoi(e) == 0) {
-        return false;
+    if (!XBASED_DIAG || (e && atoi(e) == 0)) {
+        return false;                       /* (a build made to investigate only) */
     }
     init_once();
     hle_thread_create(&g_h.th, "hle.hitch", wd_thread, NULL, HLE_THREAD_DETACHED);
@@ -809,42 +820,3 @@ void hle_hitch_frame(uint32_t id, int stage)
 
 /* ---- overlay ------------------------------------------------------------------- */
 
-static void ago(char *b, size_t n, int64_t us)
-{
-    int64_t s = us / 1000000;
-    if (s < 60) {
-        snprintf(b, n, "%llds", (long long)s);
-    } else if (s < 3600) {
-        snprintf(b, n, "%lldm%02llds", (long long)(s / 60), (long long)(s % 60));
-    } else {
-        snprintf(b, n, "%lldh%02lldm", (long long)(s / 3600), (long long)(s / 60 % 60));
-    }
-}
-
-bool hle_hitch_overlay(char *buf, size_t n)
-{
-    if (!g_hitch_on || !n) {
-        return false;
-    }
-    int64_t now = g_get_monotonic_time();
-    char a[24];
-    size_t o = 0;
-    hle_mutex_lock(&g_h.mx);
-    o += snprintf(buf + o, n - o, "stutters %u  |  hangs %u  |  dropped %u", g_h.stutters,
-                  g_h.hangs, g_h.dropped);
-    if (g_h.live && o < n) {
-        double el = t2ms(hle_prof_now() - g_h.win.t) / 1000.0;
-        o += snprintf(buf + o, n - o, "\nHANG NOW %.1fs: %s", el, g_h.live_reason);
-    } else if (g_h.last_hang.valid && o < n) {
-        ago(a, sizeof(a), now - g_h.last_hang.start_us);
-        o += snprintf(buf + o, n - o, "\nlast hang %.2fs, %s ago: %s", g_h.last_hang.ms / 1000.0,
-                      a, g_h.last_hang.reason);
-    }
-    if (g_h.last_stutter.valid && o < n) {
-        ago(a, sizeof(a), now - g_h.last_stutter.start_us);
-        o += snprintf(buf + o, n - o, "\nlast stutter %.0fms, %s ago: %s", g_h.last_stutter.ms,
-                      a, g_h.last_stutter.reason);
-    }
-    hle_mutex_unlock(&g_h.mx);
-    return true;
-}
