@@ -58,7 +58,7 @@ typedef struct Dash {
     const char *choices[3];
     int nchoices;                               /* 0: yes/no */
     void (*on_choice)(struct Dash *, int);      /* the choice, -1 backed out */
-    char ask_buf[256];
+    char ask_buf[768];
     char toast[1024];
     double toast_until;
     /* a setting's warning (dash_toast_row): the row it is about, the

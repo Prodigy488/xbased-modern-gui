@@ -384,7 +384,7 @@ void dash_choose(const char *q, const char *const *choices, int n, void (*on_cho
 {
     snprintf(D.ask_buf, sizeof(D.ask_buf), "%s", q);
     D.ask = D.ask_buf;
-    D.nchoices = n < 2 ? 2 : n > 3 ? 3 : n;
+    D.nchoices = n < 1 ? 1 : n > 3 ? 3 : n;    /* one: a notice and its OK */
     for (int i = 0; i < D.nchoices; i++) {
         D.choices[i] = choices[i];
     }
@@ -4249,16 +4249,19 @@ static void draw_ask(void)
 {
     const float W = ui_w(), H = ui_h();
     ui_rect(0, 0, W, H, (UiColor){0, 0, 0, 170});
-    /* three answers take a wider panel (and the longer questions they come with) */
-    const float w = D.nchoices == 3 ? 900 : 620, fs = D.nchoices == 3 ? 24 : 26;
+    /* three answers take a wider panel (and the longer questions they come
+     * with); a notice with its one OK the widest, its text the largest */
+    const bool notice = D.nchoices == 1;
+    const float w = notice ? (W - 80 < 1080 ? W - 80 : 1080) : D.nchoices == 3 ? 900 : 620;
+    const float fs = notice ? 28 : D.nchoices == 3 ? 24 : 26;
     /* a longer question on lines of its own, the panel taller for them */
-    char qlines[5][512];
-    const int nq = dash_wrap_lines(D.ask, fs, UI_FONT_BOLD, w - 40, qlines, 5);
+    char qlines[8][512];
+    const int nq = dash_wrap_lines(D.ask, fs, UI_FONT_BOLD, notice ? w - 60 : w - 40, qlines, notice ? 8 : 5);
     const float extra = (nq > 1 ? nq - 1 : 0) * (fs + 8);
     const float h = 230 + extra, x = (W - w) / 2, y = (H - h) / 2;
     ui_glow(W / 2, H / 2, w * 0.8f, ui_alpha(UI_GREEN, 0.18f));
     ui_round(x, y, w, h, 18, (UiColor){0x0A, 0x1C, 0x06, 0xF4});
-    ui_round_outline(x, y, w, h, 18, 2, UI_GREEN);
+    ui_round_outline(x, y, w, h, 18, notice ? 3 : 2, UI_GREEN);
     for (int i = 0; i < nq; i++) {
         ui_text_fit(W / 2, y + 50 + i * (fs + 8), qlines[i], fs, UI_FONT_BOLD, UI_WHITE, UI_ALIGN_CENTER, w - 40);
     }
@@ -4277,7 +4280,7 @@ static void draw_ask(void)
     if (sel < 0) {
         sel = D.nchoices ? 0 : 1;
     }
-    const float bw = n == 3 ? 260 : 220, gap = n == 3 ? 24 : 40, bh = 56;
+    const float bw = n == 2 ? 220 : 260, gap = n == 3 ? 24 : 40, bh = 56;
     const float x0 = x + (w - (n * bw + (n - 1) * gap)) / 2;
     for (int i = 0; i < n; i++) {
         const float bx = x0 + i * (bw + gap), by = y + 130 + extra;
@@ -4434,6 +4437,26 @@ static void ready_signal(void)
 #endif
 }
 
+#ifdef XBASED_UWP
+static void app_type_ok(Dash *d, int choice)
+{
+    (void)choice;   /* OK or Back: either closes the app */
+    d->quit = true;
+}
+
+/* Dev Home's App type gives the app 1 GB of memory instead of a Game's 5:
+ * games crawl and crash there (#734). Said before anything else, in the
+ * user's language, and the app closes on its OK to be started as a Game. */
+static void app_type_check(void)
+{
+    const unsigned long long lim = uwp_mem_limit();
+    if (lim && lim < (2048ull << 20)) {
+        const char *ok[1] = {T(S_ACCEPT)};
+        dash_choose(T(S_XBOX_APP_TYPE), ok, 1, app_type_ok);
+    }
+}
+#endif
+
 int dash_run(SDL_Window *win, const char *exe)
 {
     memset(&D, 0, sizeof(D));
@@ -4493,6 +4516,7 @@ int dash_run(SDL_Window *win, const char *exe)
     lib_scan(fv, fn);
 #ifdef XBASED_UWP
     uwp_session_start();
+    app_type_check();
 #endif
     if (cfg_bool(&D.global, "covers", true) && fn) {
         /* box art for games without, once the scan is done (lib_poll) */

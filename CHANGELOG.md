@@ -24,6 +24,16 @@
 - Mip levels and cube faces that a game draws itself were read before the
   GPU had set them up.
 
+### Xbox Series X|S
+- Call of Duty Finest Hour crashed as it started (#725). It looks for
+  controllers once, right after it starts USB, and opened one it found
+  that early before it was ready to read it. Controllers now take as long
+  to show up as on a real console.
+- Set to Dev Home's App type, xbased now opens with a large notice in your
+  language that says to switch it to Game and start it again, and it closes
+  when you accept (#734). An App only gets 1 GB of memory, so games ran
+  slowly or crashed.
+
 ## 1.3.5 (2026-12)
 
 ### New

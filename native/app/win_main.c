@@ -3587,11 +3587,21 @@ int main(int argc, char *argv[])
             nc_log("xbased-app", "%d gamepad mappings from %s", n, db);
         }
     }
+    bool app_type = false;
+#ifdef XBASED_UWP
+    if (uwp_mem_limit() && uwp_mem_limit() < (2048ull << 20)) {
+        /* Dev Home's App type (1 GB): no game, only the dashboard's notice
+         * and its OK, which closes the app (dash.c app_type_check, #734) */
+        nc_log("xbased-app", "App type: the dashboard's notice only%s", disc ? ", the game asked for left" : "");
+        disc = NULL;
+        app_type = true;
+    }
+#endif
     /* "dash" with no disc: the Xbox dashboard from the hard disk's C: drive,
      * the tray empty (its Xbox Live account pages, its settings) */
-    const bool xbox_dash = opt_flag("dash") && (!disc || !strcmp(disc, "none"));
+    const bool xbox_dash = !app_type && opt_flag("dash") && (!disc || !strcmp(disc, "none"));
     if (!xbox_dash && (!disc || !strcmp(disc, "none"))) {
-        if (opt_flag("pick")) {
+        if (!app_type && opt_flag("pick")) {
             disc = pick_disc();
             if (!disc) {
                 return 0;
