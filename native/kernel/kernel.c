@@ -1326,6 +1326,10 @@ static void kcall(NcKernel *k, NcFrame *f, unsigned ordinal)
         nc_seh_stub(k, f, ordinal);
         return;
     }
+    if (ordinal == NC_KORDINAL_GPU_SPIN) {
+        nc_kernel_gpu_spin(k, f);
+        return;
+    }
     if (ordinal == NC_KORDINAL_APU_SPIN) {
         nc_kernel_apu_spin(k, f);
         return;

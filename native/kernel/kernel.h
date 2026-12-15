@@ -44,6 +44,7 @@ extern "C" {
 #define NC_KORDINAL_SEH_RETURN    0x3F9u  /* an exception handler returned (seh.c) */
 #define NC_KORDINAL_SEH_NESTED    0x3F8u  /* the kernel's handler around a handler call */
 #define NC_KORDINAL_SEH_COLLIDED  0x3F7u  /* the same, during an unwind */
+#define NC_KORDINAL_GPU_SPIN      0x3F4u  /* D3D waits on the GPU's fence word (fixups.c) */
 #define NC_KORDINAL_APU_SPIN      0x3F5u  /* DirectSound waits on the GP DSP's mailbox (fixups.c) */
 
 enum NcKAbi { NC_KABI_STDCALL, NC_KABI_FASTCALL, NC_KABI_CDECL, NC_KABI_DATA };
@@ -460,6 +461,7 @@ void nc_kernel_set_pal60(bool on);
 void nc_kernel_set_clock(int64_t offset_ms);
 void nc_kernel_set_time_zone(int minutes_east);
 void nc_kernel_apu_spin(NcKernel *k, NcFrame *f);
+void nc_kernel_gpu_spin(NcKernel *k, NcFrame *f);
 
 /* seh.c: RtlRaiseException and RtlUnwind, and their stubs. */
 void nc_seh_register(NcKernel *k);

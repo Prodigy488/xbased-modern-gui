@@ -20,6 +20,7 @@
  */
 #include "native/kernel/kernel.h"
 #include "native/dev/dev.h"
+#include "native/core/irq.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -84,8 +85,11 @@ unsigned nc_kernel_fixups_applied(void)
     return g_applied;
 }
 
+static void fence_fixups(NcKernel *k, const HleXbeInfo *xbe);
+
 void nc_kernel_title_fixups(NcKernel *k, const HleXbeInfo *xbe)
 {
+    fence_fixups(k, xbe);
     for (unsigned i = 0; i < xbe->nsections; i++) {
         const HleXbeSection *s = &xbe->sections[i];
         if (s->vsize && section_mapped(k->vm, s->va, s->vsize)) {
@@ -370,4 +374,91 @@ void nc_kernel_apu_spin(NcKernel *k, NcFrame *f)
     }
     k->apu_spins++;
     nc_frame_set_eip(f, nc_frame_eip(f) + 4); /* past the int: the stub checks again */
+}
+
+/* D3D's wait on the GPU's fence word (D3DDevice_BlockOnFence's loop): the
+ * word is written by the GPU when it passes the fence, and the loop reads it
+ * back to back, with no kernel call:
+ *
+ *     L: mov ecx, [edx]      ; the fence the GPU has reached
+ *        mov edi, esi
+ *        sub edi, ecx
+ *        cmp eax, edi
+ *        jb  L
+ *
+ * Brothers in Arms runs it in a thread of priority 15 while its loader (priority 8)
+ * waits for the CPU: the thread held it for every frame's wait, and the load
+ * never came to an end. The loop goes to a stub that, while the fence has not
+ * come, gives the CPU to any ready thread (or waits for the next interrupt on
+ * the host), then looks again. */
+static const uint8_t k_fence_wait[] = {0x8B, 0x0A,        /* mov ecx, [edx] */
+                                       0x8B, 0xFE,        /* mov edi, esi */
+                                       0x2B, 0xF9,        /* sub edi, ecx */
+                                       0x3B, 0xC7,        /* cmp eax, edi */
+                                       0x72, 0xF6};       /* jb the mov */
+
+static uint32_t fence_stub(NcKernel *k, uint32_t va)
+{
+    uint8_t b[32];
+    unsigned n = 0;
+    b[n++] = 0x8B, b[n++] = 0x0A;
+    b[n++] = 0x8B, b[n++] = 0xFE;
+    b[n++] = 0x2B, b[n++] = 0xF9;
+    b[n++] = 0x3B, b[n++] = 0xC7;
+    b[n++] = 0x73, b[n++] = 6; /* jae out */
+    b[n++] = 0xCD, b[n++] = NC_KCALL_VECTOR;
+    b[n++] = NC_KORDINAL_GPU_SPIN & 0xFF, b[n++] = NC_KORDINAL_GPU_SPIN >> 8;
+    b[n++] = 0xEB, b[n++] = (uint8_t)-16; /* jmp L */
+    const unsigned out = n;               /* 16 */
+    const uint32_t stub = nc_kernel_code_alloc(k, out + 5);
+    if (!stub) {
+        return 0;
+    }
+    b[n++] = 0xE9;
+    const uint32_t rel = (va + sizeof(k_fence_wait)) - (stub + out + 5);
+    memcpy(b + n, &rel, 4);
+    n += 4;
+    memcpy(nc_vm_host(k->vm, stub), b, n);
+    return stub;
+}
+
+void nc_kernel_gpu_spin(NcKernel *k, NcFrame *f)
+{
+    nc_frame_set_eip(f, nc_frame_eip(f) + 4); /* past the int: the stub reads the fence again */
+    NcThread *cur = k->current;
+    for (unsigned i = 0; i < k->threads_hi; i++) {
+        const NcThread *t = &k->threads[i];
+        if (t != cur && t->state == NC_T_READY && !t->suspend) {
+            nc_ps_yield(k);     /* to any ready thread, a lower priority one too */
+            return;
+        }
+    }
+    nc_irq_idle_wait(0, 20000); /* nothing else to run: wait for the next interrupt */
+    nc_ke_update_time(k);
+}
+
+static void fence_fixups(NcKernel *k, const HleXbeInfo *xbe)
+{
+    for (unsigned i = 0; i < xbe->nsections; i++) {
+        const HleXbeSection *s = &xbe->sections[i];
+        if (!s->vsize || !section_mapped(k->vm, s->va, s->vsize)) {
+            continue;
+        }
+        const uint8_t *base = nc_vm_host(k->vm, s->va);
+        const uint8_t *p = base, *end = base + s->vsize;
+        while ((p = memmem(p, (size_t)(end - p), k_fence_wait, sizeof(k_fence_wait))) != NULL) {
+            const uint32_t va = s->va + (uint32_t)(p - base);
+            const uint32_t stub = fence_stub(k, va);
+            if (stub) {
+                uint8_t *site = nc_vm_host(k->vm, va);
+                const uint32_t rel = stub - (va + 5);
+                site[0] = 0xE9;
+                memcpy(site + 1, &rel, 4);
+                memset(site + 5, 0x90, sizeof(k_fence_wait) - 5);
+                nc_log("xbased-native", "fixups: D3D fence wait at %08x (%s) gives the CPU away while it waits (stub %08x)",
+                       va, s->name, stub);
+            }
+            p += sizeof(k_fence_wait);
+        }
+    }
 }

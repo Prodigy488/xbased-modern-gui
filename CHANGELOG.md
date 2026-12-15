@@ -1,3 +1,14 @@
+## 1.3.6.12 (Modern GUI fork)
+
+- Fixed Brothers in Arms: Earned in Blood and Road to Hill 30 never finishing their load (the LOADING bar
+  stopped at 40-45% for good). The games draw their loading screen in a thread that waits for the GPU's
+  fence in a tight loop, at a higher priority than the thread that loads. The loop never gave the CPU
+  back, so the loader got none of it. The wait now hands the CPU to any thread that is ready (or waits for
+  the next interrupt) while the fence has not come. Both games now load from a clean start and go on into
+  their opening cutscene and mission at 30 fps, with no input from the keyboard. The same loop is in D3D
+  of other games; it is patched only where the exact bytes are found.
+- Cars: not changed. Its 12-17 fps in Radiator Springs is not explained yet.
+
 ## 1.3.6.11 (Modern GUI fork)
 
 - Fixed Jedi Academy (and every game) showing its own, un-upscaled textures after the Upscaling look was changed.
