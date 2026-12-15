@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="210" viewBox="0 0 760 210" font-family="Segoe UI,Helvetica,Arial,sans-serif">
+<rect width="100%" height="100%" rx="12" fill="#0d1117"/>
+<text x="24" y="38" fill="#e6edf3" font-size="20" font-weight="700">xbased compatibility: 739 games tested</text>
+<text x="24" y="60" fill="#8b949e" font-size="12">Each game booted for about 30 seconds with a few button presses (a smoke test, not a playthrough)</text>
+<clipPath id="c"><rect x="24" y="76" width="712" height="26" rx="6"/></clipPath><g clip-path="url(#c)">
+<rect x="24.0" y="76" width="619.5" height="26" fill="#3fb950"/>
+<rect x="643.5" y="76" width="35.6" height="26" fill="#d29922"/>
+<rect x="679.2" y="76" width="44.3" height="26" fill="#db6d28"/>
+<rect x="723.5" y="76" width="12.5" height="26" fill="#f85149"/>
+</g>
+<rect x="24" y="122" width="12" height="12" rx="3" fill="#3fb950"/><text x="42" y="133" fill="#e6edf3" font-size="13">Boots and runs: <tspan font-weight="700">643</tspan> (87.0%)</text>
+<rect x="210" y="122" width="12" height="12" rx="3" fill="#d29922"/><text x="228" y="133" fill="#e6edf3" font-size="13">Black at 30 s: <tspan font-weight="700">37</tspan> (5.0%)</text>
+<rect x="389" y="122" width="12" height="12" rx="3" fill="#db6d28"/><text x="407" y="133" fill="#e6edf3" font-size="13">Exited / relaunched: <tspan font-weight="700">46</tspan> (6.2%)</text>
+<rect x="610" y="122" width="12" height="12" rx="3" fill="#f85149"/><text x="628" y="133" fill="#e6edf3" font-size="13">Crashes: <tspan font-weight="700">13</tspan> (1.8%)</text>
+<text x="24" y="165" fill="#8b949e" font-size="13">Formats tested:</text>
+<text x="140" y="165" fill="#e6edf3" font-size="13"><tspan font-weight="700">CCI</tspan> 536 (483 run)</text>
+<text x="310" y="165" fill="#e6edf3" font-size="13"><tspan font-weight="700">XISO</tspan> 12 (10 run)</text>
+<text x="480" y="165" fill="#e6edf3" font-size="13"><tspan font-weight="700">XBE</tspan> 191 (150 run)</text>
+</svg>

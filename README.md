@@ -252,6 +252,12 @@ xbased doesn't include any copyrighted Xbox software.
 </tr>
 </table>
 
+## Compatibility
+
+![xbased compatibility](docs/media/compat-summary.svg)
+
+739 games were tested in all three formats xbased reads: **CCI**, **XISO** and **XBE** (extracted game folders). Each was booted for about 30 seconds with a few button presses, so this is a smoke test, not a playthrough. See the [full compatibility list](COMPATIBILITY.md) for every game.
+
 ## Reporting a problem
 
 Send `xbased.log` (it is in the folder next to `xbased.exe`) together with what you saw, and which game. It now says
