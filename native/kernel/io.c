@@ -1684,6 +1684,12 @@ static uint32_t do_open(NcKernel *k, uint32_t access, uint32_t share, uint32_t a
     return *handle ? NC_STATUS_SUCCESS : NC_STATUS_INSUFFICIENT_RESOURCES;
 }
 
+static volatile uint64_t g_files_made;
+uint64_t nc_kernel_files_made(void)
+{
+    return g_files_made;
+}
+
 /* NtCreateFile(FileHandle, DesiredAccess, ObjectAttributes, IoStatusBlock, AllocationSize,
  *   FileAttributes, ShareAccess, CreateDisposition, CreateOptions) */
 static uint64_t NtCreateFile(NcKernel *k, NcFrame *f, const uint32_t *a)
@@ -1692,6 +1698,9 @@ static uint64_t NtCreateFile(NcKernel *k, NcFrame *f, const uint32_t *a)
     uint32_t st = do_open(k, a[1], a[6], a[2], a[7], a[8], &h, &info);
     io_status(k, a[3], st, info);
     if (st == NC_STATUS_SUCCESS) {
+        if (info != 1) {
+            g_files_made++;     /* a file created or replaced: a title installing is not stalled */
+        }
         nc_vm_wr32(k->vm, a[0], h);
     }
     return st;

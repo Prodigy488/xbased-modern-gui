@@ -708,6 +708,8 @@ void nc_kernel_dump_threads(NcKernel *k, int fd);
 typedef struct NcStallFacts {
     unsigned threads, running, ready, waiting, suspended;
 } NcStallFacts;
+/* Files created or replaced so far (a title installing to the disk makes many). */
+uint64_t nc_kernel_files_made(void);
 void nc_kernel_stall_facts(const NcKernel *k, NcStallFacts *out);
 
 /* A guest access to va, a page the guest doesn't have (the host fault in

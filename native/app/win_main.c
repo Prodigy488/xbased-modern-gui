@@ -1541,7 +1541,15 @@ static void autofix_tick(bool away)
         return;
     }
     const double now = (double)now_ms / 1000.0;
-    const double hang = away ? 0.0 : hle_hitch_live_hang_s();
+    /* a title that is installing (a file made every few seconds) is working, not stalled */
+    static uint64_t last_made;
+    static Uint64 made_ms;
+    const uint64_t made = nc_kernel_files_made();
+    if (made != last_made) {
+        last_made = made;
+        made_ms = now_ms;
+    }
+    const double hang = away || (made_ms && now_ms - made_ms < 15000) ? 0.0 : hle_hitch_live_hang_s();
     const uint64_t frames = hle_hitch_frames();
     if (away || !af_due(&g_af, now, hang, frames)) {
         return;

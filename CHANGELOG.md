@@ -1,3 +1,9 @@
+## 1.3.6.19 (Modern GUI fork)
+
+- Autofix no longer restarts a game that is installing itself to the hard disk (Rollercoaster Tycoon's first
+  start): a title making files is working, not stalled. Before, the game was restarted again and again and never
+  finished installing. (That game still hangs at its logo once the install is done; not fixed.)
+
 ## 1.3.6.18 (Modern GUI fork)
 
 - A game's settings screen has "Add to Steam": it adds the game to Steam as a non-Steam game (as RPCS3 does),
