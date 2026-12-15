@@ -1,3 +1,12 @@
+## 1.3.6.11 (Modern GUI fork)
+
+- Fixed Jedi Academy (and every game) showing its own, un-upscaled textures after the Upscaling look was changed.
+  1.3.6.9 and 1.3.6.10 deleted the game's upscaled pictures at the first run with another model, and the new
+  ones came back only as the game played. Nothing is deleted now: the pictures in use stay as they are, and the
+  new model makes its own in their place as the game runs (a picture older than the choice is made again).
+  Checked on a copy of a Jedi Academy folder with 176 pictures: the count stayed at 176 or more from the first
+  seconds, and 320 pictures were the new model's after 100 seconds.
+
 ## 1.3.6.10 (Modern GUI fork)
 
 - Texture packs are on by default (Settings > Video > Texture packs). Upscaled pictures, and any pack you

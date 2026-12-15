@@ -179,31 +179,39 @@ static int run_one(const char *dir, const char *exe_dir, const char *data_dir, c
     if (!there(a) || !there(b)) {
         model = "realesrgan-x4plus";
     }
+    /* auto/model.txt: the model, and when it was chosen (seconds). The pictures in auto/ are those of the model when
+     * they are newer than that; an older one stays in use, as it is, until the new model has made its own in its
+     * place (nothing is deleted: a game's textures are never left bare while the new ones are made). */
+    long long since = 0;
     {
         char mark[1300], prev[80] = "realesrgan-x4plus";
+        long long prev_since = 0;
         SDL_snprintf(mark, sizeof(mark), "%s/model.txt", aut);
         size_t got = 0;
         char *old_model = SDL_LoadFile(mark, &got);
         if (old_model && got > 0 && got < sizeof(prev)) {
-            SDL_snprintf(prev, sizeof(prev), "%.*s", (int)got, old_model);
-            prev[strcspn(prev, "\r\n")] = 0;
+            char line[80];
+            SDL_snprintf(line, sizeof(line), "%.*s", (int)got, old_model);
+            char *nl = SDL_strchr(line, '\n');
+            if (nl) {
+                prev_since = SDL_strtoll(nl + 1, NULL, 10);
+                *nl = 0;
+            }
+            line[strcspn(line, "\r")] = 0;
+            SDL_snprintf(prev, sizeof(prev), "%s", line);
         }
         SDL_free(old_model);
+        since = prev_since;
         if (SDL_strcmp(prev, model)) {
-            int np = 0;
-            char **pics = SDL_GlobDirectory(aut, "*.png", 0, &np);
-            for (int i = 0; pics && i < np; i++) {
-                SDL_snprintf(a, sizeof(a), "%s/%s", aut, pics[i]);
-                SDL_RemovePath(a);
-            }
-            SDL_free(pics);
-            g_prev[0] = 0;
-            SDL_snprintf(g_prev, sizeof(g_prev), "model %s: %d earlier pictures redone; ", model, np);
+            since = (long long)time(NULL);
+            SDL_snprintf(g_prev, sizeof(g_prev), "model %s: earlier pictures are made again as the game runs; ", model);
         }
         if (SDL_strcmp(prev, model) || !there(mark)) {
+            char body[160];
+            SDL_snprintf(body, sizeof(body), "%s\n%lld", model, since);
             SDL_IOStream *io = SDL_IOFromFile(mark, "wb");
             if (io) {
-                SDL_WriteIO(io, model, SDL_strlen(model));
+                SDL_WriteIO(io, body, SDL_strlen(body));
                 SDL_CloseIO(io);
             }
         }
@@ -238,8 +246,15 @@ static int run_one(const char *dir, const char *exe_dir, const char *data_dir, c
     for (int i = 0; cand && f && i < nf; i++) {
         SDL_snprintf(a, sizeof(a), "%s/%s", aut, f[i]);
         SDL_snprintf(b, sizeof(b), "%s%s", dir, f[i]);
-        if (there(a) || there(b)) {
+        if (there(b)) {
             continue;
+        }
+        {
+            SDL_PathInfo ai;
+            /* a picture of the model's own (newer than its choice) stays; an older one is made again over */
+            if (SDL_GetPathInfo(a, &ai) && (since == 0 || ai.modify_time / 1000000000ll >= since)) {
+                continue;
+            }
         }
         /* refused twice (auto/<name>.bad, hle_texpack_reject): not again */
         const size_t stem = SDL_strlen(f[i]) > 4 ? SDL_strlen(f[i]) - 4 : 0;
