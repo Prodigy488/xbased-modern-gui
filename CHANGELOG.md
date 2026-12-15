@@ -1,3 +1,10 @@
+## 1.3.6.14 (Modern GUI fork)
+
+- Skipping (hold F4, or hold Back on a controller) now presses Start, A and B one at a time, each pressed and
+  let go, where it pressed Start and A together. Some games skip a video with one button or look for the
+  release apart (Dr. Muto's videos did nothing with Start and A together). Still skips in Jedi Academy and
+  Brothers in Arms. Not confirmed on Dr. Muto's videos: I could not tell its intro apart from its slideshow.
+
 ## 1.3.6.13 (Modern GUI fork)
 
 - Fixed Cars (and any game that keeps rewriting textures: render targets, mirrors, video) running at half its

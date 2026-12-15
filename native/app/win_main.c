@@ -861,9 +861,22 @@ static void skip_cutscene_pad(NcPadState *s, bool focused, SDL_Gamepad *pad)
         boot_hint = 1;
         notice("Hold F4 (or hold Back on a controller) to skip cutscenes", NULL);
     }
-    if (held && ((now / 120) & 1)) {
-        s->buttons |= NC_PAD_START;
-        s->analog[0] = 255;                 /* A */
+    if (held) {
+        /* one button at a time, each pressed and let go: Start, then A, then B (games skip with one or another,
+         * and some look for the press and the release apart; Start and A together skipped only some) */
+        switch ((now / 100) % 8) {
+        case 0:
+            s->buttons |= NC_PAD_START;
+            break;
+        case 2:
+            s->analog[0] = 255;             /* A */
+            break;
+        case 4:
+            s->analog[1] = 255;             /* B */
+            break;
+        default:
+            break;
+        }
     }
 }
 
