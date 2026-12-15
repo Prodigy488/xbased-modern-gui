@@ -1,3 +1,9 @@
+## 1.3.6.16 (Modern GUI fork)
+
+- Settings, Hotkeys: "Open screenshots folder" opens the folder the screenshot key saves to.
+- Project Gotham Racing 2 (the USA / Asia disc, version 5) races at 60 frames a second by default, as PGR 1 does:
+  the 60 fps mod now covers this disc, and is on unless the game's options have nomod=60fps.
+
 ## 1.3.6.15 (Modern GUI fork)
 
 - Holding F4 (or Back on a controller) now also fast forwards, the same as the Tab key, so a video that no

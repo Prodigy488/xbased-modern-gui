@@ -585,6 +585,11 @@ bool nc_win_mods_prepare(const char *exe_dir, int disc_fd, char **opts, int nopt
     /* the files of the mods on first (patches read the files they patch) */
     for (int i = 0; i < n; i++) {
         mods[i].on = opt_has(opts, nopts, "mod", mods[i].id);
+        /* PGR2 (the USA / Asia disc) races at 60 unless nomod=60fps says otherwise */
+        if (!mods[i].on && !strcmp(key, "4D53004B.5") && !strcasecmp(mods[i].id, "60fps") &&
+            !opt_has(opts, nopts, "nomod", "60fps")) {
+            mods[i].on = true;
+        }
         snprintf(mods[i].name, sizeof(mods[i].name), "%s", mods[i].id);
         mods[i].refresh = 0;
         on += mods[i].on;

@@ -514,6 +514,18 @@ void scr_settings(void)
                 dash_push(SCR_REMAP);
             }
         }
+        if (list_row(&l, T(S_OPEN_SHOTS), NULL, NULL)) {
+            char dir[600], url[640];
+            snprintf(dir, sizeof(dir), "%sscreenshots", cfg_data_dir());
+            mkdir(dir, 0775);
+            snprintf(url, sizeof(url), "file:///%s", dir);
+            for (char *c = url; *c; c++) {
+                if (*c == '\\') {
+                    *c = '/';
+                }
+            }
+            SDL_OpenURL(url);
+        }
         break;
     }
     list_end(&l);
