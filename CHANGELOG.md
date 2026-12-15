@@ -1,3 +1,8 @@
+## 1.3.6.15 (Modern GUI fork)
+
+- Holding F4 (or Back on a controller) now also fast forwards, the same as the Tab key, so a video that no
+  button skips plays through quicker. Dr. Muto's video ran about twice as fast.
+
 ## 1.3.6.14 (Modern GUI fork)
 
 - Skipping (hold F4, or hold Back on a controller) now presses Start, A and B one at a time, each pressed and

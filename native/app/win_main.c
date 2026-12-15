@@ -826,6 +826,9 @@ unsigned nc_io_movie_opens(void);
 /* Skip a cutscene: while F4 is held (or Back on player 1's controller for over a second), player 1's Start and
  * A are pressed and let go over and over, which is what a movie or an intro waits for; letting go stops it, so
  * the menu after it is left alone. A hint shows when the game opens a movie file, and once at the start. */
+static bool g_uncap;
+static int g_fps_cap;
+
 static void skip_cutscene_pad(NcPadState *s, bool focused, SDL_Gamepad *pad)
 {
     static bool was;
@@ -847,6 +850,14 @@ static void skip_cutscene_pad(NcPadState *s, bool focused, SDL_Gamepad *pad)
         was = held;
         if (held) {
             nc_log("xbased-app", "skip cutscene: held");
+            /* fast forward too, for a video no button skips: frames as fast as they come */
+            nc_win_prop_set("debug.xbased.uncap", "1");
+            nc_win_prop_set("debug.xbased.fpscap", "0");
+        } else {
+            nc_win_prop_set("debug.xbased.uncap", g_uncap ? "1" : "0");
+            char cap[16];
+            snprintf(cap, sizeof(cap), "%d", g_fps_cap);
+            nc_win_prop_set("debug.xbased.fpscap", cap);
         }
     }
     const unsigned movies = nc_io_movie_opens();
