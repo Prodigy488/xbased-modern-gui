@@ -1,3 +1,13 @@
+## 1.3.6.13 (Modern GUI fork)
+
+- Fixed Cars (and any game that keeps rewriting textures: render targets, mirrors, video) running at half its
+  frame rate with automatic texture upscaling on (Cars at 4x with your settings: 16 fps; now 30). Such a
+  texture is a new hash every time it is rewritten, and each version was written out as a PNG for the
+  upscaler: thousands a minute (a test folder held 82,000 files, 12 GB, after a few races). A texture that has
+  had 8 versions is now left alone from then on. Upscaled pictures of ordinary textures are made as before.
+  Old dump folders keep what they have (Cars 8,283 files, one other game 16,668 in yours): they are safe to
+  delete (dump/ in the game's folder under hle/textures); the upscaled pictures are in auto/.
+
 ## 1.3.6.12 (Modern GUI fork)
 
 - Fixed Brothers in Arms: Earned in Blood and Road to Hill 30 never finishing their load (the LOADING bar

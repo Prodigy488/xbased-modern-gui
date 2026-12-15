@@ -658,11 +658,31 @@ static bool tex_define(uint32_t id, const uint32_t h5[5], const HleResDesc *dp,
         if (o1 > o0 && o1 <= ri.bytes) {
             const uint64_t hash = hle_texpack_hash(src + o0, o1 - o0, d.fmt, d.w, d.h, p8 ? pal : NULL,
                                                    p8 ? npal : 0);
-            const int got = (pack & 5) ? texpack_define(id, hash, levels > 1, &d, fi, src, pal) : 0;
+            /* A texture the game rewrites again and again (a render target it copies out, a video, a mirror: Cars
+             * makes thousands of new ones a minute) has no picture worth making: each version is a new hash, and
+             * writing each out as a PNG held the game at half its frame rate and filled the disk. A texture
+             * (by its object) that has had many versions is left alone from then on. */
+            static struct { uint32_t id; uint64_t last; uint16_t changes; } dyn[4096];
+            bool dynamic;
+            {
+                typeof(dyn[0]) *e = &dyn[(id * 2654435761u) >> 20 & 4095];
+                if (e->id != id) {
+                    e->id = id;
+                    e->last = hash;
+                    e->changes = 0;
+                } else if (e->last != hash) {
+                    e->last = hash;
+                    if (e->changes < 0xFFFF) {
+                        e->changes++;
+                    }
+                }
+                dynamic = e->changes >= 8;
+            }
+            const int got = (pack & 5) && !dynamic ? texpack_define(id, hash, levels > 1, &d, fi, src, pal) : 0;
             if (got > 0) {
                 return true;
             }
-            if ((pack & 6) && hle_texpack_dump_wanted(hash)) {
+            if ((pack & 6) && !dynamic && hle_texpack_dump_wanted(hash)) {
                 g_autofree uint8_t *rgba = tex_rgba(&d, fi, src, pal);
                 if (rgba) {
                     hle_texpack_dump(hash, rgba, d.w, d.h);
