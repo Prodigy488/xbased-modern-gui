@@ -1772,7 +1772,7 @@ static const struct {
     {S_RENDER_SCALE, S_H_SCALE, HELP_ON_RESUME}, {S_ASPECT, S_H_ASPECT, HELP_NOW},
     {S_OVERSCAN, S_H_OVERSCAN, HELP_NOW}, {S_CROP_H, S_H_CROP, HELP_NOW}, {S_CROP_V, S_H_CROP, HELP_NOW},
     {S_FXAA, S_H_FXAA, HELP_NOW}, {S_ANISO, S_H_ANISO, HELP_ON_RESUME}, {S_UPSCALE, S_H_UPSCALE, HELP_NOW},
-    {S_DOWNSAMPLE, S_H_DOWNSAMPLE, HELP_NOW},
+    {S_DOWNSAMPLE, S_H_DOWNSAMPLE, HELP_NOW}, {S_SMOOTH2D, S_H_SMOOTH2D, HELP_NOW},
     {S_CRT, S_H_CRT, HELP_NOW}, {S_BFI, S_H_BFI, HELP_NOW}, {S_SIGNAL, S_H_SIGNAL, HELP_NOW}, {S_FULLSCREEN, S_H_FULLSCREEN, HELP_NOW},
     {S_SHOW_FPS, S_H_SHOW_FPS, HELP_NOW},
 #ifndef XBASED_UWP
@@ -2974,10 +2974,13 @@ static void file_label(const LibGame *g, char *info, size_t n)
     snprintf(info, n, "%s", b);
     char *dot = strrchr(info, '.');
     if (dot && dot != info) {
+        const bool cci = !SDL_strcasecmp(dot, ".cci");
         *dot = 0;
         char *x = strrchr(info, '.');
         if (x && x != info && !SDL_strcasecmp(x, ".xiso")) {
             *x = 0;         /* name.xiso.iso */
+        } else if (cci && x && x != info && x[1] && strspn(x + 1, "0123456789") == strlen(x + 1)) {
+            *x = 0;         /* a split CCI's name.1.cci */
         }
     }
 }

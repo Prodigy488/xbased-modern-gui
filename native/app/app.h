@@ -38,6 +38,8 @@ void nc_present_set_overscan(int pct);
 void nc_present_set_crop(int h, int v);
 /* FXAA over each frame before it's scaled to the window. */
 void nc_present_set_fxaa(bool on);
+/* the 2D smoothing of the picture at a render scale (#582, #657) */
+void nc_present_set_smooth2d(bool on);
 /* The frame rate's counter (osd.c, #690 #699), the window's thread's: its
  * level (0 off; 1 the number in the window's corner, the presenter's; 2 the
  * frame times too; 3 their graph; 4 everything, the lows and the CPU's,

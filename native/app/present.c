@@ -23,6 +23,7 @@ static bool g_ws_patch;     /* a widescreen patch on: auto's SD frames 16:9 (#53
 static int g_overscan;          /* percent: > 0 the edges cut off, < 0 a border */
 static int g_crop_h, g_crop_v;  /* console pixels off each side, off the top and bottom */
 static bool g_fxaa;
+static bool g_smooth2d = true;
 static int g_upscale = NC_UPSCALE_BILINEAR;
 static int g_down;              /* downsampling: the console's resolution times it (0 off) */
 static bool g_shown;
@@ -59,6 +60,11 @@ bool nc_present_init(void)
 void nc_present_set_fxaa(bool on)
 {
     g_fxaa = on;
+}
+
+void nc_present_set_smooth2d(bool on)
+{
+    g_smooth2d = on;
 }
 
 void nc_present_set_upscale(int mode)
@@ -286,7 +292,12 @@ static uint64_t g_fresh_ns;         /* the last one with a new frame of the game
 static void wait_next_vsync(void)
 {
     const uint64_t now = now_ns(), next = nc_dev_nv2a_next_vsync(now);
-    const uint64_t until = next ? next + 500000ull : now + 4000000ull;
+    uint64_t until = next ? next + 500000ull : now + 4000000ull;
+    /* (or till the subframes start again: hle_present_subframes_at) */
+    const int64_t sub = hle_present_subframes_at();
+    if (sub > 0 && (uint64_t)sub < until) {
+        until = (uint64_t)sub > now ? (uint64_t)sub : now;
+    }
     const struct timespec ts = {(time_t)(until / 1000000000ull), (long)(until % 1000000000ull)};
     clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
 }
@@ -306,6 +317,19 @@ static void wait_next_frame(uint32_t seen)
 {
     const uint64_t now = now_ns(), next = nc_dev_nv2a_next_vsync(now);
     const uint64_t until = next ? next + 500000ull : now + 4000000ull;
+    /* the subframes starting again before (hle_present_subframes_at): a new
+     * frame looked for till then, to the instant */
+    const int64_t sub = hle_present_subframes_at();
+    if (sub > 0 && (uint64_t)sub < until) {
+        if ((uint64_t)sub > now + 1000000ull && hle_disp_wait_front(seen, (int)(((uint64_t)sub - now) / 1000000ull))) {
+            return;
+        }
+        if ((uint64_t)sub > now_ns()) {
+            const struct timespec ts = {(time_t)((uint64_t)sub / 1000000000ull), (long)((uint64_t)sub % 1000000000ull)};
+            clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);
+        }
+        return;
+    }
     const int ms = until > now ? (int)((until - now + 999999ull) / 1000000ull) : 1;
     hle_disp_wait_front(seen, ms);
 }
@@ -318,7 +342,7 @@ bool nc_present_frame(HleWindow *win)
     const bool fxaa = g_dbg.fxaa < 0 ? g_fxaa : g_dbg.fxaa != 0;
     const int upscale = g_dbg.upscale < 0 ? g_upscale : g_dbg.upscale;
     /* what places and filters the frame, beside it and the window */
-    const uint64_t key = (uint64_t)fxaa | (uint64_t)upscale << 1 | (uint64_t)g_dbg.average << 4 |
+    const uint64_t key = (uint64_t)fxaa | (uint64_t)upscale << 1 | (uint64_t)g_smooth2d << 3 | (uint64_t)g_dbg.average << 4 |
                          (uint64_t)g_widescreen << 5 | (uint64_t)(g_down == 4 ? 3 : g_down) << 6 |
                          (uint64_t)(uint32_t)g_aspect << 8 |
                          (uint64_t)(uint32_t)(g_overscan + 64) << 16 | (uint64_t)(uint32_t)g_crop_h << 24 |
@@ -370,6 +394,7 @@ bool nc_present_frame(HleWindow *win)
     }
     const float fps = nc_osd_fps();
     hle_present_set_osd(nc_osd_level() ? (fps > 0 ? fps : 0.01f) : 0);
+    hle_present_set_smooth2d(g_smooth2d);
     hle_present_end(sx, sy, fxaa, upscale, g_dbg.average, g_down, key);
     g_presented_ns = now_ns();
     if (fresh) {

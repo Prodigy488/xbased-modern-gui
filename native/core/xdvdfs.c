@@ -11,6 +11,7 @@
 #include "native/core/xdvdfs.h"
 #include "native/core/fold_image.h"
 #include "native/core/chd_image.h"
+#include "native/core/cci_image.h"
 #include "native/core/nbd_image.h"
 #include "native/core/gdox_image.h"
 #include "native/core/ram_image.h"
@@ -56,6 +57,9 @@ static bool image_read(int fd, void *buf, size_t len, uint64_t off)
     }
     if (nc_chd_is(fd)) {
         return nc_chd_read(fd, buf, len, off);     /* a CHD: the image it holds */
+    }
+    if (nc_cci_is(fd)) {
+        return nc_cci_read(fd, buf, len, off);     /* a CCI: the image it holds */
     }
     if (nc_nbd_is(fd)) {
         return nc_nbd_read(fd, buf, len, off);     /* an NBD server's (GDOX's drive) */
@@ -107,13 +111,14 @@ bool nc_disc_open(NcDisc *d, int fd)
             nc_chd_detach(fd);      /* a Chihiro game's GD-ROM: its files read as a folder's */
             nc_fold_attach(fd);
         }
-    } else if (!nc_nbd_attach(fd) && !nc_gdox_attach(fd)) {
+    } else if (!nc_cci_attach(fd) && !nc_nbd_attach(fd) && !nc_gdox_attach(fd)) {
         nc_fold_attach(fd);         /* or a Chihiro game's .cue or .gdi */
     }
     for (size_t i = 0; i < sizeof(k_part_offsets) / sizeof(k_part_offsets[0]); i++) {
         uint8_t vd[NC_XDVDFS_SECTOR];
         uint64_t off = k_part_offsets[i];
         if (!(nc_chd_is(fd)    ? nc_chd_read(fd, vd, sizeof(vd), off + 32ull * NC_XDVDFS_SECTOR)
+              : nc_cci_is(fd)  ? nc_cci_read(fd, vd, sizeof(vd), off + 32ull * NC_XDVDFS_SECTOR)
               : nc_nbd_is(fd)  ? nc_nbd_read(fd, vd, sizeof(vd), off + 32ull * NC_XDVDFS_SECTOR)
               : nc_gdox_is(fd) ? nc_gdox_read(fd, vd, sizeof(vd), off + 32ull * NC_XDVDFS_SECTOR)
               : nc_fold_is(fd) ? nc_fold_read(fd, vd, sizeof(vd), off + 32ull * NC_XDVDFS_SECTOR)
@@ -131,6 +136,7 @@ bool nc_disc_open(NcDisc *d, int fd)
     }
     nc_log("xbased-native", "disc: no XDVDFS volume found");
     nc_chd_detach(fd);      /* its caller closes the descriptor */
+    nc_cci_detach(fd);
     nc_nbd_detach(fd);
     nc_gdox_detach(fd);
     nc_fold_detach(fd);
@@ -149,6 +155,9 @@ uint64_t nc_disc_image_size(const NcDisc *d)
     }
     if (nc_chd_is(d->fd)) {
         return nc_chd_size(d->fd);
+    }
+    if (nc_cci_is(d->fd)) {
+        return nc_cci_size(d->fd);
     }
     if (nc_nbd_is(d->fd)) {
         return nc_nbd_size(d->fd);
@@ -288,6 +297,7 @@ void nc_disc_close(NcDisc *d)
     if (d->fd >= 0) {
         nc_ram_image_detach(d->fd);
         nc_chd_detach(d->fd);
+        nc_cci_detach(d->fd);
         nc_nbd_detach(d->fd);
         nc_gdox_detach(d->fd);
         nc_fold_detach(d->fd);

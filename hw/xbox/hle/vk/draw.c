@@ -81,6 +81,7 @@ enum {
                                    22..25 to BUMP_ENV_MAT 0..3 (Otogi 0xf5c50) */
     TSS_BUMPENVLSCALE = 26, TSS_BUMPENVLOFFSET,
     TSS_TEXCOORDINDEX = 28, TSS_BORDERCOLOR = 29, TSS_COLORKEYCOLOR = 30,
+    TSS_NV_CYLWRAP = 31,        /* bit 0 u, 1 v, 2 p, 3 q: cylinder wrap (pb/kelvin.c) */
 };
 
 /* Two floats (bits) as IEEE halves, a in the low 16 bits (GLSL
@@ -3255,7 +3256,7 @@ static struct {
     VkDeviceMemory mem;
     uint8_t *map;
     uint32_t stride;                    /* a slot's bytes */
-    char *vsrc, *vsrc_ff, *fsrc[5][2];  /* their texts (the pixel stage's by its depth, full form) */
+    char *vsrc, *vsrc_ff, *fsrc[5][4];  /* their texts (the pixel stage's by its depth, form) */
     uint64_t sused[UB_SLOTS];           /* the swap a slot was last drawn in, + 1 (0 never) */
     uint64_t sown[UB_SLOTS];            /* the entry (hash) whose config it holds */
     uint8_t slive[UB_SLOTS];            /* held by an entry (PIPE_AHEAD, PIPE_UBER) */
@@ -3428,9 +3429,9 @@ static void uber_init(const VkDescriptorSetLayout *sets, uint32_t nsets, const V
     bool ok = g_ub.map && hle_uber_vs_glsl(g_ub.vsrc, SRC, g_ub.set) &&
               hle_uber_ff_vs_glsl(g_ub.vsrc_ff, SRC, g_ub.set);
     for (unsigned d = 0; d < 5; d++) {
-        for (unsigned f = 0; f < 2; f++) {
+        for (unsigned f = 0; f < 4; f++) {
             g_ub.fsrc[d][f] = g_malloc(SRC);
-            ok = ok && hle_uber_fs_glsl(g_ub.fsrc[d][f], SRC, g_ub.set, d, f != 0);
+            ok = ok && hle_uber_fs_glsl(g_ub.fsrc[d][f], SRC, g_ub.set, d, f);
         }
     }
     g_ub.on = ok;
@@ -3580,6 +3581,20 @@ static void uber_prebuild(const PipeKey *kf)
             }
         }
     }
+    /* point sprites' pixel stage, a form of its own (point lists alone), for
+     * the plain depth: a title's first rain or sparks drew in place while it
+     * was built (not built whole: a whole pipeline takes Dozen seconds) */
+    for (unsigned ff = 0; ff < 2 && !g_ub.whole; ff++) {
+        PipeKey v = *kf;
+        v.topo_class = 0;
+        v.pk.point_sprite = 1;
+        v.pk.dot_map = 0;
+        v.vk.zclamp = 0;
+        v.vk.wbuf = 0;
+        v.pk.wbuf = 0;
+        v.pk.vol = (uint8_t)(v.pk.vol & ~HLE_PSH_ZCUT);
+        uber_pipe_q(&v, ff != 0, false);
+    }
 }
 
 /* (no dynamic vertex input) their layout in key v: its formats theirs, the
@@ -3628,7 +3643,7 @@ static bool uber_key(const PipeKey *kf, bool ff, PipeKey *v, uint64_t *h, uint64
     }
     struct { uint32_t topo, clamp, depth, blend_en, src, dst, op, wmask, cfmt, dfmt, ff, full; } uk = {
         v->topo_class, v->vk.zclamp, hle_uber_fs_depth(&v->pk), v->blend_en, v->src, v->dst, v->op,
-        v->wmask, v->cfmt, v->dfmt, ff, hle_uber_fs_full(&v->pk) };
+        v->wmask, v->cfmt, v->dfmt, ff, hle_uber_fs_form(&v->pk) };
     uint64_t k = key_hash(&uk, sizeof(uk));
     /* (the layout and the states built into the pipelines, where they are) */
     const size_t vo = offsetof(PipeKey, vi);
@@ -4445,6 +4460,37 @@ static int point_quads(char *vsrc, char *fsrc, char *gsrc, size_t cap)
 }
 #endif
 
+/* Cylinder wrap (psh.h HLE_PSH_CYLWRAP): the vertex stage's coordinates of
+ * the stages whose pixel stage wraps them, once more after its own main
+ * (renamed, the same length) as vCyl0..3 (locations 24-27): wrapped into
+ * 0..1 and half a unit on, which the rasterizer interpolates as it does
+ * them (psh.c nvcyl picks one). Every vertex stage's text names its
+ * coordinates vTex0..3 (vsh.c, ffhw.c, ff_gen.c). */
+static bool cylwrap_text(char *vsrc, size_t cap, uint32_t input_tex)
+{
+    char *m = strstr(vsrc, "void main()");
+    if (!m) {
+        return false;
+    }
+    memcpy(m, "void xbmn()", 11);
+    size_t n = strlen(vsrc);
+    for (unsigned s = 0; s < 4; s++) {
+        if ((input_tex >> (22 + 2 * s)) & 3u) {
+            n += (size_t)snprintf(vsrc + MIN(n, cap), n < cap ? cap - n : 0,
+                                  "layout(location = %u) out vec4 vCyl%u;\n", 24 + s, s);
+        }
+    }
+    n += (size_t)snprintf(vsrc + MIN(n, cap), n < cap ? cap - n : 0, "void main() {\n  xbmn();\n");
+    for (unsigned s = 0; s < 4; s++) {
+        if ((input_tex >> (22 + 2 * s)) & 3u) {
+            n += (size_t)snprintf(vsrc + MIN(n, cap), n < cap ? cap - n : 0,
+                                  "  vCyl%u = vec4(fract(vTex%u.xy), fract(vTex%u.xy + 0.5));\n", s, s, s);
+        }
+    }
+    n += (size_t)snprintf(vsrc + MIN(n, cap), n < cap ? cap - n : 0, "}\n");
+    return n < cap;
+}
+
 /* key's pipeline: GLSL from the key (and the vertex program's tokens),
  * SPIR-V, the Vulkan pipeline. No render-thread state: the workers and the
  * prebuild run it too. cache_only: SPIR-V from the disk cache and the
@@ -4532,7 +4578,7 @@ static HlePbResult pipeline_build_now(const void *key, const uint32_t *tok, uint
     const bool uber = t_uber != 0, have = uber && t_have;
     if (uber) {
         snprintf(vsrc, SRC_MAX, "%s", t_uber == 2 ? g_ub.vsrc_ff : g_ub.vsrc);
-        snprintf(fsrc, SRC_MAX, "%s", g_ub.fsrc[hle_uber_fs_depth(&k->pk)][hle_uber_fs_full(&k->pk)]);
+        snprintf(fsrc, SRC_MAX, "%s", g_ub.fsrc[hle_uber_fs_depth(&k->pk)][hle_uber_fs_form(&k->pk)]);
         if (!g_hvk.caps.vids && !uber_typed_vin(vsrc, SRC_MAX, &k->vi)) {
             return HLE_PB_FAILED;
         }
@@ -4552,6 +4598,12 @@ static HlePbResult pipeline_build_now(const void *key, const uint32_t *tok, uint
                : !hle_ff_ps_glsl(&k->ps, fsrc, SRC_MAX)) {
         hle_log("xbased-hle-pipe", "pixel shader (%s, fvf=0x%x vsh=%016llx): translation failed",
                 k->psh ? "combiners" : "stages", k->vs.fvf, (unsigned long long)k->vsh);
+        return HLE_PB_FAILED;
+    }
+    if (!uber && k->psh && (k->pk.input_tex & HLE_PSH_CYLWRAP) &&
+        !cylwrap_text(vsrc, SRC_MAX, k->pk.input_tex)) {
+        hle_log("xbased-hle-pipe", "vertex shader %016llx: no room for the cylinder wrap",
+                (unsigned long long)k->vsh);
         return HLE_PB_FAILED;
     }
 #ifdef XBASED_DOZEN
@@ -6763,6 +6815,17 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
                 k.pk.input_tex |= 1u << st;
             } else if (c->tex[st]) {
                 k.pk.dot_map |= sg << (16 + 4 * st);
+            }
+        }
+        for (unsigned st = 0; st < 4; st++) {
+            /* cylinder wrap of u, v (psh.h HLE_PSH_CYLWRAP) on a stage that looks its
+             * texture up by its coordinates, where they wrap (address mode 1):
+             * Yager's water (#726), u and v of its waves' stage */
+            const unsigned m = (k.pk.tex_modes >> (5 * st)) & 0x1F, cw = s->tss[st][TSS_NV_CYLWRAP];
+            if (m == HLE_PST_PROJECT2D || m == HLE_PST_PROJECT3D || m == HLE_PST_BUMPENVMAP ||
+                m == HLE_PST_BUMPENVMAP_LUM) {
+                k.pk.input_tex |= ((cw & 1u) && s->tss[st][TSS_ADDRESSU] == 1 ? 1u : 0u) << (22 + 2 * st);
+                k.pk.input_tex |= ((cw & 2u) && s->tss[st][TSS_ADDRESSV] == 1 ? 1u : 0u) << (23 + 2 * st);
             }
         }
         for (unsigned st = 0; st < 4; st++) {   /* signed stages read point-sampled (HLE_PSH_TPOINT) */

@@ -1,5 +1,50 @@
 # xbased changelog
 
+## 1.3.7 (2026-12)
+
+### New
+- CCI images, Cerbios' compressed ones, play, split ones too (#224). A
+  split image shows up once in the game list, named without the .1.
+- An arcade cabinet's Test and Service buttons can each go on a key or a
+  controller combination of their own, so a Chihiro test menu's long runs
+  of presses don't need a trip through the in-game menu each time.
+- 2D smoothing has its own row after Upscaling, for every game or one
+  (#657). It stays on unless turned off, and off it gives back the GPU
+  time it takes at high render scales.
+- Saves exported by another xbased import without xemu's files, so they
+  move between two Xboxes or two PCs. On a PC the question for xemu.toml
+  stays, and closing it imports the folder the same way.
+
+### Fixes
+- Showdown: Legends of Wrestling's ring mat was missing (#15).
+- Dead or Alive 2 Ultimate profiles imported from xemu or another console
+  read as damaged (#23). They're encrypted again for the console they land
+  on, and a new console identity carries them over.
+- A network game, system link or XLink Kai, lost the connection when the
+  in-game menu opened or the window was minimized (#642). The game goes on
+  behind them now, and the pause key shows a notice instead.
+- Draws with two-sided lighting or point sprites waited for their exact
+  shaders on a fresh cache instead of being drawn by the interpreters
+  (#727).
+- Fable stopped on a black screen when reloading after a death, on drives
+  formatted exFAT or FAT32 (#740).
+- Splinter Cell's Bonus Disc (PAL) rebooted itself over and over with 480p
+  on (#739).
+- SSX 3 said "Unable to load PLAYER 1" with every save (#707).
+- Fable showed the dirty disc screen in time zones whose summer time rules
+  changed since 2001, as Brazil's (#741).
+- Two threads changing the protection of the same page at once could leave
+  it locked with nothing watching it, and the game stopped. It may be what
+  stopped NBA Street V3 now and then as a Quick Game began (#724).
+- Otogi 2's cutscenes went dark for two frames every second or so (#728).
+- Wreckless had no dust or smoke behind the cars (#744).
+- Yager's sea had a grid of smeared bands over it (#726). Textures set to
+  wrap the short way round now do.
+- Black frame insertion flickered with games at 30 fps and when a frame
+  dropped, the CRT beam simulator with V-Sync off put most of a frame's
+  subframes in one refresh, and displays above 200 Hz had their refresh
+  measured wrong (#731).
+
 ## 1.3.6 (2026-12)
 
 ### Fixes

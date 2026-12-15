@@ -29,6 +29,9 @@ bool hle_present_front_new(void);
 /* Each refresh wants its own picture: a shader preset to take up, or the
  * tube's subframes. */
 bool hle_present_each_refresh(void);
+/* When the subframes start again without a new frame (CLOCK_MONOTONIC ns),
+ * for the loop to look then: 0 while none wait for it. */
+int64_t hle_present_subframes_at(void);
 
 /* Each display refresh, on the window's thread, these three in order.
  * begin: an image of win's swapchain (made or remade as the window comes,
@@ -47,6 +50,9 @@ bool hle_present_frame(uint32_t *w, uint32_t *h);
  * resolution times it first (1, 2, 4; 0 none). key: what
  * hle_present_unchanged compares next. */
 void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, int down, uint64_t key);
+/* The 2D smoothing (#582) on or off (the setting, on unless set; #657): it
+ * costs the GPU most at high render scales. */
+void hle_present_set_smooth2d(bool on);
 
 /* A picture of the next refresh that goes through, as the window shows it,
  * written to path (a BMP) on the window's thread. */

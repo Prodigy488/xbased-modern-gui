@@ -165,6 +165,9 @@ typedef struct PbObj {
     /* its memory against its image (coh_*, colour targets) */
     uint64_t synced;                    /* written when the two last matched */
     CohSnap snap;                       /* its memory's write counts then */
+    uint32_t rows_len;                  /* a linear texture over its first rows only: their bytes, */
+    uint64_t rows_sum;                  /* ... and their pages' write counts when last found matched
+                                           (tex_mem_newer) */
     uint64_t land_v, land_w;            /* its image's landing asked for: value, written then */
     uint32_t gpu_rows;                  /* rows from its start the GPU drew, cleared or copied into (land_rows);
                                            0: none that way */
@@ -3883,8 +3886,13 @@ static uint32_t zread(uint32_t pa, uint32_t w, uint32_t h, uint32_t pitch, const
         const PbObj *o = &g_pd.objs[i];
         /* (its first h rows: Tomb Raider Legend's water reads its 640 x 480
          * depth buffer as a 640 x 448 texture, which came from memory the
-         * GPU never wrote) */
-        if (o->d.pa == pa && o->d.w * (halves ? 2 : 1) == w && o->d.h >= h &&
+         * GPU never wrote. Or a texture taller than the buffer, its rows past
+         * it the memory's: Wreckless reads its 512 x 384 depth buffer as a
+         * 512 x 512 texture, reduced into the depth buffer its dust and smoke
+         * are drawn against and into its depth of field; read from memory
+         * the GPU never wrote, the reduced depth was nearer than the scene
+         * and the dust and smoke behind the cars were never drawn, #744) */
+        if (o->d.pa == pa && o->d.w * (halves ? 2 : 1) == w &&
             (o->d.xfmt == HLE_XFMT_D24S8 || o->d.xfmt == HLE_XFMT_LIN_D24S8) &&
             (!src || o->bound > src->bound)) {
             src = o;
@@ -3952,6 +3960,12 @@ static uint32_t zread(uint32_t pa, uint32_t w, uint32_t h, uint32_t pitch, const
         hle_fe_commit();
         hle_log("xbased-hle-pb", "texture %08x (%ux%u, rows %u bytes apart) reads depth target %u", pa, w, h, pitch,
                 src->id);
+        if (h > src->d.h) {
+            /* its rows past the depth buffer, as the memory holds them */
+            const HleRect r = { 0, (int32_t)src->d.h, (int32_t)w, (int32_t)h };
+            const int32_t pt[1][2] = { { 0, (int32_t)src->d.h } };
+            hle_res_upload(g_pd.zr[i].id, pa, pitch, 1, &r, pt);
+        }
     }
     /* What the CPU wrote into the memory since is the memory's now: its rows
      * go into the texture's image, and the back end converts the depth image
@@ -4232,6 +4246,39 @@ static PbObj *grow_target(PbObj *o, uint32_t th)
     return t;
 }
 
+/* Whether what a linear texture reads of colour target o, its first h
+ * rows at its pitch (fewer than o has), is newer in memory than in o's
+ * image: the CPU's writes past those rows don't touch it. Their pages'
+ * write counts as of the last time the whole target matched, every page
+ * then tracked (a store faults and counts): unmoved, the image's rows
+ * stand. Otogi 2 copies each frame into the top 240 rows of a 640 x 480
+ * target and blends that back as a 640 x 240 texture for its afterimage,
+ * and every second or so its CPU writes the memory below. Judged newer as
+ * a whole, the texture came from memory the image never landed in, black,
+ * and two frames of a cutscene went dark at a time (#728). */
+static bool tex_mem_newer(PbObj *o, uint32_t pitch, uint32_t h)
+{
+    if (!pitch || pitch != o->d.pitch || !h || h >= o->d.h || o->d.parent) {
+        return coh_mem_newer(o);
+    }
+    const uint32_t len = pitch * h;
+    uint32_t w0, wl;
+    const uint64_t sum = hle_mem_wseq_sum(o->d.pa, len, &w0, &wl);
+    bool armed = true;
+    for (uint32_t p = o->d.pa & ~4095u; armed && p < o->d.pa + len; p += 4096) {
+        armed = !hle_host_mem_open(p);
+    }
+    if (!coh_mem_newer(o)) {
+        o->rows_len = armed ? len : 0;
+        o->rows_sum = sum;
+        return false;
+    }
+    if (o->mem_pend || !o->written) {
+        return true;                        /* a copy lands there, or no image: not the CPU's writes */
+    }
+    return !armed || o->rows_len != len || o->rows_sum != sum;
+}
+
 static uint32_t texture(unsigned s, bool *unset, bool *lin, bool *zcol)
 {
     uint32_t b = 64 * s;
@@ -4298,6 +4345,10 @@ static uint32_t texture(unsigned s, bool *unset, bool *lin, bool *zcol)
      * (coh_mem_newer: a copy into it, its twin's image landed there, the
      * title's writes): the memory is what the NV2A samples */
     coh_adopt();
+    /* (a linear texture's rows: tex_mem_newer) */
+    const bool lin_rows = fi && (fi->flags & HLE_FI_LIN);
+    const uint32_t lin_pitch = lin_rows ? R(NV097_SET_TEXTURE_CONTROL1 + b) >> 16 : 0;
+    const uint32_t lin_h = lin_rows ? R(NV097_SET_TEXTURE_IMAGE_RECT + b) & 0xFFFF : 0;
     /* nor a cube's face or a texture level's view (its owner's image, which
      * the coherence doesn't keep: the title's writes there go unseen)
      * smaller than a swizzled texture: that memory holds the title's data
@@ -4312,7 +4363,7 @@ static uint32_t texture(unsigned s, bool *unset, bool *lin, bool *zcol)
         const HleFmtInfo *oi = o->d.pa == pa && !o->owner &&
                                !(o->d.parent && (sw > o->d.w || sh > o->d.h)) ? hle_fmt_info(o->d.xfmt) : NULL;
         if (oi && !!(oi->flags & HLE_FI_DEPTH) == want_depth && (!best || o->bound > best->bound) &&
-            (want_depth || !coh_mem_newer(o))) {
+            (want_depth || !tex_mem_newer(o, lin_pitch, lin_h))) {
             best = o;
         }
     }
@@ -4331,7 +4382,7 @@ static uint32_t texture(unsigned s, bool *unset, bool *lin, bool *zcol)
             bi->bpp == fi->bpp) {
             fit = grow_target(best, tr & 0xFFFF);
         }
-        if (fit && !coh_mem_newer(fit)) {
+        if (fit && !tex_mem_newer(fit, tp, tr & 0xFFFF)) {
             best = fit;
         } else if (best && best != g_pd.rt_obj &&
                    (!best->d.pitch || (tr >> 16) > best->d.w || (tr & 0xFFFF) > best->d.h)) {
@@ -6082,7 +6133,13 @@ static void draw_arrays(void)
             hi = MAX(hi, g_pd.idx[i]);
         }
     }
-    if (hi - lo >= 0xFFFF) {
+    /* The indices rebased fit 16 bits, 0xFFFF included: the GPU draws with
+     * primitive restart only for strips joined, where 0xFFFF is the break
+     * between them. Showdown: Legends of Wrestling starts its ring mat's
+     * strip with index 65535 (65535 3 3 0 ...: the first triangle has no
+     * area); the span of 65536 vertices was refused, no mat was drawn and
+     * the wrestlers stood on air (#15). */
+    if (hi - lo > (joined ? 0xFFFEu : 0xFFFFu)) {
         skip(SK_DRAW_ARRAYS_SPAN);
         return;
     }

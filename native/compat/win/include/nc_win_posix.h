@@ -141,6 +141,11 @@ int nc_futimens(int fd, const struct timespec ts[2]);
 #define utimensat nc_utimensat
 #define futimens nc_futimens
 int nc_stat_ns(const char *path, uint64_t *mtime_ns, uint64_t *ctime_ns);
+/* A file's creation, last access and last write times as the file system
+ * keeps them (FILETIMEs, UTC): the CRT's stat converts through local time,
+ * and for dates whose summer time differs from today's rules it is an hour
+ * off. */
+int nc_file_times(const char *path, uint64_t ft[3]);
 
 /* CLOCK_MONOTONIC from the invariant TSC, scaled (a read of a register, as
  * Linux's vDSO gives it); QueryPerformanceCounter otherwise. The kernel

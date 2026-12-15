@@ -90,7 +90,11 @@ static void SDLCALL folder_cb(void *ud, const char *const *files, int filter)
  * folder open (#516) */
 static void pick_folder(void)
 {
+#ifdef XBASED_UWP
+    dash_toast(T(S_IMPORT_FOLDER_PICK_XB));
+#else
     dash_toast(T(S_IMPORT_FOLDER_PICK));
+#endif
     dash_browse_folder(T(S_SAVES_FOLDER), folder_cb, NULL);
 }
 
@@ -129,6 +133,12 @@ static void import_from(Dash *d, int choice)
     }
     g_from_folder = choice == 1;
     if (!xi_find_toml(g_xemu_toml, sizeof(g_xemu_toml))) {
+        g_xemu_toml[0] = 0;
+#ifdef XBASED_UWP
+        /* no xemu here: another xbased's saves, as its Export saves wrote them */
+        pick_folder();
+        return;
+#endif
         dash_toast(T(S_IMPORT_XEMU_PICK));
         dash_browse_file("xemu.toml", "toml", toml_cb, NULL);
         return;
@@ -310,10 +320,10 @@ void dash_import_poll(void)
             mu_run(true);
         }
     }
-    if (SDL_CompareAndSwapAtomicInt(&g_toml_picked, 1, 0) && g_xemu_toml[0]) {
+    if (SDL_CompareAndSwapAtomicInt(&g_toml_picked, 1, 0)) {
         if (g_from_folder) {
-            pick_folder();
-        } else {
+            pick_folder();      /* (none chosen: another xbased's saves) */
+        } else if (g_xemu_toml[0]) {
             dash_ask(T(S_IMPORT_XEMU_ASK), import_yes);
         }
     }

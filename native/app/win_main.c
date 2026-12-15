@@ -430,6 +430,13 @@ static void pause_core(bool on)
     g_paused_ms.on = on;
 }
 
+/* Whether the game is held: paused, or its window minimized, but not then
+ * over a network game, whose far end doesn't wait (#642) */
+static bool held(bool paused, bool minimized)
+{
+    return paused || (minimized && !nc_net_in_play());
+}
+
 static void saves_finish(void);
 
 #ifdef XBASED_UWP
@@ -583,9 +590,16 @@ static void run_again(const char *extra, bool hold)
     }
     PROCESS_INFORMATION pi;
     void *claim = xs_pass_on();     /* the game's claim on to the next run (win_session.h) */
-    const bool spawned = xb_spawn_inherit(exe, cmd, g_exe_dir, &pi, claim);
+    /* the next run held till this one lets go of the game's files: it
+     * formats, overwrites and deletes them as the console's reboot left
+     * them (nc_io_release, #740); not let go of before, for a run that
+     * didn't start goes on with the game */
+    const bool spawned = xb_spawn_flags(exe, cmd, g_exe_dir, &pi, claim, CREATE_SUSPENDED);
     xs_pass_done();
     if (spawned) {
+        saves_finish();
+        nc_io_release();
+        ResumeThread(pi.hThread);
         CloseHandle(pi.hThread);
         wait_next_run(ev, pi.hProcess);
         CloseHandle(pi.hProcess);
@@ -1389,6 +1403,35 @@ void nc_win_cabinet_press(bool test)
     cabinet_press(test ? DASH_INGAME_TEST : DASH_INGAME_SERVICE);
 }
 
+/* The cabinet's buttons on shortcuts of their own (IM_HK_TEST,
+ * IM_HK_SERVICE): down while the key or the controller's button is, a
+ * tenth of a second at least (a tap the game's reads of its I/O board still
+ * see), so a test menu's thirty presses are thirty */
+static struct {
+    bool held, down;
+    uint64_t until;     /* ns: the shortest press's end */
+} g_cab_key[2];         /* Test, Service */
+
+static void cabinet_line(int which, bool down)
+{
+    if (which) {
+        nc_jvs_set_service(down);
+    } else {
+        nc_jvs_set_test(down);
+    }
+}
+
+static void cabinet_key(int which, bool down)
+{
+    if (down) {
+        g_cab_key[which].held = g_cab_key[which].down = true;
+        g_cab_key[which].until = SDL_GetTicksNS() + 100000000ull;
+        cabinet_line(which, true);
+    } else {
+        g_cab_key[which].down = false;
+    }
+}
+
 /* Player 1's card, as the in-game menu's row says: put in the reader's slot
  * (the game takes it when it wants one), or out of it and the machine */
 static void card_toggle(void)
@@ -1407,10 +1450,22 @@ void nc_win_card_toggle(void)
 
 static void cabinet_tick(void)
 {
-    if (g_cab.on && SDL_GetTicksNS() >= g_cab.until) {
-        nc_jvs_set_test(false);
-        nc_jvs_set_service(false);
+    const uint64_t now = SDL_GetTicksNS();
+    if (g_cab.on && now >= g_cab.until) {
+        for (int i = 0; i < 2; i++) {
+            if (!g_cab_key[i].held) {
+                cabinet_line(i, false);
+            }
+        }
         g_cab.on = false;
+    }
+    for (int i = 0; i < 2; i++) {
+        if (g_cab_key[i].held && !g_cab_key[i].down && now >= g_cab_key[i].until) {
+            g_cab_key[i].held = false;
+            if (!g_cab.on) {
+                cabinet_line(i, false);
+            }
+        }
     }
 }
 
@@ -2591,6 +2646,7 @@ static void apply_cfg(const Config *global, const Config *game, bool sound)
     live_apply(global, game);
     const Config *pick[2] = {game, global};
     int crop_h = 0, crop_v = 0;     /* none unless set (a game's back to "global" leaves none) */
+    bool smooth2d = true;           /* (#657) */
     const char *crt = "0", *sig = "off";
     int fps_level = -1;             /* (the counter's level once, the game's over the global one) */
     int bfi = 0;
@@ -2612,6 +2668,9 @@ static void apply_cfg(const Config *global, const Config *game, bool sound)
         }
         if ((v = cfg_get(c, "fxaa"))) {
             nc_present_set_fxaa(atoi(v) != 0);
+        }
+        if ((v = cfg_get(c, "smooth2d"))) {
+            smooth2d = atoi(v) != 0;
         }
         if ((v = cfg_get(c, "upscale"))) {
             nc_present_set_upscale(nc_upscale_from_name(v));
@@ -2653,6 +2712,7 @@ static void apply_cfg(const Config *global, const Config *game, bool sound)
         }
     }
     nc_present_set_crop(crop_h, crop_v);
+    nc_present_set_smooth2d(smooth2d);
     presets_set(crt, sig, bfi);
     if (fps_level >= 0) {
         nc_osd_set_level(fps_level);
@@ -2867,14 +2927,26 @@ static void close_xbased(SDL_Window *win)
  * presenter over its picture, blurred (the overlay). Without the overlay:
  * the presenter off the window (its Vulkan surface dropped) while the
  * dashboard's renderer draws the menu over the last frame; then the
- * presenter takes the window back. */
+ * presenter takes the window back.
+ * Over a network game the game goes on under it, its controllers let go: a
+ * console held still there was dropped from the match by the others, who
+ * played on (#642). */
 static void ingame_menu(SDL_Window *win, bool *paused, bool minimized)
 {
     if (SDL_GetAtomicInt(&g_core_state) != 1) {
         return;
     }
-    pause_core(true);
-    audio_pause(true);
+    if (nc_net_in_play()) {
+        NcPadState none;
+        memset(&none, 0, sizeof(none));
+        for (unsigned i = 0; i < 4; i++) {
+            nc_pad_set(i, &none);
+        }
+        nc_log("xbased-app", "in-game menu over a network game: the game goes on, its controllers let go");
+    } else {
+        pause_core(true);
+        audio_pause(true);
+    }
     mouse_hold(false);      /* the menu's pointer */
     gun_pointer(false);
     g_gun.buttons = 0;
@@ -2904,8 +2976,8 @@ static void ingame_menu(SDL_Window *win, bool *paused, bool minimized)
         }
         ui_overlay_off();
         g_ov_up = false;
-        pause_core(*paused || minimized);
-        audio_pause(*paused || minimized);
+        pause_core(held(*paused, minimized));
+        audio_pause(held(*paused, minimized));
         char path[MAX_PATH + 64];
         snprintf(path, sizeof(path), "%s", cfg_global_path());
         Config global, game;
@@ -2950,8 +3022,8 @@ static void ingame_menu(SDL_Window *win, bool *paused, bool minimized)
     /* the presenter back on the window before anything is shown or saved */
     SDL_Delay(50);
     nc_present_frame(&g_nw);
-    pause_core(*paused || minimized);
-    audio_pause(*paused || minimized);
+    pause_core(held(*paused, minimized));
+    audio_pause(held(*paused, minimized));
     char path[MAX_PATH + 64];
     snprintf(path, sizeof(path), "%s", cfg_global_path());
     Config global, game;
@@ -3256,10 +3328,16 @@ static void hotkey_do(SDL_Window *win, int h, bool down, int slot, bool *paused,
         if (h == IM_HK_TURBO) {
             g_ff_hold = false;
             ff_apply();
+        } else if (h == IM_HK_TEST || h == IM_HK_SERVICE) {
+            cabinet_key(h == IM_HK_SERVICE, false);
         }
         return;
     }
     switch (h) {
+    case IM_HK_TEST:
+    case IM_HK_SERVICE:
+        cabinet_key(h == IM_HK_SERVICE, true);
+        break;
     case IM_HK_FULL:
         if (g_frame) {
             nc_frame_toggle_fullscreen(g_frame);
@@ -3269,9 +3347,14 @@ static void hotkey_do(SDL_Window *win, int h, bool down, int slot, bool *paused,
         SDL_SetWindowFullscreen(win, !(SDL_GetWindowFlags(win) & SDL_WINDOW_FULLSCREEN));
         break;
     case IM_HK_PAUSE:
+        if (!*paused && nc_net_in_play()) {
+            notice(T(S_NO_PAUSE_NET), NULL);    /* the others play on (#642) */
+            nc_log("xbased-app", "not paused: a network game");
+            break;
+        }
         *paused = !*paused;
-        pause_core(*paused || minimized);
-        audio_pause(*paused || minimized);
+        pause_core(held(*paused, minimized));
+        audio_pause(held(*paused, minimized));
         nc_log("xbased-app", "%s", *paused ? "paused" : "resumed");
         break;
     case IM_HK_SAVE:
@@ -3318,7 +3401,7 @@ static const char k_usage[] =
     "\n"
     "Usage: xbased [options] [disc image]\n"
     "\n"
-    "  -i, --input FILE     the disc image to play (.iso, .xiso, .chd), or nbd://host:port/export\n"
+    "  -i, --input FILE     the disc image to play (.iso, .xiso, .chd, .cci), or nbd://host:port/export\n"
     "  -c, --config FILE    the settings file to use instead of xbased.ini\n"
     "  -h, --help           this help\n"
     "\n"
@@ -3327,7 +3410,7 @@ static const char k_usage[] =
     "  fullscreen=0|1       start in a window or full screen\n"
     "  scale=N              internal resolution (1 to 8)\n"
     "  aspect=auto|4:3|16:9|stretch\n"
-    "  upscale=bilinear|fsr, fxaa=0|1, crt=N\n"
+    "  upscale=bilinear|fsr, fxaa=0|1, smooth2d=0|1, crt=N\n"
     "  downsample=0|1|2|4   the picture averaged to the console's resolution (times N) first\n"
     "  shaders=hybrid|async|sync\n"
     "  uncap, fpscap=N      the frame rate lifted, up to N a second\n"
@@ -3818,6 +3901,8 @@ int main(int argc, char *argv[])
             nc_present_set_crop(g_crop[0], g_crop[1]);
         } else if (!strncmp(a, "fxaa=", 5)) {
             nc_present_set_fxaa(atoi(a + 5) != 0);
+        } else if (!strncmp(a, "smooth2d=", 9)) {
+            nc_present_set_smooth2d(atoi(a + 9) != 0);
         } else if (!strncmp(a, "upscale=", 8)) {
             nc_present_set_upscale(nc_upscale_from_name(a + 8));
         } else if (!strncmp(a, "downsample=", 11)) {
@@ -4086,8 +4171,12 @@ int main(int argc, char *argv[])
                 break;
             }
             case SDL_EVENT_KEY_UP:
-                if (ev.key.key == g_map.hotkey[IM_HK_TURBO] && ev.key.key != SDLK_UNKNOWN) {
-                    hotkey_do(win, IM_HK_TURBO, false, 1, &paused, minimized);
+                /* the held shortcuts: fast forward, the cabinet's buttons */
+                for (int h = 0; h < IM_HOTKEYS; h++) {
+                    if ((h == IM_HK_TURBO || h == IM_HK_TEST || h == IM_HK_SERVICE) && ev.key.key == g_map.hotkey[h] &&
+                        ev.key.key != SDLK_UNKNOWN) {
+                        hotkey_do(win, h, false, 1, &paused, minimized);
+                    }
                 }
                 break;
             case SDL_EVENT_GAMEPAD_BUTTON_DOWN: {
@@ -4173,8 +4262,8 @@ int main(int argc, char *argv[])
             case SDL_EVENT_WINDOW_MINIMIZED:
             case SDL_EVENT_WINDOW_RESTORED:
                 minimized = ev.type == SDL_EVENT_WINDOW_MINIMIZED;
-                pause_core(paused || minimized);
-                audio_pause(paused || minimized);
+                pause_core(held(paused, minimized));
+                audio_pause(held(paused, minimized));
                 break;
             case SDL_EVENT_WINDOW_FOCUS_GAINED:
             case SDL_EVENT_WINDOW_FOCUS_LOST:
@@ -4334,15 +4423,15 @@ int main(int argc, char *argv[])
                 notice(T(S_INSERT_DISC), NULL);
             }
             nc_log("xbased-app", "the drive's disc %s", g_disc_out ? "taken out: the game held" : "back");
-            pause_core(paused || minimized);
-            audio_pause(paused || minimized);
+            pause_core(held(paused, minimized));
+            audio_pause(held(paused, minimized));
         }
         if (g_frame) {
             const bool m = nc_frame_minimized(g_frame);
             if (m != minimized) {
                 minimized = m;      /* a child window hears nothing of its frame's minimizing */
-                pause_core(paused || minimized);
-                audio_pause(paused || minimized);
+                pause_core(held(paused, minimized));
+                audio_pause(held(paused, minimized));
             }
         }
 #ifndef _WIN32

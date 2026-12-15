@@ -1551,10 +1551,8 @@ static struct {
     uint32_t nsub;              /* the refreshes a frame (hle_present_set_subframes) */
     uint32_t sub, cur_nsub;     /* this refresh's subframe, of */
     uint64_t sub_serial;        /* the frame the first was of */
-    int64_t sub_t0, frame_t0;   /* when the first was presented, and the frame's first */
-    int64_t frame_ns;           /* the time between frames, smoothed (0: not known) */
+    int64_t scan_at;            /* the vblank the frame's last scan is of (sl_late_at) */
     bool sub_moved;             /* this refresh's subframe not the one before's again */
-    bool stalled;               /* no new frame since one was late: scanned again and again */
     PsImg in, mid;              /* the console's lines through the ramp; the signal's at the place's width */
     uint64_t frames;            /* frames shown through them (the shaders' FrameCount) */
 } g_sl = { .lock = PTHREAD_MUTEX_INITIALIZER, .nsub = 1, .sub = 1, .cur_nsub = 1 };
@@ -1600,12 +1598,25 @@ void hle_present_set_subframes(uint32_t n)
 
 static uint32_t g_bfi;      /* black frame insertion: the last subframes black (#697) */
 
-/* when a frame's subframes start again with no new frame: a refresh after
- * the next one was due (a stall, a pause: scanned again, as a tube does) */
+/* When a frame's subframes start again with no new frame: SL_SCAN_AFTER
+ * past the console's next vblank after the one its last scan was of, as a
+ * tube scans each field whatever the game draws (#731). Timed by the
+ * frames that came instead, a refresh after the next one was due, a 30 fps
+ * game's frames were scanned once, every other vblank: black frames lit
+ * one refresh in eight at 240 Hz (Halo 2 at 30 fps, 3 of 4 black), a
+ * flicker at 30 Hz, and a frame dropped now and then went dark for a
+ * vblank. The moment past the vblank is for its new frame, if one comes:
+ * it is made front at it. */
+#define SL_SCAN_AFTER 400000
+static int64_t sl_vblank_ns(void)
+{
+    const int64_t f = hle_host_vblank_period_ns();
+    return f > 1000000 && f < 100000000 ? f : 16683333;
+}
+
 static int64_t sl_late_at(void)
 {
-    const int64_t f = g_sl.frame_ns ? g_sl.frame_ns : 16666667;
-    return g_sl.sub_t0 + f + f / (int64_t)(g_sl.cur_nsub ? g_sl.cur_nsub : 1);
+    return g_sl.scan_at + sl_vblank_ns() + SL_SCAN_AFTER;
 }
 
 /* Each refresh its own picture (the beam simulator's subframes, black
@@ -1623,8 +1634,16 @@ static bool subframes_left(void)
         __atomic_load_n(&g_sl.nsub, __ATOMIC_RELAXED) <= 1) {
         return false;
     }
-    return g_ps.serial != g_sl.sub_serial || g_sl.sub < g_sl.cur_nsub || g_sl.stalled ||
-           (int64_t)hle_now_ns() >= sl_late_at();
+    return g_ps.serial != g_sl.sub_serial || g_sl.sub < g_sl.cur_nsub || (int64_t)hle_now_ns() >= sl_late_at();
+}
+
+int64_t hle_present_subframes_at(void)
+{
+    if (!(g_sl.run[SL_TUBE] || __atomic_load_n(&g_bfi, __ATOMIC_RELAXED)) ||
+        __atomic_load_n(&g_sl.nsub, __ATOMIC_RELAXED) <= 1 || g_sl.sub < g_sl.cur_nsub) {
+        return 0;
+    }
+    return sl_late_at();
 }
 
 void hle_present_set_bfi(uint32_t n)
@@ -1632,20 +1651,22 @@ void hle_present_set_bfi(uint32_t n)
     __atomic_store_n(&g_bfi, n <= 7 ? n : 7, __ATOMIC_RELAXED);
 }
 
-/* The V-Sync the pictures go out with: adaptive is on while the beam
- * simulator runs (each refresh a subframe of it: one shown torn would cut
- * its scan) */
+/* The V-Sync the pictures go out with: on while subframes run (the beam
+ * simulator's, black frames), whatever the setting: each refresh its
+ * picture, none torn or skipped. With V-Sync off the beam simulator's went
+ * out as fast as they were made, most of a frame's four in one refresh of
+ * a 240 Hz display (#731: one refresh in twenty got the next subframe). */
 static uint32_t vsync_now(void)
 {
-    /* (black frames: each refresh its picture, none torn or skipped) */
-    return (g_vsync == 2 || __atomic_load_n(&g_bfi, __ATOMIC_RELAXED)) && __atomic_load_n(&g_sl.nsub, __ATOMIC_RELAXED) > 1
+    return __atomic_load_n(&g_sl.nsub, __ATOMIC_RELAXED) > 1 &&
+                   (g_sl.run[SL_TUBE] || __atomic_load_n(&g_bfi, __ATOMIC_RELAXED))
                ? 1u : (uint32_t)g_vsync;
 }
 
 /* This refresh's subframe: the first with a new frame, then on in turn;
  * after the last the same again till a new frame comes, or from the first
- * once it's a refresh late (a frame shown for two vblanks scanned twice,
- * as a tube does). */
+ * at the next vblank without one (sl_late_at: a frame shown for two
+ * vblanks scanned twice, as a tube does, a pause's on and on). */
 static void sl_subframe(void)
 {
     const uint32_t n = __atomic_load_n(&g_sl.nsub, __ATOMIC_RELAXED);
@@ -1654,22 +1675,18 @@ static void sl_subframe(void)
     if (n <= 1) {
         g_sl.sub = 1;
     } else if (g_ps.serial != g_sl.sub_serial) {
-        const int64_t dt = now - g_sl.frame_t0;
-        if (g_sl.frame_t0 && dt > 2000000 && dt < 100000000) {
-            g_sl.frame_ns = g_sl.frame_ns ? g_sl.frame_ns + (dt - g_sl.frame_ns) / 8 : dt;
-        }
+        /* (of its due vblank where it has one near: the vblank it came on) */
+        const int64_t due = (int64_t)g_ps.f.due_ns;
         g_sl.sub_serial = g_ps.serial;
         g_sl.sub = 1;
-        g_sl.sub_t0 = g_sl.frame_t0 = now;
-        g_sl.stalled = false;
+        g_sl.scan_at = due && llabs(now - due) < 50000000 ? due : now;
     } else if (g_sl.sub < n) {
         g_sl.sub++;
-    } else if (g_sl.stalled || now >= sl_late_at()) {
-        /* scanned again, then again each frame's refreshes (not a refresh
-         * late each time: a stall's strobe slower than the frames') */
+    } else if (now >= sl_late_at()) {
+        /* scanned again, of the last vblank gone (each vblank's after a stall) */
+        const int64_t f = sl_vblank_ns();
+        g_sl.scan_at += f * ((now - SL_SCAN_AFTER - g_sl.scan_at) / f);
         g_sl.sub = 1;
-        g_sl.sub_t0 = now;
-        g_sl.stalled = true;
     } else {
         moved = false;      /* (an overlay's change before the next frame) */
     }
@@ -3721,6 +3738,13 @@ static void remote_end(VkCommandBuffer cb, PsFrame *f, VkImage dst, bool shot, u
 }
 #endif
 
+static bool g_smooth2d = true;
+
+void hle_present_set_smooth2d(bool on)
+{
+    g_smooth2d = on;
+}
+
 void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, int down, uint64_t key)
 {
     g_ps.shown = false;
@@ -3798,7 +3822,7 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, i
      * downsampling to 1x too. */
     bool smooth_done = false, fxaa_pick = false;
     const uint32_t rs = MAX(g_hle_rscale, 1u);
-    if (g_ps.have && rs > 1 && (upscale == HLE_UPSCALE_BILINEAR || upscale == HLE_UPSCALE_FSR) && !presets && !crt &&
+    if (g_ps.have && g_smooth2d && rs > 1 && (upscale == HLE_UPSCALE_BILINEAR || upscale == HLE_UPSCALE_FSR) && !presets && !crt &&
         down != 1 && g_ps.pipe[P_BLOCK] && g_ps.pipe[P_NEAR] && g_ps.pipe[P_RUN] && g_ps.pipe[P_SMOOTH] &&
         g_ps.pipe[P_TILES] && g_ps.pipe[P_TILES2] && g_ps.pipe[P_PICK]) {
         const uint32_t bw = (g_ps.f.w + rs - 1) / rs, bh = (g_ps.f.h + rs - 1) / rs;

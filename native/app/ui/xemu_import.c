@@ -26,6 +26,7 @@
 #include "native/app/ui/xemu_import.h"
 #include "native/app/ui/config.h"
 #include "native/app/ui/library.h"
+#include "native/kernel/save_mac.h"
 #include "native/kernel/xc_crypto.h"
 
 #include <SDL3/SDL.h>
@@ -241,6 +242,54 @@ static void native_hd_key(const char *hdd, uint8_t key[16])
         memcpy(key, e + 0x36, 16);
     }
     SDL_free(e);
+}
+
+/* A console's MAC address: its EEPROM image's bytes 0x40-0x45 (in the clear). */
+static bool eeprom_mac(const uint8_t *e, size_t n, uint8_t mac[6])
+{
+    if (!e || n < 0x46) {
+        return false;
+    }
+    memcpy(mac, e + 0x40, 6);
+    return true;
+}
+
+/* xbased's kernel's MAC address (ex.c): its eeprom.bin's; before its first
+ * run, the one it will be made with, planned here as <hdd>/eeprom.mac (12
+ * hex digits) if it isn't yet: one at random in Microsoft's 00:50:F2 block,
+ * as the kernel picks them. */
+static void native_mac(const char *hdd, uint8_t mac[6])
+{
+    char p[1100];
+    snprintf(p, sizeof(p), "%s/eeprom.bin", hdd);
+    size_t n = 0;
+    uint8_t *e = SDL_LoadFile(p, &n);
+    const bool have = eeprom_mac(e, n, mac);
+    SDL_free(e);
+    if (have) {
+        return;
+    }
+    snprintf(p, sizeof(p), "%s/eeprom.mac", hdd);
+    char *s = SDL_LoadFile(p, &n);
+    unsigned v[6];
+    bool planned = s && n >= 12 && sscanf(s, "%2x%2x%2x%2x%2x%2x", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) == 6;
+    for (int i = 0; i < 12 && planned; i++) {
+        planned = isxdigit((unsigned char)s[i]);
+    }
+    SDL_free(s);
+    if (planned && !(v[0] & 1)) {
+        for (int i = 0; i < 6; i++) {
+            mac[i] = (uint8_t)v[i];
+        }
+        return;
+    }
+    const Uint32 r = SDL_rand_bits();
+    const uint8_t m[6] = {0x00, 0x50, 0xF2, (uint8_t)(r >> 16), (uint8_t)(r >> 8), (uint8_t)r};
+    memcpy(mac, m, 6);
+    char t[16];
+    snprintf(t, sizeof(t), "%02X%02X%02X%02X%02X%02X\n", m[0], m[1], m[2], m[3], m[4], m[5]);
+    SDL_CreateDirectory(hdd);
+    SDL_SaveFile(p, t, strlen(t));
 }
 
 /* ------------------------------------------------------------ the disk */
@@ -649,6 +698,8 @@ static void copy_tree(Run *r, uint32_t first, const char *to, const char *rel, i
 
 typedef struct Keys {
     uint8_t cert[16], src_hd[16], dst_hd[16];
+    uint8_t src_mac[6], dst_mac[6];  /* the consoles' MAC addresses (save_mac.c) */
+    bool have_mac;
     bool have_cert;
     char why[400];                  /* !have_cert: why (cert_from_files) */
     /* per title: its auth key (HMAC(cert, title's signature key)[0:16]) */
@@ -896,14 +947,15 @@ static bool find_sig_wide(int fi, const uint8_t *d, uint32_t n, const uint8_t au
     return false;
 }
 
-static void write_at(const char *p, uint32_t off, const uint8_t sig[20])
+/* len bytes written over the file's at off, its date kept. */
+static void write_bytes(const char *p, uint32_t off, const uint8_t *b, size_t len)
 {
     SDL_PathInfo pi;
     const bool dated = SDL_GetPathInfo(p, &pi);
     SDL_IOStream *io = SDL_IOFromFile(p, "r+b");
     if (io) {
         SDL_SeekIO(io, off, SDL_IO_SEEK_SET);
-        SDL_WriteIO(io, sig, 20);
+        SDL_WriteIO(io, b, len);
         SDL_CloseIO(io);
     }
     if (dated) {
@@ -911,6 +963,11 @@ static void write_at(const char *p, uint32_t off, const uint8_t sig[20])
         struct utimbuf u = {t, t};
         utime(p, &u);
     }
+}
+
+static void write_at(const char *p, uint32_t off, const uint8_t sig[20])
+{
+    write_bytes(p, off, sig, 20);
 }
 
 /* ContentMeta.xbx: its header [0x14, header size) signed at 0 with
@@ -1085,6 +1142,24 @@ static int cmp_span(const void *x, const void *y)
 
 #define LOG(...) (r->log ? (void)fprintf(r->log, __VA_ARGS__) : (void)0)
 
+/* A save its title encrypts under the console's MAC address (save_mac.c)
+ * encrypted for the console it goes to (#23), d as the file is now; its
+ * signature is made after, over what it holds then. */
+static void recrypt(Run *r, const char *p, const char *rel, uint32_t tid, uint8_t *d, size_t n, const Keys *k,
+                    bool to_xemu)
+{
+    const uint8_t *from = to_xemu ? k->dst_mac : k->src_mac, *to = to_xemu ? k->src_mac : k->dst_mac;
+    if (!memcmp(from, to, 6)) {
+        return;
+    }
+    if (nc_save_mac_recrypt(tid, base_name(rel), d, n, from, to)) {
+        write_bytes(p, 0, d, n);
+        LOG("%s: encrypted anew for the MAC address of the console it goes to\n", rel);
+    } else {
+        LOG("%s: not encrypted under the MAC address of the console it comes from: left as it was\n", rel);
+    }
+}
+
 /* The files' signatures made xbased's (to_xemu: xbased's made xemu's
  * console's, for a memory unit's image taken out). */
 static void resign(Run *r, const char *root, Keys *k, XiReport *rep, bool to_xemu)
@@ -1173,6 +1248,9 @@ static void resign(Run *r, const char *root, Keys *k, XiReport *rep, bool to_xem
         } else if (!nhead) {
             rep->unsigned_files++;
             LOG("%s: no signature found (%u bytes)\n", rel, (unsigned)n);
+        }
+        if (found && k->have_mac && nc_save_mac_file(tid, base_name(rel))) {
+            recrypt(r, p, rel, tid, d, n, k, to_xemu);
         }
         SDL_free(d);
     }
@@ -1380,11 +1458,13 @@ static int import_thread(void *arg)
         snprintf(rep.error, sizeof(rep.error), "xemu's EEPROM (%s) can't be read", eep);
         goto out;
     }
+    k->have_mac = eeprom_mac(ee, en, k->src_mac);
     SDL_free(ee);
     k->have_cert = cert_from_files(mcpxp, flashp, k->cert, k->why, sizeof(k->why));
     rep.no_cert = !k->have_cert;
     snprintf(rep.key_why, sizeof(rep.key_why), "%s", k->why);
     native_hd_key(g_hdd, k->dst_hd);
+    native_mac(g_hdd, k->dst_mac);
     /* the disk */
     if (!disk_open(&disk, hddp)) {
         snprintf(rep.error, sizeof(rep.error), "%s", disk.err);
@@ -1473,7 +1553,15 @@ out:
  * folder), re-signed with the keys of xemu's files (its BIOS and boot ROM
  * for the roaming signatures, its EEPROM for the console's) or, for saves
  * locked to another console, the eeprom.bin put in the folder (that
- * console's). xbased itself needs none of them; only this import does. */
+ * console's). xbased itself needs none of them; only this import does.
+ * Without xemu's files (the Xbox never has them) the saves are another
+ * xbased's, as its Export saves wrote them: signed as xbased signs (the
+ * zero roaming key, the HD key every xbased console has, or the one of the
+ * eeprom.bin put in the folder). */
+
+/* The HD key every xbased console has (ex.c's k_legacy_hd_key) */
+static const uint8_t k_xbased_hd_key[16] = {'0', '0', '0', '0', '0', '0', '0', '0', '0', '1', 0x00, 0x50, 0xF2, 0x00,
+                                            0x00, 0x01};
 
 static char g_folder[1100];
 
@@ -1592,10 +1680,8 @@ static int folder_thread(void *arg)
         goto out;
     }
     if (!toml) {
-        snprintf(rep.error, sizeof(rep.error), "xemu's settings (xemu.toml) are needed for the saves' keys");
-        goto out;
-    }
-    if (!toml_value(toml, "eeprom_path", eep, sizeof(eep))) {
+        /* another xbased's saves */
+    } else if (!toml_value(toml, "eeprom_path", eep, sizeof(eep))) {
         snprintf(eep, sizeof(eep), "%s", g_toml);
         char *sl = strrchr(eep, '/'), *bs = strrchr(eep, '\\');
         sl = bs > sl ? bs : sl;
@@ -1606,21 +1692,31 @@ static int folder_thread(void *arg)
     size_t en = 0;
     uint8_t *ee = SDL_LoadFile(own, &en);
     own_eeprom = ee != NULL;
-    if (!ee) {
+    if (!ee && toml) {
         ee = SDL_LoadFile(eep, &en);
     }
-    if (!ee || en < 0x30 || !eeprom_hd_key(ee, k->src_hd)) {
+    if (!ee && !toml) {
+        memcpy(k->src_hd, k_xbased_hd_key, 16);
+    } else if (!ee || en < 0x30 || (!eeprom_hd_key(ee, k->src_hd) && (toml || en < 0x46))) {
         SDL_free(ee);
         snprintf(rep.error, sizeof(rep.error), "the EEPROM (%s) can't be read", own_eeprom ? own : eep);
         goto out;
+    } else if (!toml && !eeprom_hd_key(ee, k->src_hd)) {
+        memcpy(k->src_hd, ee + 0x36, 16);      /* an xbased image kept in the clear (ex.c) */
+    }
+    if (ee) {
+        k->have_mac = eeprom_mac(ee, en, k->src_mac);
     }
     SDL_free(ee);
-    toml_value(toml, "bootrom_path", mcpxp, sizeof(mcpxp));
-    toml_value(toml, "flashrom_path", flashp, sizeof(flashp));
-    k->have_cert = cert_from_files(mcpxp, flashp, k->cert, k->why, sizeof(k->why));
-    rep.no_cert = !k->have_cert;
-    snprintf(rep.key_why, sizeof(rep.key_why), "%s", k->why);
+    if (toml) {
+        toml_value(toml, "bootrom_path", mcpxp, sizeof(mcpxp));
+        toml_value(toml, "flashrom_path", flashp, sizeof(flashp));
+        k->have_cert = cert_from_files(mcpxp, flashp, k->cert, k->why, sizeof(k->why));
+        rep.no_cert = !k->have_cert;
+        snprintf(rep.key_why, sizeof(rep.key_why), "%s", k->why);
+    }
     native_hd_key(g_hdd, k->dst_hd);
+    native_mac(g_hdd, k->dst_mac);
     char p1[1200];
     snprintf(p1, sizeof(p1), "%s/Partition1", g_hdd);
     SDL_CreateDirectory(p1);
@@ -1660,9 +1756,21 @@ static int folder_thread(void *arg)
     char lp[1200];
     snprintf(lp, sizeof(lp), "%ssave_import.log", cfg_data_dir());
     r->log = fopen(lp, "w");
-    LOG("folder: %s\nkeys: xemu's settings %s, the console's EEPROM %s, BIOS key %s%s\n", g_folder, g_toml,
-        own_eeprom ? own : eep, k->have_cert ? "found" : "not found: ", k->why);
-    if (k->have_cert) {
+    if (!toml) {
+        LOG("folder: %s\nkeys: another xbased's, the console's EEPROM %s\n", g_folder,
+            own_eeprom ? own : "xbased's own");
+    } else {
+        LOG("folder: %s\nkeys: xemu's settings %s, the console's EEPROM %s, BIOS key %s%s\n", g_folder, g_toml,
+            own_eeprom ? own : eep, k->have_cert ? "found" : "not found: ", k->why);
+    }
+    if (!toml) {
+        /* xbased's roaming key: zero for every title (k->auth calloc'd) */
+        k->n = r->ntitles;
+        memcpy(k->ids, r->titles, sizeof(uint32_t) * (size_t)r->ntitles);
+        for (int i = 0; i < k->n; i++) {
+            k->have[i] = true;
+        }
+    } else if (k->have_cert) {
         title_keys(r, k);
     } else {
         k->n = r->ntitles;
@@ -2070,12 +2178,14 @@ static bool xemu_keys(const char *tomlp, const char *hdd, Keys *k)
     size_t en = 0;
     uint8_t *ee = SDL_LoadFile(eep, &en);
     const bool hd = ee && en >= 0x30 && eeprom_hd_key(ee, k->src_hd);
+    k->have_mac = hd && eeprom_mac(ee, en, k->src_mac);
     SDL_free(ee);
     if (!hd) {
         return false;
     }
     k->have_cert = cert_from_files(mcpxp, flashp, k->cert, k->why, sizeof(k->why));
     native_hd_key(hdd, k->dst_hd);
+    native_mac(hdd, k->dst_mac);
     return true;
 }
 

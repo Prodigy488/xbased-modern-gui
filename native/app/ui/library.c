@@ -10,6 +10,7 @@
 #include "native/app/ui/library.h"
 #include "native/app/ui/config.h"
 #include "native/app/ui/ui.h"
+#include "native/core/cci_image.h"
 #include "native/core/fold_image.h"
 #include "native/arcade/fatx.h"
 #include "native/arcade/gdrom.h"
@@ -79,8 +80,8 @@ static void covers_dir(char *out, size_t n)
 static bool is_image_name(const char *name)
 {
     const char *dot = strrchr(name, '.');
-    return dot && (!SDL_strcasecmp(dot, ".iso") || !SDL_strcasecmp(dot, ".xiso") || !SDL_strcasecmp(dot, ".cci") ||
-                   !SDL_strcasecmp(dot, ".chd"));
+    return dot && (!SDL_strcasecmp(dot, ".iso") || !SDL_strcasecmp(dot, ".xiso") || !SDL_strcasecmp(dot, ".chd") ||
+                   (!SDL_strcasecmp(dot, ".cci") && !nc_cci_later_part(name)));   /* a split one: its first part */
 }
 
 /* a GD-ROM's list of its tracks (a Chihiro game's, native/arcade): a small

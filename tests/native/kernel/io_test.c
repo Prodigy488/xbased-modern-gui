@@ -107,6 +107,7 @@ uint32_t nc_ke_mutant_owner(NcKernel *k, uint32_t mutant) { (void)k; (void)mutan
 bool nc_fold_attach(int fd) { (void)fd; return false; }
 void nc_fold_detach(int fd) { (void)fd; }
 bool nc_fold_is(int fd) { (void)fd; return false; }
+bool nc_fold_fd_path(int fd, char *out, size_t cap) { (void)fd; (void)out; (void)cap; return false; }
 bool nc_fold_read(int fd, void *buf, size_t len, uint64_t off) { (void)fd; (void)buf; (void)len; (void)off; return false; }
 NcVmDma nc_vm_dma;
 void (*nc_vm_write_hook)(uint32_t va, uint32_t len);

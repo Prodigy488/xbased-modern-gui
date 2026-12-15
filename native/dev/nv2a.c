@@ -733,12 +733,24 @@ void nc_dev_nv2a_display_vsync(uint64_t ns)
         /* a callback that came late spans whole periods */
         const uint64_t n = pc ? (d + pc / 2) / pc : 1;
         const uint64_t one = n ? d / n : d;
+        /* The shortest interval taken: 5 ms, less above 200 Hz (half the
+         * mode's period). At 5 ms there, a 240 or 360 Hz display's single
+         * refreshes were all left out and the period came from wakes a
+         * refresh late or more: 8.6 ms beside 240 Hz (#731), the vsyncs
+         * the presenter waits for and its pickups two refreshes apart. */
+        const uint64_t nominal0 = __atomic_load_n(&g_disp_nominal_ns, __ATOMIC_RELAXED);
+        const uint64_t lo = nominal0 && nominal0 / 2 < 5000000ull ? nominal0 / 2 : 5000000ull;
         if (!p) {
             /* the first: the middle of 9 intervals (one alone can be a
              * short one, and a period under two thirds of the display's
-             * counts its intervals two to one from then on) */
-            if (d > 5000000ull && d < 50000000ull) {
-                s_first[s_nfirst++] = d;
+             * counts its intervals two to one from then on), each a whole
+             * number of the mode's periods taken as that many (the
+             * compositor's wakes come every other refresh now and then
+             * above 200 Hz) */
+            if (d > lo && d < 50000000ull) {
+                const uint64_t q = nominal0 ? (d + nominal0 / 2) / nominal0 : 1;
+                s_first[s_nfirst++] = q >= 1 && q <= 4 && llabs((int64_t)d - (int64_t)(q * nominal0)) <=
+                                                          (int64_t)(nominal0 / 4) ? d / q : d;
                 if (s_nfirst == 9) {
                     for (unsigned i = 1; i < 9; i++) {
                         for (unsigned j = i; j > 0 && s_first[j - 1] > s_first[j]; j--) {
@@ -751,7 +763,7 @@ void nc_dev_nv2a_display_vsync(uint64_t ns)
                     s_nfirst = 0;
                 }
             }
-        } else if (n >= 1 && n <= 4 && one > 5000000ull && one < 50000000ull) {
+        } else if (n >= 1 && n <= 4 && one > lo && one < 50000000ull) {
             if (llabs((int64_t)d - (int64_t)(n * pc)) <= (int64_t)(pc / 4)) {
                 /* every interval, as it was: a wake's lateness counts in the
                  * one before it and against the one after, and the average

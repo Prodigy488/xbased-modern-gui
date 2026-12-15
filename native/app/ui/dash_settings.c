@@ -337,6 +337,14 @@ static void rows_video(List *l)
         list_next_off(LIST_OFF, S_H_BY_TUBE);
     }
     opt_choice(l, S_UPSCALE, "upscale", uv, un, 4, "bilinear");
+    /* the 2D smoothing (#582), on unless set: off where the GPU can't keep
+     * up with it at a high render scale (#657); nearest and integer
+     * scaling keep the pixels hard, the tube's preset the console's */
+    const char *up = applied("upscale", "bilinear");
+    if (tube || !strcmp(up, "nearest") || !strcmp(up, "integer")) {
+        list_next_off(LIST_OFF, tube ? S_H_BY_TUBE : S_H_BY_NEAREST);
+    }
+    opt_bool(l, S_SMOOTH2D, "smooth2d", true, false);
     /* the frame at the render scale averaged to the console's resolution
      * (times 2 or 4) before it's scaled to the screen (#427) */
     static const char *dsv[] = {"0", "1", "2", "4"};
@@ -980,8 +988,8 @@ void scr_settings(void)
                              * captures, on the controller's Share button) */
             }
 #endif
-            static const char *const k_names[IM_HOTKEYS] = {"menu", "save", "load", "turbo", "turbotoggle", "pause", "shot",
-                                                            "full", "fps"};
+            static const char *const k_names[IM_HOTKEYS] = {"menu", "save", "load",    "turbo",     "turbotoggle", "pause",
+                                                            "shot", "full", "fps",     "arctest",   "arcservice"};
             char key[24], label[96];
             snprintf(key, sizeof(key), "hkpad.%s", k_names[h]);
 #ifdef XBASED_UWP

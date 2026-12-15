@@ -471,6 +471,34 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
             break;
         }
     }
+    /* Cylinder wrap (psh.h HLE_PSH_CYLWRAP): the vertex stage's coordinates
+     * again, wrapped into 0..1 (w.xy) and half a unit on (w.zw). In a triangle
+     * whose corners lie across the wrap one of the two goes the long way round
+     * and changes much more across the pixel's quad than the other: the other
+     * is the console's, give or take whole units, which a wrapping texture
+     * reads the same. Taken only where it is clearly the smaller (a triangle
+     * away from the wrap has the two alike) and a whole quad at a time, so the
+     * texture's own derivatives stay whole. Not for a linear texture (texel
+     * coordinates) nor projected coordinates (q not 1). Yager's water had its
+     * waves squeezed into bands at every wrap without it (#726). */
+    char cyl_decl[1024] = "";
+    unsigned cyl_n = 0;
+    for (unsigned s = 0; s < 4; s++) {
+        if (((k->input_tex >> (22 + 2 * s)) & 3u) && !k->two_d && !(s == 3 && k->point_sprite)) {
+            cyl_n += (unsigned)snprintf(cyl_decl + cyl_n, sizeof(cyl_decl) - cyl_n,
+                                        "layout(location = %u) in vec4 vCyl%u;\n", 24 + s, s);
+        }
+    }
+    if (cyl_n) {
+        snprintf(cyl_decl + cyl_n, sizeof(cyl_decl) - cyl_n, "%s",
+                 "vec2 nvcyl(vec4 t, vec4 w, bvec2 on, uint s) {\n"
+                 "  vec2 da = abs(dFdxCoarse(w.xy)) + abs(dFdyCoarse(w.xy));\n"
+                 "  vec2 db = abs(dFdxCoarse(w.zw)) + abs(dFdyCoarse(w.zw));\n"
+                 "  vec2 c = mix(w.xy, w.zw - 0.5, lessThan(db * 2.0, da));\n"
+                 "  bool ok = (pc.flags & (1u << s)) == 0u && abs(t.w - 1.0) < 1.0e-4;\n"
+                 "  return ok ? mix(t.xy, c, on) : t.xy;\n"
+                 "}\n");
+    }
     put(&b, "#version 450\n#extension GL_EXT_nonuniform_qualifier : require\n%s",
         hle_push_glsl());
     put(&b, "layout(set = 0, binding = 0) uniform texture2D uTex2D[];\n"
@@ -531,7 +559,7 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
             "  vec2 v = floor(c * 255.0 + 0.5);\n"
             "  return mix(v, v - 256.0, greaterThanEqual(v, vec2(128.0))) / 127.0;\n"
             "}\n"
-            "%s%s%s"
+            "%s%s%s%s"
             "void main() {\n"
             "%s"
             "%s"
@@ -576,11 +604,19 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
             "  uvec4 c = uvec4(clamp(t, 0.0, 1.0) * 255.0 + 0.5);\n"
             "  return (((c.a << 24) | (c.r << 16) | (c.g << 8) | c.b) & mask) == (key & mask);\n"
             "}\n" : "",
+        cyl_decl,
         k->two_side ? "  vec4 v0 = gl_FrontFacing ? vDiffuse : vBack0, v1 = gl_FrontFacing ? vSpecular : vBack1;\n"
                     : "  vec4 v0 = vDiffuse, v1 = vSpecular;\n",
         k->two_d ? "  vec4 vTex0 = unsnap(vTex0i), vTex1 = unsnap(vTex1i), vTex2 = unsnap(vTex2i);\n"
                  : "  vec4 vTex0 = vTex0i, vTex1 = vTex1i, vTex2 = vTex2i;\n",
         k->point_sprite ? "vec4(gl_PointCoord, 1.0, 1.0)" : k->two_d ? "unsnap(vTex3i)" : "vTex3i");
+    for (unsigned s = 0; s < 4 && cyl_n; s++) {
+        const unsigned cw = (k->input_tex >> (22 + 2 * s)) & 3u;
+        if (cw && !k->two_d && !(s == 3 && k->point_sprite)) {
+            put(&b, "  vTex%u.xy = nvcyl(vTex%u, vCyl%u, bvec2(%s, %s), %uu);\n", s, s, s,
+                cw & 1u ? "true" : "false", cw & 2u ? "true" : "false", s);
+        }
+    }
     /* the plain 2D stages' coordinates over a 2D quad, read at the console
      * pixel's centre (ff.h snap2d), before any stage can discard */
     for (unsigned s = 0; s < 4; s++) {

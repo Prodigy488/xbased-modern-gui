@@ -561,6 +561,20 @@ int nc_futimens(int fd, const struct timespec ts[2])
     return set_times(h, ts);
 }
 
+int nc_file_times(const char *path, uint64_t ft[3])
+{
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &fa)) {
+        errno = ENOENT;
+        return -1;
+    }
+    const FILETIME *t[3] = {&fa.ftCreationTime, &fa.ftLastAccessTime, &fa.ftLastWriteTime};
+    for (int i = 0; i < 3; i++) {
+        ft[i] = (uint64_t)t[i]->dwHighDateTime << 32 | t[i]->dwLowDateTime;
+    }
+    return 0;
+}
+
 int nc_stat_ns(const char *path, uint64_t *mtime_ns, uint64_t *ctime_ns)
 {
     WIN32_FILE_ATTRIBUTE_DATA fa;
