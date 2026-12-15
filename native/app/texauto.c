@@ -89,6 +89,15 @@ void nc_texauto_set_live(int speed)
     g_budget = SPEED[g_speed].px;
 }
 
+/* The model the upscaler uses (the setting "texmodel": 0 smooth, the one it always had; 1 detailed; 2 fast). The
+ * pictures it makes are kept in auto/ with the model's name in auto/model.txt: another model's, and they are made
+ * again. */
+static const char *g_model = "realesrgan-x4plus";
+void nc_texauto_set_model(int m)
+{
+    g_model = m == 1 ? "4xLSDIRplusC" : m == 2 ? "RealESRGAN_General_x4_v3" : "realesrgan-x4plus";
+}
+
 /* The picture's size from its PNG header (8 bytes of signature, then IHDR: width and height, big-endian). */
 static bool png_size(const char *path, int *w, int *h)
 {
@@ -162,6 +171,43 @@ static int run_one(const char *dir, const char *exe_dir, const char *data_dir, c
     SDL_snprintf(dump, sizeof(dump), "%sdump", dir);
     SDL_snprintf(aut, sizeof(aut), "%sauto", dir);
     SDL_CreateDirectory(aut);
+    /* the model: its files must be there (else the first one), and the pictures in auto/ must be its own */
+    const char *model = g_model;
+    SDL_snprintf(models, sizeof(models), "%.*smodels", (int)tdir, tool);
+    SDL_snprintf(a, sizeof(a), "%s/%s.param", models, model);
+    SDL_snprintf(b, sizeof(b), "%s/%s.bin", models, model);
+    if (!there(a) || !there(b)) {
+        model = "realesrgan-x4plus";
+    }
+    {
+        char mark[1300], prev[80] = "realesrgan-x4plus";
+        SDL_snprintf(mark, sizeof(mark), "%s/model.txt", aut);
+        size_t got = 0;
+        char *old_model = SDL_LoadFile(mark, &got);
+        if (old_model && got > 0 && got < sizeof(prev)) {
+            SDL_snprintf(prev, sizeof(prev), "%.*s", (int)got, old_model);
+            prev[strcspn(prev, "\r\n")] = 0;
+        }
+        SDL_free(old_model);
+        if (SDL_strcmp(prev, model)) {
+            int np = 0;
+            char **pics = SDL_GlobDirectory(aut, "*.png", 0, &np);
+            for (int i = 0; pics && i < np; i++) {
+                SDL_snprintf(a, sizeof(a), "%s/%s", aut, pics[i]);
+                SDL_RemovePath(a);
+            }
+            SDL_free(pics);
+            g_prev[0] = 0;
+            SDL_snprintf(g_prev, sizeof(g_prev), "model %s: %d earlier pictures redone; ", model, np);
+        }
+        if (SDL_strcmp(prev, model) || !there(mark)) {
+            SDL_IOStream *io = SDL_IOFromFile(mark, "wb");
+            if (io) {
+                SDL_WriteIO(io, model, SDL_strlen(model));
+                SDL_CloseIO(io);
+            }
+        }
+    }
     /* earlier runs' input folders, a day old: gone */
     int nq = 0;
     char **old = SDL_GlobDirectory(dump, "queue-*", 0, &nq);
@@ -241,14 +287,13 @@ static int run_one(const char *dir, const char *exe_dir, const char *data_dir, c
     if (!todo) {
         return 0;
     }
-    SDL_snprintf(models, sizeof(models), "%.*smodels", (int)tdir, tool);
     /* "-t 128": small tiles, so that each GPU dispatch of the upscaler is short. With its own choice (large
      * tiles) a batch can hold the GPU for seconds beside a game drawn at 4x, and Windows resets a GPU that
      * does not answer in about 2 s (VK_ERROR_DEVICE_LOST in the game's vkQueueSubmit2). */
     /* Beside a game ("-j 1:1:1", and the lowest priority below): one thread each to read, upscale and write,
      * where its own choice (1:2:2) and normal priority took CPU time from the game and the window's thread:
      * a Half-Life 2 log had some 30 hitches of 100 to 320 ms ("UI missed N front frames") over 35 batches. */
-    const char *args[] = { tool, "-i", queue, "-o", aut, "-n", "realesrgan-x4plus", "-s", "4", "-f", "png",
+    const char *args[] = { tool, "-i", queue, "-o", aut, "-n", model, "-s", "4", "-f", "png",
                            "-m", models, "-t", "128", NULL, NULL, NULL };
     if (g_budget > 0 && SPEED[g_speed].jobs) {
         args[15] = "-j";                /* the NULLs after "128" */

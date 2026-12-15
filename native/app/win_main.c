@@ -373,6 +373,7 @@ static int SDLCALL texlive_thread(void *arg)
 {
     (void)arg;
     char note[2600];
+    { const char *tm = opt_value("texmodel"); nc_texauto_set_model(tm ? atoi(tm) : 0); }
     nc_texauto_set_live(hle_host_texlive_speed()); /* a run of a second or so of the GPU, then it lets go; the speed sets how much */
     const int n = nc_texauto_run(hle_texpack_dir(), g_exe_dir, g_data_dir, note, sizeof(note));
     if (n > 0) {
@@ -392,6 +393,7 @@ static _Noreturn void exit_now(int code)
     /* automatic texture upscaling: what this run wrote out goes to the upscaler, which runs on after it */
     if ((hle_host_texpack() & 4) && hle_texpack_dir()) {
         char note[2600];
+        { const char *tm = opt_value("texmodel"); nc_texauto_set_model(tm ? atoi(tm) : 0); }
         nc_texauto_set_budget(0);       /* the game is over: everything that is waiting */
         const int n = nc_texauto_run(hle_texpack_dir(), g_exe_dir, g_data_dir, note, sizeof(note));
         if (n || note[0]) {

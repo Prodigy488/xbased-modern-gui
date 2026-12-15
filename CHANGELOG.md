@@ -1,3 +1,13 @@
+## 1.3.6.9 (Modern GUI fork)
+
+- Upscaling look (Settings > Video, "texmodel", per game or global): Smooth is the model xbased always used
+  (realesrgan-x4plus). Detailed (4xLSDIRplusC, CC BY 4.0) keeps more fine texture: leaf veins, stone grain.
+  Fast (RealESRGAN_General_x4_v3) is about 3.8 times quicker (24 textures in 1.4 s against 5.3 s on an RTX 5090
+  Laptop GPU) and lighter beside a game. Changing it makes that game's upscaled textures again: the pictures in
+  its auto/ folder are made by one model (auto/model.txt) and go when it changes; textures you put in the pack
+  folder yourself are never touched. A model whose files are missing falls back to Smooth.
+- The two extra models are in the realesrgan/models folder (+36 MB); their licences are in licenses/.
+
 ## 1.3.6.8 (Modern GUI fork)
 
 - Thief: Deadly Shadows is kept at the console's frame rate by default. A global "uncap" (xbased.ini) is not
