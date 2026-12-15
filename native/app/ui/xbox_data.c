@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #ifndef O_BINARY
 #define O_BINARY 0
@@ -204,12 +205,26 @@ bool xd_read_game(const char *path, XdGame *g)
     memset(g, 0, sizeof(*g));
     snprintf(g->path, sizeof(g->path), "%s", path);
     xd_clean_name(path, g->title, sizeof(g->title));
-    Disc d = {NULL, 0, open(path, O_RDONLY | O_BINARY)};
+    /* a folder with a default.xbe (an extracted game): its XBE read from the host's file */
+    char xbe_path[1100] = "";
+    {
+        struct stat st;
+        if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+            snprintf(xbe_path, sizeof(xbe_path), "%s/default.xbe", path);
+            if (stat(xbe_path, &st) != 0) {
+                snprintf(xbe_path, sizeof(xbe_path), "%s/Default.xbe", path);
+            }
+            if (stat(xbe_path, &st) != 0) {
+                return false;
+            }
+        }
+    }
+    Disc d = {NULL, 0, xbe_path[0] ? -1 : open(path, O_RDONLY | O_BINARY)};
     if (d.chd >= 0 && !nc_chd_attach(d.chd)) {
         close(d.chd);       /* not a CHD: the file as it is */
         d.chd = -1;
     }
-    if (d.chd < 0 && !(d.f = fopen(path, "rb"))) {
+    if (d.chd < 0 && !(d.f = fopen(xbe_path[0] ? xbe_path : path, "rb"))) {
         return false;
     }
     if (d.chd >= 0) {
@@ -226,14 +241,20 @@ bool xd_read_game(const char *path, XdGame *g)
     static const int64_t k_bases[] = {0, 0x18300000, 0xFD90000, 0x2080000, 0x30600000};
     uint8_t vd[0x20];
     bool found = false;
-    for (size_t i = 0; i < sizeof(k_bases) / sizeof(k_bases[0]) && !found; i++) {
+    for (size_t i = 0; i < sizeof(k_bases) / sizeof(k_bases[0]) && !found && !xbe_path[0]; i++) {
         d.base = k_bases[i];
         found = rd_at(&d, 0x10000, vd, sizeof(vd)) && !memcmp(vd, "MICROSOFT*XBOX*MEDIA", 20);
     }
     uint32_t sec, xsize;
     uint8_t *x = NULL;
     bool ok = false;
-    if (found && dir_find(&d, rd32(vd + 20), rd32(vd + 24), "default.xbe", &sec, &xsize) && xsize >= 0x200) {
+    if (xbe_path[0]) {
+        sec = 0;                            /* the host file is the XBE itself */
+        xsize = (uint32_t)(g->size > 0x7FFFFFFF ? 0x7FFFFFFF : g->size);
+        d.base = 0;
+    }
+    if ((xbe_path[0] || (found && dir_find(&d, rd32(vd + 20), rd32(vd + 24), "default.xbe", &sec, &xsize))) &&
+        xsize >= 0x200) {
         /* the headers (the certificate and the section table are in them),
          * then the title image section alone: not the whole XBE, megabytes
          * a game, which made a big library on a hard disk take minutes */

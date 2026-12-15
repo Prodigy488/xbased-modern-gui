@@ -1260,6 +1260,16 @@ void launch_game(LibGame *g, const char *extra)
     if (g_go.on || child_running()) {
         return;
     }
+    SDL_PathInfo gpi;
+    if (SDL_GetPathInfo(g->g.path, &gpi) && gpi.type == SDL_PATHTYPE_DIRECTORY) {
+        /* an extracted game (a folder): its disc image is made first (a while the first time), then it plays */
+        dash_save_cfg();
+        lib_set_played(g);
+        if (hb_launch_dir(g->g.path, g->g.title)) {
+            dash_toast(hb_status()[0] ? hb_status() : T(S_HB_PREPARING));
+        }
+        return;
+    }
     dash_save_cfg();
     lib_set_played(g);      /* the last played first, when the Games screen wants it */
     snprintf(g_go.path, sizeof(g_go.path), "%s", g->g.path);

@@ -585,8 +585,8 @@ bool nc_win_mods_prepare(const char *exe_dir, int disc_fd, char **opts, int nopt
     /* the files of the mods on first (patches read the files they patch) */
     for (int i = 0; i < n; i++) {
         mods[i].on = opt_has(opts, nopts, "mod", mods[i].id);
-        /* PGR2 (the USA / Asia disc) races at 60 unless nomod=60fps says otherwise */
-        if (!mods[i].on && !strcmp(key, "4D53004B.5") && !strcasecmp(mods[i].id, "60fps") &&
+        /* PGR2 (the USA / Asia disc) and Halo 1 and 2 run at 60 unless nomod=60fps says otherwise */
+        if (!mods[i].on && (!strcmp(key, "4D53004B.5") || !strcmp(key, "4D530004.9") || !strcmp(key, "4D530064.3")) && !strcasecmp(mods[i].id, "60fps") &&
             !opt_has(opts, nopts, "nomod", "60fps")) {
             mods[i].on = true;
         }

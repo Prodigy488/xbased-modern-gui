@@ -29,6 +29,7 @@ HbApp *hb_get(int i);
 /* The app's disc image made (when its folder changed) on a thread, then started as a
  * game file would be. */
 void hb_launch(int i);
+bool hb_launch_dir(const char *dir, const char *name);   /* a library game folder: its image built, then played */
 bool hb_busy(void);
 int hb_progress(void);              /* 0-100 while the image is written */
 const char *hb_status(void);

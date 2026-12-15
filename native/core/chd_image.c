@@ -35,7 +35,13 @@ bool nc_chd_read(int fd, void *buf, size_t len, uint64_t off)
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <fcntl.h>
+#include <strings.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include <io.h>
+#include <windows.h>
+#endif
 
 #define MAX_CHDS 4
 
@@ -153,8 +159,351 @@ static bool cd_track(Chd *c, const chd_header *h)
     return true;
 }
 
+
+/* ------------------------------------------------------------------ CCI
+ * Compressed XISO (.cci, Repackinator's): a 32-byte header (CCIM, header size,
+ * the image's bytes, the index's offset, block size 2048, version, the index's
+ * alignment shift), the blocks, and an index of 32-bit entries, one a block and one
+ * more: bit 31 set: LZ4 (a padding byte first, the compressed bytes, then that
+ * many padding bytes), else the block as it is; the offset is the entry's low 31
+ * bits shifted left by the alignment, a block ends where the next one starts.
+ * A big image is in parts (name.1.cci, name.2.cci): the image goes on from one
+ * into the next. */
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
+#define MAX_CCIS 4
+#define CCI_PARTS 4
+#define CCI_SLOTS 64
+
+typedef struct CciPart {
+    int fd;
+    bool own;               /* opened here: closed with the image */
+    uint64_t start, size;   /* the image's bytes in it */
+    uint8_t align;
+    uint32_t *index;
+} CciPart;
+
+typedef struct Cci {
+    int fd;                 /* -1: free */
+    int nparts;
+    CciPart part[CCI_PARTS];
+    uint32_t bs;
+    uint64_t size;
+    pthread_mutex_t mu;
+    uint8_t *cache;         /* CCI_SLOTS blocks, direct-mapped by block number */
+    int64_t cached[CCI_SLOTS];
+    uint8_t *raw;           /* a block as stored */
+} Cci;
+
+static Cci g_cci[MAX_CCIS] = {{-1}, {-1}, {-1}, {-1}};
+
+static Cci *cci_find(int fd)
+{
+    for (int i = 0; i < MAX_CCIS; i++) {
+        if (g_cci[i].fd == fd && fd >= 0) {
+            return &g_cci[i];
+        }
+    }
+    return NULL;
+}
+
+/* LZ4's block format; false when the bytes are not a block that fills out exactly */
+static bool lz4_block(const uint8_t *src, size_t n, uint8_t *dst, size_t cap)
+{
+    size_t i = 0, o = 0;
+    while (i < n) {
+        const unsigned tok = src[i++];
+        size_t lit = tok >> 4;
+        if (lit == 15) {
+            unsigned b;
+            do {
+                if (i >= n) {
+                    return false;
+                }
+                b = src[i++];
+                lit += b;
+            } while (b == 255);
+        }
+        if (lit > n - i || lit > cap - o) {
+            return false;
+        }
+        memcpy(dst + o, src + i, lit);
+        i += lit;
+        o += lit;
+        if (i >= n) {
+            break;                      /* the last sequence has no match */
+        }
+        if (n - i < 2) {
+            return false;
+        }
+        const size_t off = (size_t)src[i] | ((size_t)src[i + 1] << 8);
+        i += 2;
+        size_t ml = tok & 15;
+        if (ml == 15) {
+            unsigned b;
+            do {
+                if (i >= n) {
+                    return false;
+                }
+                b = src[i++];
+                ml += b;
+            } while (b == 255);
+        }
+        ml += 4;
+        if (off == 0 || off > o || ml > cap - o) {
+            return false;
+        }
+        for (size_t k = 0; k < ml; k++) {
+            dst[o + k] = dst[o + k - off];
+        }
+        o += ml;
+    }
+    return o == cap;
+}
+
+static bool cci_open_part(Cci *c, int fd, bool own)
+{
+    uint8_t h[32];
+    if (pread(fd, h, sizeof(h), 0) != (ssize_t)sizeof(h) || memcmp(h, "CCIM", 4)) {
+        return false;
+    }
+    uint32_t hs, bs;
+    uint64_t usz, ioff;
+    memcpy(&hs, h + 4, 4);
+    memcpy(&usz, h + 8, 8);
+    memcpy(&ioff, h + 16, 8);
+    memcpy(&bs, h + 24, 4);
+    const uint8_t align = h[29];
+    if (hs < 32 || bs != 2048 || align > 8 || !usz || usz % bs || c->nparts >= CCI_PARTS) {
+        return false;
+    }
+    const uint64_t nb = usz / bs;
+    uint32_t *ix = malloc((size_t)(nb + 1) * 4);
+    if (!ix) {
+        return false;
+    }
+    size_t got = 0;
+    const size_t want = (size_t)(nb + 1) * 4;
+    while (got < want) {
+        const ssize_t n = pread(fd, (uint8_t *)ix + got, want - got, (off_t)(ioff + got));
+        if (n <= 0) {
+            break;
+        }
+        got += (size_t)n;
+    }
+    if (got != want) {
+        free(ix);
+        return false;
+    }
+    CciPart *p = &c->part[c->nparts++];
+    p->fd = fd;
+    p->own = own;
+    p->start = c->size;
+    p->size = usz;
+    p->align = align;
+    p->index = ix;
+    c->bs = bs;
+    c->size += usz;
+    return true;
+}
+
+/* the file's path from its descriptor, "" when it can't be told */
+static void fd_path(int fd, char *out, size_t n)
+{
+    out[0] = 0;
+#ifdef _WIN32
+    const HANDLE h = (HANDLE)_get_osfhandle(fd);
+    char buf[1100];
+    const DWORD len = h != INVALID_HANDLE_VALUE ? GetFinalPathNameByHandleA(h, buf, sizeof(buf), FILE_NAME_NORMALIZED) : 0;
+    if (len && len < sizeof(buf)) {
+        const char *s = !strncmp(buf, "\\\\?\\", 4) ? buf + 4 : buf;
+        snprintf(out, n, "%s", s);
+    }
+#else
+    char link[64];
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+    const ssize_t r = readlink(link, out, n - 1);
+    out[r > 0 ? r : 0] = 0;
+#endif
+}
+
+static bool cci_attach(int fd)
+{
+    uint8_t magic[4];
+    if (fd < 0 || pread(fd, magic, 4, 0) != 4 || memcmp(magic, "CCIM", 4)) {
+        return false;
+    }
+    pthread_mutex_lock(&g_mu);
+    if (cci_find(fd)) {
+        pthread_mutex_unlock(&g_mu);
+        return true;
+    }
+    Cci *c = NULL;
+    for (int i = 0; i < MAX_CCIS && !c; i++) {
+        c = g_cci[i].fd < 0 ? &g_cci[i] : NULL;
+    }
+    if (!c) {
+        pthread_mutex_unlock(&g_mu);
+        nc_log("xbased-native", "disc: too many CCI images open");
+        return false;
+    }
+    memset(c, 0, sizeof(*c));
+    c->fd = -1;
+    char path[1100];
+    fd_path(fd, path, sizeof(path));
+    /* name.N.cci: the first part starts the image; any other one is the middle of one */
+    const size_t pl = strlen(path);
+    int number = 0;
+    if (pl > 6 && !strcasecmp(path + pl - 4, ".cci") && path[pl - 6] == '.' && path[pl - 5] >= '1' && path[pl - 5] <= '9') {
+        number = path[pl - 5] - '0';
+    }
+    bool ok = number <= 1 && cci_open_part(c, fd, false);
+    for (int n = 2; ok && number == 1 && n <= CCI_PARTS; n++) {
+        char next[1100];
+        snprintf(next, sizeof(next), "%s", path);
+        next[pl - 5] = (char)('0' + n);
+        const int f2 = open(next, O_RDONLY | O_BINARY);
+        if (f2 < 0) {
+            break;
+        }
+        if (!cci_open_part(c, f2, true)) {
+            close(f2);
+            break;
+        }
+    }
+    if (ok) {
+        c->cache = malloc((size_t)CCI_SLOTS * c->bs);
+        c->raw = malloc((size_t)c->bs * 2);
+        ok = c->cache && c->raw;
+    }
+    if (!ok) {
+        for (int i = 0; i < c->nparts; i++) {
+            free(c->part[i].index);
+            if (c->part[i].own) {
+                close(c->part[i].fd);
+            }
+        }
+        free(c->cache);
+        free(c->raw);
+        memset(c, 0, sizeof(*c));
+        c->fd = -1;
+        pthread_mutex_unlock(&g_mu);
+        return false;
+    }
+    for (int i = 0; i < CCI_SLOTS; i++) {
+        c->cached[i] = -1;
+    }
+    pthread_mutex_init(&c->mu, NULL);
+    c->fd = fd;
+    const int parts = c->nparts;
+    const unsigned long long mib = (unsigned long long)(c->size >> 20);
+    pthread_mutex_unlock(&g_mu);
+    nc_log("xbased-native", "disc: CCI image, %llu MiB in %d part(s)", mib, parts);
+    return true;
+}
+
+static void cci_detach(int fd)
+{
+    pthread_mutex_lock(&g_mu);
+    Cci *c = cci_find(fd);
+    if (c) {
+        for (int i = 0; i < c->nparts; i++) {
+            free(c->part[i].index);
+            if (c->part[i].own) {
+                close(c->part[i].fd);
+            }
+        }
+        free(c->cache);
+        free(c->raw);
+        pthread_mutex_destroy(&c->mu);
+        c->fd = -1;
+    }
+    pthread_mutex_unlock(&g_mu);
+}
+
+/* c->mu held: block n of the image, decoded */
+static const uint8_t *cci_block(Cci *c, uint64_t n)
+{
+    const unsigned slot = (unsigned)(n % CCI_SLOTS);
+    uint8_t *out = c->cache + (size_t)slot * c->bs;
+    if (c->cached[slot] == (int64_t)n) {
+        return out;
+    }
+    c->cached[slot] = -1;
+    const uint64_t at = n * c->bs;
+    CciPart *p = NULL;
+    for (int i = 0; i < c->nparts && !p; i++) {
+        p = at >= c->part[i].start && at < c->part[i].start + c->part[i].size ? &c->part[i] : NULL;
+    }
+    if (!p) {
+        return NULL;
+    }
+    const uint64_t k = (at - p->start) / c->bs;
+    const uint32_t e = p->index[k], e2 = p->index[k + 1];
+    const uint64_t off = (uint64_t)(e & 0x7FFFFFFFu) << p->align, end = (uint64_t)(e2 & 0x7FFFFFFFu) << p->align;
+    if (end <= off || end - off > (uint64_t)c->bs * 2) {
+        return NULL;
+    }
+    const size_t len = (size_t)(end - off);
+    size_t got = 0;
+    while (got < len) {
+        const ssize_t r = pread(p->fd, c->raw + got, len - got, (off_t)(off + got));
+        if (r <= 0) {
+            return NULL;
+        }
+        got += (size_t)r;
+    }
+    if (e & 0x80000000u) {
+        const unsigned pad = c->raw[0];
+        if (pad + 1u >= len || !lz4_block(c->raw + 1, len - 1 - pad, out, c->bs)) {
+            return NULL;
+        }
+    } else {
+        if (len < c->bs) {
+            return NULL;
+        }
+        memcpy(out, c->raw, c->bs);
+    }
+    c->cached[slot] = (int64_t)n;
+    return out;
+}
+
+static bool cci_read(Cci *c, void *buf, size_t len, uint64_t off)
+{
+    uint8_t *p = buf;
+    bool ok = true;
+    pthread_mutex_lock(&c->mu);
+    while (len && ok) {
+        if (off >= c->size) {
+            memset(p, 0, len);              /* past the image: zeros */
+            break;
+        }
+        const uint64_t n = off / c->bs;
+        const uint32_t in = (uint32_t)(off % c->bs);
+        const uint8_t *b = cci_block(c, n);
+        if (!b) {
+            nc_log("xbased-native", "disc: CCI block %llu unreadable", (unsigned long long)n);
+            ok = false;
+            break;
+        }
+        uint64_t take = c->bs - in;
+        take = take > len ? len : take;
+        take = off + take > c->size ? c->size - off : take;
+        memcpy(p, b + in, (size_t)take);
+        p += take;
+        len -= (size_t)take;
+        off += take;
+    }
+    pthread_mutex_unlock(&c->mu);
+    return ok;
+}
+
 bool nc_chd_attach(int fd)
 {
+    if (cci_attach(fd)) {
+        return true;                /* a compressed XISO (.cci): read through it the same way */
+    }
     char magic[8];
     if (fd < 0 || pread(fd, magic, 8, 0) != 8 || memcmp(magic, "MComprHD", 8)) {
         return false;
@@ -202,6 +551,7 @@ bool nc_chd_attach(int fd)
 
 void nc_chd_detach(int fd)
 {
+    cci_detach(fd);
     pthread_mutex_lock(&g_mu);
     Chd *c = find(fd);
     if (c) {
@@ -217,7 +567,7 @@ void nc_chd_detach(int fd)
 bool nc_chd_is(int fd)
 {
     pthread_mutex_lock(&g_mu);
-    const bool r = find(fd) != NULL;
+    const bool r = find(fd) != NULL || cci_find(fd) != NULL;
     pthread_mutex_unlock(&g_mu);
     return r;
 }
@@ -243,7 +593,11 @@ bool nc_chd_read(int fd, void *buf, size_t len, uint64_t off)
 {
     pthread_mutex_lock(&g_mu);
     Chd *c = find(fd);
+    Cci *cc = c ? NULL : cci_find(fd);
     pthread_mutex_unlock(&g_mu);
+    if (cc) {
+        return cci_read(cc, buf, len, off);
+    }
     if (!c) {
         return false;
     }

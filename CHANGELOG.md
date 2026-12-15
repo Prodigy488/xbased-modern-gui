@@ -1,3 +1,13 @@
+## 1.3.6.17 (Modern GUI fork)
+
+- The library now lists games kept as extracted folders (a folder with a default.xbe and no disc image), as well
+  as disc images. Playing one builds a disc image of it first (cached, so only the first launch waits).
+  A folder that holds a disc image still counts as that image.
+- Compressed XISO images (.cci, including two-part name.1.cci / name.2.cci sets) now play and show in the
+  library. Before, they were skipped.
+- Halo and Halo 2 run at 60 frames a second by default (their 60 fps mods are on unless the game's options
+  have nomod=60fps).
+
 ## 1.3.6.16 (Modern GUI fork)
 
 - Settings, Hotkeys: "Open screenshots folder" opens the folder the screenshot key saves to.

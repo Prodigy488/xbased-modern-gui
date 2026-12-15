@@ -672,6 +672,36 @@ static void scan_dir(const char *dir, int depth)
     SDL_EnumerateDirectory(dir, collect_name, &l);
     char **names = l.v;
     const int n = l.n;
+    /* a folder with a default.xbe and no disc image beside it is an extracted game: one entry, the folder
+     * (its image is built when it is played), and not looked into */
+    {
+        const char *xbe = NULL;
+        bool image = false;
+        for (int i = 0; names && i < n; i++) {
+            if (!SDL_strcasecmp(names[i], "default.xbe")) {
+                xbe = names[i];
+            } else if (is_image_name(names[i])) {
+                char ip[1200];
+                SDL_PathInfo ii;
+                snprintf(ip, sizeof(ip), "%s/%s", dir, names[i]);
+                image = image || (SDL_GetPathInfo(ip, &ii) && ii.type == SDL_PATHTYPE_FILE && ii.size > 1 << 20);
+            }
+        }
+        if (xbe && !image) {
+            char xp[1200];
+            SDL_PathInfo xi;
+            snprintf(xp, sizeof(xp), "%s/%s", dir, xbe);
+            if (SDL_GetPathInfo(xp, &xi) && xi.type == SDL_PATHTYPE_FILE && xi.size >= 0x200 &&
+                strlen(dir) < sizeof(((XdGame *)0)->path) - 1) {
+                add_game(dir, &xi);
+                for (int i = 0; i < n; i++) {
+                    SDL_free(names[i]);
+                }
+                free(names);
+                return;
+            }
+        }
+    }
     for (int i = 0; names && i < n && !scan_stopped(); i++) {
         char p[1200];
         snprintf(p, sizeof(p), "%s%s%s", dir, dir[strlen(dir) - 1] == '/' || dir[strlen(dir) - 1] == '\\' ? "" : "/",

@@ -544,6 +544,28 @@ void hb_launch(int i)
     }
 }
 
+/* a game folder of the library (an extracted game): its image built (or found current) and played */
+bool hb_launch_dir(const char *dir, const char *name)
+{
+    if (!SDL_CompareAndSwapAtomicInt(&H.busy, 0, 1)) {
+        return false;
+    }
+    if (H.th) {
+        SDL_WaitThread(H.th, NULL);
+    }
+    snprintf(H.dir, sizeof(H.dir), "%s", dir);
+    snprintf(H.name, sizeof(H.name), "%s", name);
+    snprintf(H.group, sizeof(H.group), "Library");
+    SDL_SetAtomicInt(&H.pct, 0);
+    SDL_SetAtomicInt(&H.ready, 0);
+    H.th = SDL_CreateThread(image_thread, "hb-image", NULL);
+    if (!H.th) {
+        SDL_SetAtomicInt(&H.busy, 0);
+        return false;
+    }
+    return true;
+}
+
 static void isa_poll(void);
 
 void hb_poll(void)
