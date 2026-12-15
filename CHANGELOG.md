@@ -1,3 +1,11 @@
+## 1.3.6.8 (Modern GUI fork)
+
+- Thief: Deadly Shadows is kept at the console's frame rate by default. A global "uncap" (xbased.ini) is not
+  used for it, and frames the game flips without waiting for a vblank (its menus and loading screens, which ran
+  at 100 to 370 a second) are held to 60 a second. Only this game's own Frame rate setting (Mods & patches)
+  lifts it, and changing it from Original shows a warning first: it may break certain actions in the game; a
+  second press within 6 seconds unlocks it anyway.
+
 ## 1.3.6.7 (Modern GUI fork)
 
 - Back on this fork's own code. Builds 1.3.6.1 to 1.3.6.6 merged upstream xbased 1.3.6 into the fork; some games

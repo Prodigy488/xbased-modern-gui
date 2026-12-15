@@ -928,6 +928,20 @@ void scr_mods(void)
         } else if (D.in.repeat) {
             delta = 0;                      /* a step a press */
         }
+        if (delta && cur == 0 && D.cur->g.title_id == 0x45530004u) {
+            /* Thief: Deadly Shadows is kept at the console's frame rate: a second press within 6 seconds, after
+             * the warning, lifts it for this game */
+            static Uint64 asked;
+            const Uint64 now = SDL_GetTicks();
+            if (!asked || now - asked > 6000) {
+                asked = now;
+                dash_toast("Thief: Deadly Shadows is locked to the console's frame rate. Raising it may break "
+                           "certain actions in the game. Press again within 6 seconds to unlock it anyway.");
+                delta = 0;
+            } else {
+                asked = 0;
+            }
+        }
         if (delta) {
             const int to = (cur + (delta > 0 ? 1 : NCAP - 1)) % NCAP;
             if (to == 0) {

@@ -225,6 +225,28 @@ static void game_options(const char *disc)
     if (cfg_shaders_migrate(&c)) {
         cfg_save(&c);
     }
+    if (g.title_id == 0x45530004u) {
+        /* Thief: Deadly Shadows runs at the console's frame rate whatever the global settings say: its actions are
+         * tied to it. Only this game's own setting (Mods & patches > Frame rate, which warns) or the command
+         * line lifts it. The global ones are the arguments before g_ncfg_args. */
+        int keep = 0;
+        for (int i = 0; i < g_ncfg_args; i++) {
+            if (!strcmp(g_args[i], "uncap") || !strncmp(g_args[i], "uncap=", 6) || !strncmp(g_args[i], "fpscap=", 7)) {
+                nc_log("xbased-app", "Thief: Deadly Shadows stays at the console's frame rate: the global \"%s\" is "
+                       "not used for it", g_args[i]);
+                continue;
+            }
+            g_args[keep++] = g_args[i];
+        }
+        const int dropped = g_ncfg_args - keep;
+        if (dropped) {
+            for (int i = g_ncfg_args; i < g_nargs; i++) {
+                g_args[i - dropped] = g_args[i];
+            }
+            g_nargs -= dropped;
+            g_ncfg_args -= dropped;
+        }
+    }
     /* the command line's options after the game's: move them to the end */
     char *cmdline[MAX_ARGS];
     int ncmd = 0;
@@ -2032,6 +2054,14 @@ int main(int argc, char *argv[])
     nc_options_apply(&opt);
     g_uncap = opt.uncap;
     g_fps_cap = opt.fps_cap;
+    if (g_title_id == 0x45530004u && !opt.uncap) {
+        /* Thief: Deadly Shadows, at the console's pace: frames it flips without waiting for a vblank (its menus and
+         * loading screens) are held to 60 a second at most, as the console's display would show them */
+        setenv("XBASED_HLE_STOCKCAP", "60", 1);
+        nc_log("xbased-app", "Thief: Deadly Shadows: frames held to the console's 60 a second");
+    } else {
+        unsetenv("XBASED_HLE_STOCKCAP");
+    }
     nc_present_set_widescreen(opt.video >= 0 && (opt.video & NC_VIDEO_WIDESCREEN));
     nc_log("xbased-app", "native core: disc %s, hdd %s%s", g_disc, hdd, opt.uncap ? ", frame rate uncapped" : "");
     if (!xbox_dash && g_disc_fd >= 0) {

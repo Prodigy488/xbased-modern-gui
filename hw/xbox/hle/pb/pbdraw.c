@@ -1534,13 +1534,15 @@ static uint32_t object_at(uint32_t pa);
  * than that, and are not delayed. */
 static void frame_pace(void)
 {
-    static int on = -1, cap;
+    static int on = -1, cap, stock;
     static unsigned polls;
     static uint64_t last;
     if (on < 0) {
         const char *e = getenv("XBASED_HLE_FPSCAP");
         on = getenv("XBASED_HLE_UNCAP") != NULL;
         cap = e ? atoi(e) : 0;
+        const char *sc = getenv("XBASED_HLE_STOCKCAP");     /* a title kept at the console's pace (Thief) */
+        stock = sc ? atoi(sc) : 0;
     }
     if (polls++ % 32 == 0) {
         char v[PROP_VALUE_MAX] = "";
@@ -1551,10 +1553,11 @@ static void frame_pace(void)
             cap = atoi(v);
         }
     }
-    if (!on || cap <= 0) {
+    const int lim = on ? cap : stock;
+    if (lim <= 0) {
         return;
     }
-    const uint64_t period = 1000000000ull / (uint64_t)cap;
+    const uint64_t period = 1000000000ull / (uint64_t)lim;
     uint64_t t = hle_now_ns();
     if (last && t - last < period && t - last > 0) {
         const uint64_t until = last + period;
