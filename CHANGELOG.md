@@ -1,3 +1,12 @@
+## 1.3.6.18 (Modern GUI fork)
+
+- A game's settings screen has "Add to Steam": it adds the game to Steam as a non-Steam game (as RPCS3 does),
+  with its box art as the library picture, so it starts from Steam and Big Picture. Close Steam first (it
+  rewrites its list when it closes), then restart it to see the game. The old list is kept beside it as
+  shortcuts.vdf.xbased-backup.
+- For a game kept as an extracted folder, the desktop shortcut and Steam entry start from its disc image,
+  which is made the first time the game is played.
+
 ## 1.3.6.17 (Modern GUI fork)
 
 - The library now lists games kept as extracted folders (a folder with a default.xbe and no disc image), as well

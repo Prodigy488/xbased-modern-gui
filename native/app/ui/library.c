@@ -1064,6 +1064,13 @@ bool lib_set_cover_file(LibGame *g, const char *path)
     return ok;
 }
 
+/* the game's cover file, when it has one on disk */
+bool lib_cover_file(const LibGame *g, char *out, size_t n)
+{
+    cover_path(&g->g, out, n);
+    return SDL_GetPathInfo(out, NULL);
+}
+
 bool lib_icon_files(const LibGame *g, char *png, size_t pn, char *ico, size_t in)
 {
     icon_path(&g->g, png, pn);

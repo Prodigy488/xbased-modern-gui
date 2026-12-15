@@ -544,6 +544,21 @@ void hb_launch(int i)
     }
 }
 
+/* the disc image made for a library game folder (played once before), when it is there */
+bool hb_dir_image(const char *name, char *out, size_t n)
+{
+    char base[1100], safe[200];
+    data_sub(base, sizeof(base), "homebrew");
+    snprintf(safe, sizeof(safe), "Library-%s", name);
+    for (char *c = safe; *c; c++) {
+        if (!isalnum((unsigned char)*c) && *c != '-' && *c != '_') {
+            *c = '_';
+        }
+    }
+    snprintf(out, n, "%s/%s.xiso", base, safe);
+    return SDL_GetPathInfo(out, NULL);
+}
+
 /* a game folder of the library (an extracted game): its image built (or found current) and played */
 bool hb_launch_dir(const char *dir, const char *name)
 {

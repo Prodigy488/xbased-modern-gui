@@ -12,6 +12,7 @@
 #include "native/app/ui/hwtune.h"
 #include "native/app/ui/texshare.h"
 #include "native/app/ui/shortcut.h"
+#include "native/app/ui/steam.h"
 #include "native/app/ui/playtime.h"
 #include "native/app/ui/xemu_import.h"
 #include "native/app/ui/skin.h"
@@ -2082,8 +2083,37 @@ static void scr_game(void)
     if (list_row(&l, T(S_SHORTCUT), NULL, NULL)) {
         char png[1200], ico[1200], where[1200];
         const bool icon = lib_icon_files(g, png, sizeof(png), ico, sizeof(ico));
-        dash_toast(sc_make(g->g.title, g->g.path, icon ? png : NULL, icon ? ico : NULL, where, sizeof(where))
+        char img[1200];
+        const char *target = g->g.path;
+        SDL_PathInfo spi;
+        if (SDL_GetPathInfo(target, &spi) && spi.type == SDL_PATHTYPE_DIRECTORY) {
+            if (!hb_dir_image(g->g.title, img, sizeof(img))) {
+                dash_toast(T(S_SHORTCUT_PLAY_FIRST));
+                return;
+            }
+            target = img;
+        }
+        dash_toast(sc_make(g->g.title, target, icon ? png : NULL, icon ? ico : NULL, where, sizeof(where))
                        ? T(S_SHORTCUT_DONE) : T(S_SHORTCUT_FAIL));
+    }
+    if (list_row(&l, T(S_STEAM_ADD), NULL, NULL)) {
+        char png[1200], ico[1200], cov[1200];
+        const bool icon = lib_icon_files(g, png, sizeof(png), ico, sizeof(ico));
+        const bool cover = lib_cover_file(g, cov, sizeof(cov));
+        char img[1200];
+        const char *target = g->g.path;
+        SDL_PathInfo spi;
+        if (SDL_GetPathInfo(target, &spi) && spi.type == SDL_PATHTYPE_DIRECTORY) {
+            /* an extracted game starts from its disc image, made the first time it is played */
+            if (!hb_dir_image(g->g.title, img, sizeof(img))) {
+                dash_toast(T(S_SHORTCUT_PLAY_FIRST));
+                return;
+            }
+            target = img;
+        }
+        const SteamResult r = steam_add(g->g.title, target, cover ? cov : NULL, icon ? ico : NULL);
+        dash_toast(T(r == STEAM_ADDED ? S_STEAM_DONE : r == STEAM_ALREADY ? S_STEAM_ALREADY :
+                     r == STEAM_RUNNING ? S_STEAM_RUNNING : r == STEAM_NOT_FOUND ? S_STEAM_NONE : S_STEAM_FAIL));
     }
     if (list_row(&l, T(g->hidden ? S_UNHIDE_GAME : S_HIDE_GAME), NULL, NULL)) {
         lib_set_hidden(g, !g->hidden);

@@ -292,6 +292,13 @@ X(S_REMOVE_FOLDER_Q, "Take %s out of the library? Its games leave the list (the 
 X(S_REMOVE_FILE_Q, "Take %s out of the library? The file stays where it is.", "¿Quitar %s de la biblioteca? El archivo se queda donde está.", "Retirer %s de la bibliothèque ? Le fichier reste en place.", "%s aus der Bibliothek entfernen? Die Datei bleibt, wo sie ist.", "Togliere %s dalla libreria? Il file resta dov'è.", "Remover %s da biblioteca? O arquivo fica onde está.", "Убрать %s из библиотеки? Файл останется на месте.", "Usunąć %s z biblioteki? Plik zostanie na miejscu.", "%s をライブラリから外しますか？ファイルはそのまま残ります。", "要将 %s 移出游戏库吗？文件保留原处。", "%s 을(를) 라이브러리에서 뺄까요? 파일은 그대로 남습니다.")
 /* skins (themes, dashboard styles, the main menu's descriptions); XE: one text for every language */
 #define XE(id, en) X(id, en, en, en, en, en, en, en, en, en, en, en)
+XE(S_SHORTCUT_PLAY_FIRST, "Play this game once first, then make the shortcut")
+XE(S_STEAM_ADD, "Add to Steam")
+XE(S_STEAM_DONE, "Added to Steam: restart Steam to see it")
+XE(S_STEAM_ALREADY, "It is in Steam already")
+XE(S_STEAM_RUNNING, "Close Steam first, then add it")
+XE(S_STEAM_NONE, "Steam wasn't found")
+XE(S_STEAM_FAIL, "It couldn't be added to Steam")
 X(S_THEME, "Theme", "Tema", "Thème", "Design", "Tema", "Tema", "Тема", "Motyw", "テーマ", "主题", "테마")
 X(S_DASH_STYLE, "Dashboard style", "Estilo del panel", "Style du tableau de bord", "Dashboard-Stil", "Stile della dashboard", "Estilo do painel", "Стиль панели", "Styl pulpitu", "ダッシュボードのスタイル", "仪表盘样式", "대시보드 스타일")
 X(S_THEME_GREEN, "Green", "Verde", "Vert", "Grün", "Verde", "Verde", "Зелёная", "Zielony", "グリーン", "绿色", "그린")

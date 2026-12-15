@@ -76,6 +76,7 @@ void lib_set_played(LibGame *g);
 bool lib_set_cover_file(LibGame *g, const char *path);
 /* The game's title icon as a file: its PNG; *ico an ICO of it (made on
  * the first call). False without one. */
+bool lib_cover_file(const LibGame *g, char *out, size_t n);
 bool lib_icon_files(const LibGame *g, char *png, size_t pn, char *ico, size_t in);
 
 #endif
