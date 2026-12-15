@@ -58,7 +58,7 @@ static void rows_video(List *l)
     static const char *anv[] = {"0", "2", "4", "8", "16"};
     const char *ann[] = {T(S_OFF), "2x", "4x", "8x", "16x"};
     opt_choice(l, S_ANISO, "aniso", anv, ann, 5, "0");
-    opt_bool(l, S_TEXPACK, "texpack", false, false);
+    opt_bool(l, S_TEXPACK, "texpack", true, false);
     opt_bool(l, S_TEXDUMP, "texdump", false, false);
     opt_bool(l, S_TEXAUTO, "texauto", false, false);
     opt_bool(l, S_TEXLIVE, "texlive", true, false);

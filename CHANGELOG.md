@@ -1,3 +1,9 @@
+## 1.3.6.10 (Modern GUI fork)
+
+- Texture packs are on by default (Settings > Video > Texture packs). Upscaled pictures, and any pack you
+  installed, were not drawn in some games unless it was switched on by hand. A "texpack=0" in the global or a
+  game's settings still turns it off.
+
 ## 1.3.6.9 (Modern GUI fork)
 
 - Upscaling look (Settings > Video, "texmodel", per game or global): Smooth is the model xbased always used
