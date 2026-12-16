@@ -413,6 +413,8 @@ static int host_path(int part, const char *rel, char *out, size_t cap);
  * there reads that one instead of the disc's. */
 #define OVERLAY_PART 9
 static char g_ov_key[160];
+static bool g_wh_loaded;
+static unsigned g_nwh;
 void nc_io_set_overlay_key(const char *key)
 {
     snprintf(g_ov_key, sizeof(g_ov_key), "%s", key ? key : "");
@@ -420,6 +422,116 @@ void nc_io_set_overlay_key(const char *key)
         if (!isalnum((unsigned char)*c) && *c != '-' && *c != '_' && *c != '.' && *c != ' ') {
             *c = '_';
         }
+    }
+    g_nwh = 0;
+    g_wh_loaded = false;
+}
+
+/* Files a folder game deleted from its (read-only) disc: Half-LifeX wipes its old saves at New Game, and a
+ * stale save the disc ships (an adjacent level's state) put the player inside a wall when it loaded anyway.
+ * The names (lower case, backslashes, no leading one) are kept in <overlay>/.whiteouts and the disc's
+ * file is then missing for opens and listings. */
+#define WH_MAX 1024
+static char g_wh[WH_MAX][160];
+
+static void wh_norm(const char *rel, char *out, size_t cap)
+{
+    while (*rel == '\\' || *rel == '/') {
+        rel++;
+    }
+    size_t i = 0;
+    for (; rel[i] && i + 1 < cap; i++) {
+        out[i] = rel[i] == '/' ? '\\' : (char)tolower((unsigned char)rel[i]);
+    }
+    out[i] = 0;
+}
+
+static void wh_file(char *out, size_t cap)
+{
+    char base[512];
+    host_path(OVERLAY_PART, "", base, sizeof(base));
+    snprintf(out, cap, "%s/.whiteouts", base);
+}
+
+static void wh_save(void)
+{
+    char base[512], f[600];
+    host_path(OVERLAY_PART, "", base, sizeof(base));
+    char up[512];
+    snprintf(up, sizeof(up), "%s", base);
+    char *sl = strrchr(up, '/');
+    if (sl) {
+        *sl = 0;
+        mkdir(up, 0775);
+    }
+    mkdir(base, 0775);
+    wh_file(f, sizeof(f));
+    FILE *fp = fopen(f, "w");
+    if (fp) {
+        for (unsigned i = 0; i < g_nwh; i++) {
+            fprintf(fp, "%s\n", g_wh[i]);
+        }
+        fclose(fp);
+    }
+}
+
+static void wh_load(void)
+{
+    char f[600], line[256];
+    g_nwh = 0;
+    if (!g_ov_key[0]) {
+        return;
+    }
+    wh_file(f, sizeof(f));
+    FILE *fp = fopen(f, "r");
+    while (fp && fgets(line, sizeof(line), fp) && g_nwh < WH_MAX) {
+        line[strcspn(line, "\r\n")] = 0;
+        if (line[0]) {
+            snprintf(g_wh[g_nwh++], sizeof(g_wh[0]), "%s", line);
+        }
+    }
+    if (fp) {
+        fclose(fp);
+    }
+}
+
+static bool wh_has(const char *rel)
+{
+    if (!g_wh_loaded) {
+        g_wh_loaded = true;
+        wh_load();
+    }
+    char n[160];
+    wh_norm(rel, n, sizeof(n));
+    for (unsigned i = 0; i < g_nwh; i++) {
+        if (!strcmp(g_wh[i], n)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void wh_set(const char *rel, bool on)
+{
+    if (!g_wh_loaded) {
+        g_wh_loaded = true;
+        wh_load();
+    }
+    char n[160];
+    wh_norm(rel, n, sizeof(n));
+    for (unsigned i = 0; i < g_nwh; i++) {
+        if (!strcmp(g_wh[i], n)) {
+            if (!on) {
+                memmove(g_wh[i], g_wh[i + 1], (g_nwh - i - 1) * sizeof(g_wh[0]));
+                g_nwh--;
+                wh_save();
+            }
+            return;
+        }
+    }
+    if (on && g_nwh < WH_MAX && n[0]) {
+        snprintf(g_wh[g_nwh++], sizeof(g_wh[0]), "%s", n);
+        wh_save();
     }
 }
 
@@ -1568,7 +1680,11 @@ static uint32_t do_open(NcKernel *k, uint32_t access, uint32_t share, uint32_t a
                 }
             }
             dev = OVERLAY_PART;
+            wh_set(rel, false);
         }
+    }
+    if (dev == -1 && g_ov_key[0] && *rel && wh_has(rel)) {
+        return STATUS_OBJECT_NAME_NOT_FOUND;    /* deleted from the disc by the title */
     }
     if (dev == -1) {
         if (k->disc->fd < 0 && !k->disc->ov) {
@@ -2566,6 +2682,22 @@ static uint64_t NtSetInformationFile(NcKernel *k, NcFrame *f, const uint32_t *a)
         if (nf->kind == F_HOST && !nf->is_dir) {
             nf->del = in[0] != 0;                   /* the file goes at its last close (NcFile.del) */
         }
+        if (in[0] && g_ov_key[0] && !nf->is_dir &&
+            (nf->kind == F_DISC || (nf->kind == F_HOST && nf->partition == OVERLAY_PART))) {
+            /* a folder game's file: gone from the disc's view (wh_set), and from the overlay too */
+            const char *wrel;
+            if (nf->kind == F_DISC && device_of(nf->path, &wrel) == -1) {
+                wh_set(wrel, true);
+                st = NC_STATUS_SUCCESS;
+                nc_log("xbased-native-io", "delete %s -> hidden from the disc's view", nf->path);
+                break;
+            } else if (nf->kind == F_HOST) {
+                const char *prel;
+                if (device_of(nf->path, &prel) == -1) {
+                    wh_set(prel, true);
+                }
+            }
+        }
         if (in[0]) {
             if (nf->kind != F_HOST) {
                 st = STATUS_ACCESS_DENIED;
@@ -2899,6 +3031,41 @@ static unsigned list_dir(NcKernel *k, const NcFile *nf, DirEntry *out, unsigned 
             OvList l = {out, &n, cap};
             nc_disc_overlay_list(k->disc, rel, ov_entry, &l);
         }
+        if (g_ov_key[0] && device_of(nf->path, &rel) == -1) {
+            /* a folder game: what it deleted is gone, what it wrote is there */
+            for (unsigned i = 0; i < n;) {
+                char child[512];
+                snprintf(child, sizeof(child), "%s%s%s", rel, *rel ? "\\" : "", out[i].name);
+                if (wh_has(child)) {
+                    memmove(&out[i], &out[i + 1], (n - i - 1) * sizeof(DirEntry));
+                    n--;
+                } else {
+                    i++;
+                }
+            }
+            char oh[512];
+            if (host_path(OVERLAY_PART, rel, oh, sizeof(oh)) == 1) {
+                DIR *od = opendir(oh);
+                struct dirent *de;
+                while (od && n < cap && (de = readdir(od))) {
+                    char guest[512], p[700];
+                    name_from_host(de->d_name, guest, sizeof(guest));
+                    if (de->d_name[0] == '.' || strlen(guest) >= sizeof(out->name)) {
+                        continue;
+                    }
+                    struct stat st;
+                    snprintf(p, sizeof(p), "%s/%s", oh, de->d_name);
+                    if (stat(p, &st) != 0 || S_ISDIR(st.st_mode)) {
+                        continue;
+                    }
+                    OvList l = {out, &n, cap};
+                    ov_entry(&l, guest, (uint32_t)st.st_size, false);
+                }
+                if (od) {
+                    closedir(od);
+                }
+            }
+        }
         return n;
     }
     DIR *d = opendir(nf->host);
@@ -3033,6 +3200,15 @@ static uint64_t NtDeleteFile(NcKernel *k, NcFrame *f, const uint32_t *a)
     }
     const char *rel;
     int dev;
+    if (canon(name, path, sizeof(path)) && device_of(path, &rel) == -1 && g_ov_key[0] && *rel) {
+        char oh[512];
+        struct stat ost;
+        if (host_path(OVERLAY_PART, rel, oh, sizeof(oh)) == 1 && stat(oh, &ost) == 0 && S_ISREG(ost.st_mode)) {
+            unlink(oh);
+        }
+        wh_set(rel, true);
+        return NC_STATUS_SUCCESS;
+    }
     if (!canon(name, path, sizeof(path)) || (dev = device_of(path, &rel)) < 0) {
         nc_log("xbased-native-io", "delete %s: no such drive", name);
         return STATUS_ACCESS_DENIED;

@@ -1,3 +1,12 @@
+## 1.3.6.22 (Modern GUI fork)
+
+- Half-LifeX 128MB now plays on past the tram ride. The game wipes its old saves when a new game starts, and the
+  disc image it runs from is read only, so the delete failed and the game then loaded a stale save that shipped in
+  its folder; that left the player inside a wall at the end of the ride. A folder game's deletes now take effect (the
+  file is hidden from the disc's view, kept in <data>/hdd/dvd-overlay/<game>/.whiteouts), and the files the game
+  writes show up in its directory listings.
+- New debug switch NC_DUMP_THREADS (guest thread dump with each statistics line).
+
 ## 1.3.6.21 (Modern GUI fork)
 
 - A game played from an extracted folder can now write beside its files. The disc image built from the folder is read
