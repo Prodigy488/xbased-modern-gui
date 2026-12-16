@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <ctype.h>
 #include <strings.h>
 #include <sys/prctl.h>
 #include <unistd.h>
@@ -337,6 +338,11 @@ static bool fault_report(NcCore *c, uintptr_t pc, uint64_t va, const char *what)
      * thread with them, then an ANR). Only translated code's. */
     uint32_t eip;
     if (!nc_cpu_sample_pc(c->cpu, pc, &eip) || !eip) {
+        static unsigned said;
+        if (said++ < 4) {   /* a fault in the emulator's own code (a kernel call copying into the guest, say) */
+            nc_log("xbased-native-frontier", "host fault outside translated code: %s at %llx, host pc %p", what,
+                   (unsigned long long)va, (void *)pc);
+        }
         return false;
     }
     nc_log("xbased-native-frontier", "host fault: %s at guest %08llx, eip %08x (host pc %p)", what,
@@ -356,6 +362,29 @@ static bool fault_report(NcCore *c, uintptr_t pc, uint64_t va, const char *what)
             }
         }
         nc_log("xbased-native-frontier", "code from %08x (| marks eip):%s", from, hex);
+    }
+    {   /* debug: NC_DUMP_CODE="addr:len,addr:len" (hex address, decimal length up to 1024) logs the guest bytes there */
+        const char *spec = getenv("NC_DUMP_CODE");
+        while (spec && *spec) {
+            char *end;
+            const uint32_t addr = (uint32_t)strtoul(spec, &end, 16);
+            uint32_t len = *end == ':' ? (uint32_t)strtoul(end + 1, &end, 0) : 256;
+            len = len > 1024 ? 1024 : len;
+            char *hex = malloc(len * 2 + 1);
+            uint32_t n = 0;
+            for (uint32_t i = 0; hex && i < len && nc_vm_phys(&c->vm, addr + i) != UINT32_MAX; i++) {
+                n += (uint32_t)snprintf(hex + n, 3, "%02x", *(const uint8_t *)nc_vm_host(&c->vm, addr + i));
+            }
+            if (hex) {
+                hex[n] = 0;
+                nc_log("xbased-native-code", "%08x %s", addr, hex);
+                free(hex);
+            }
+            spec = *end == ',' ? end + 1 : end;
+            if (*spec && !isxdigit((unsigned char)*spec)) {
+                break;
+            }
+        }
     }
     nc_kernel_dump_recent(-1);
     nc_kernel_dump_threads(&c->kernel, -1);

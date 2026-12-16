@@ -346,6 +346,24 @@ static uint64_t NtAllocateVirtualMemory(NcKernel *k, NcFrame *f, const uint32_t 
     }
     nc_vm_wr32(k->vm, a[0], base);
     nc_vm_wr32(k->vm, a[2], size);
+    {   /* debug: NC_WATCH_MM=<hex lo>:<hex hi> logs every allocation touching that range */
+        static uint32_t lo, hi;
+        static bool read;
+        if (!read) {
+            read = true;
+            const char *w = getenv("NC_WATCH_MM");
+            if (w) {
+                char *e;
+                lo = (uint32_t)strtoul(w, &e, 16);
+                hi = *e == ':' ? (uint32_t)strtoul(e + 1, NULL, 16) : lo + 0x1000;
+            }
+        }
+        if (hi && base < hi && base + size > lo) {
+            char frames[96];
+            nc_kernel_frame_chain(k, f, frames, sizeof(frames));
+            nc_log("xbased-native-mm", "watch: allocate %08x+%x type %x protect %x | frames%s", base, size, type, a[4], frames);
+        }
+    }
     /* Only the big ones: a title's heap commits and decommits pages by the
      * thousand a second while it loads (the counts are in the stats line). */
     if ((type & MEM_COMMIT) && size >= 0x40000) {
@@ -399,6 +417,19 @@ static uint64_t NtFreeVirtualMemory(NcKernel *k, NcFrame *f, const uint32_t *a)
         decommit(k, base, size);
     } else {
         return NC_STATUS_INVALID_PARAMETER;
+    }
+    {
+        const char *w = getenv("NC_WATCH_MM");
+        if (w) {
+            char *e;
+            const uint32_t lo = (uint32_t)strtoul(w, &e, 16);
+            const uint32_t hi = *e == ':' ? (uint32_t)strtoul(e + 1, NULL, 16) : lo + 0x1000;
+            if (base < hi && base + size > lo) {
+                char frames[96];
+                nc_kernel_frame_chain(k, f, frames, sizeof(frames));
+                nc_log("xbased-native-mm", "watch: free %08x+%x type %x | frames%s", base, size, a[2], frames);
+            }
+        }
     }
     nc_vm_wr32(k->vm, a[0], base);
     nc_vm_wr32(k->vm, a[1], size);
