@@ -1,3 +1,7 @@
+## 1.3.6.31 (Modern GUI fork)
+
+- Links 2004: the distant tree lines no longer show streaks of horizontal dashes. The game draws its tree sprites into small render targets and builds their mip levels on the CPU; the sprites were sampled from the target's image, which has only the first level, so far trees were minified without mips under the alpha test. A mipmapped texture over a target the CPU also wrote is now defined from the memory, with the game's own mips.
+
 ## 1.3.6.30 (Modern GUI fork)
 
 - The two debug logs from 1.3.6.29 are now each game's own setting, in its Game settings menu: "Debug: log indirect calls and jumps (logs/itrace)" and "Debug: log the game's debug output (logs/xdk)". Both are off unless a game is set to log (they grow fast), and they are saved in that game's ini as itrace=1 and xdklog=1. A game's row steps on, off and back to the global setting; a line in xbased.ini sets it for every game. The debug.xbased.env way (NC_ITRACE, NC_XDKLOG) still works.

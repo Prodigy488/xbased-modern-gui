@@ -2828,6 +2828,15 @@ static uint32_t texture(unsigned s, bool *unset, bool *lin)
             best = o;
         }
     }
+    /* A mipmapped texture over a colour target the CPU also wrote: the target's
+     * image holds the one level, and the mips the title built in the memory
+     * are what the NV2A samples. Sampled as the image, Links 2004's tree
+     * sprites (64 x 64, rendered, their mips made by the CPU) had no mips: a
+     * distant tree line, minified under the alpha test, came out as streaks
+     * of dashes. Defined from the memory instead. */
+    if (best && ((fmt >> 16) & 0xF) > 1 && !*lin && best->cpu_used) {
+        best = NULL;
+    }
     if (best) {
         rt_cpu_sync(best->id);
     }
