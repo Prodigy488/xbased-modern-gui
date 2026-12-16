@@ -59,6 +59,19 @@ void nc_chihiro_com_write(uint32_t off, const uint8_t *buf, uint32_t len, uint8_
     (void)ctx;
 }
 
+void nc_chihiro_sys_read(uint64_t off, uint8_t *buf, uint32_t len)
+{
+    (void)off;
+    memset(buf, 0, len);
+}
+
+void nc_chihiro_sys_write(uint64_t off, const uint8_t *buf, uint32_t len)
+{
+    (void)off;
+    (void)buf;
+    (void)len;
+}
+
 const NcArcGame *nc_arc_game_boot(const char *game_id)
 {
     (void)game_id;

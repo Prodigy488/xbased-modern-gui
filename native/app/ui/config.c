@@ -254,6 +254,24 @@ bool cfg_shaders_migrate(Config *c)
         cfg_unset(c, "shaders");
         cfg_set(c, "shaders.reset", "5");
     }
+    /* the crops (1.3.8, #756): each side on its own, cropl, cropr, cropt and
+     * cropb; the old pair's value (croph, cropv: both sides at once) goes
+     * to each of its two, unless set already */
+    static const char *const crops[2][3] = {{"croph", "cropl", "cropr"}, {"cropv", "cropt", "cropb"}};
+    for (int i = 0; i < 2; i++) {
+        const char *v = cfg_get(c, crops[i][0]);
+        if (v) {
+            char b[16];
+            snprintf(b, sizeof(b), "%s", v);
+            for (int k = 1; k <= 2; k++) {
+                if (!cfg_get(c, crops[i][k])) {
+                    cfg_set(c, crops[i][k], b);
+                }
+            }
+            cfg_unset(c, crops[i][0]);
+            had = true;
+        }
+    }
     /* the GPU precision (1.1.2's exact or fast): this layer hasn't it */
     if (cfg_get(c, "precision")) {
         cfg_unset(c, "precision");

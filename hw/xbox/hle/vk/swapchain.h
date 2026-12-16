@@ -121,6 +121,10 @@ void hle_present_set_clip(float cx, float cy);
 /* ... and how much overscan and the crop grow it, each axis (integer scaling
  * sizes the part in sight) */
 void hle_present_set_growth(float kx, float ky);
+/* ... and how far it moves over for a crop more on one side than the other:
+ * dx (dy) of its half width (height) to the left (up), its place staying
+ * where it is */
+void hle_present_set_shift(float dx, float dy);
 /* Where the last refresh put the whole frame: x0, y0, x1, y1 in clip space
  * (-1 the window's left and top edges, 1 its right and bottom), the parts
  * overscan or the crop hide past its place included. The window's thread. */

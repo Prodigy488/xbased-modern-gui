@@ -32,10 +32,10 @@ void nc_present_set_widescreen_patch(bool on);
  * frame grown about its middle to do it; pct < 0 underscan, the frame
  * shrunk to leave that much border. Any shape (4:3, 16:9, ...). */
 void nc_present_set_overscan(int pct);
-/* The frame's borders cut off, h console pixels off each side and v off the
- * top and bottom (of 640x480; 0 none): a game's black edges hidden, the
- * rest filling the frame's place. */
-void nc_present_set_crop(int h, int v);
+/* The frame's borders cut off, console pixels off its left, right, top and
+ * bottom edges (of 640x480; 0 none, each side on its own, #756): a game's
+ * black edges hidden, the rest filling the frame's place. */
+void nc_present_set_crop(int l, int r, int t, int b);
 /* FXAA over each frame before it's scaled to the window. */
 void nc_present_set_fxaa(bool on);
 /* the 2D smoothing of the picture at a render scale (#582, #657) */

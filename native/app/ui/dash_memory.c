@@ -373,6 +373,9 @@ void dash_import_poll(void)
         } else if (r.no_key && k > 0 && k < (int)sizeof(msg)) {
             msg[k++] = ' ';
             k += snprintf(msg + k, sizeof(msg) - (size_t)k, T(S_IMPORT_XEMU_NOKEY), r.no_key);
+        } else if (r.foreign && k > 0 && k < (int)sizeof(msg) - 1) {
+            msg[k++] = ' ';
+            k += snprintf(msg + k, sizeof(msg) - (size_t)k, T(S_IMPORT_FOLDER_FOREIGN), r.foreign);
         }
     }
     dash_toast(msg);

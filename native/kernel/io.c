@@ -71,10 +71,13 @@
 #define DISC_TIME 0x01C0739BEB8F8000ull /* 2001-01-01 */
 
 /* F_MBCOM: a Chihiro's media board communication area (\??\mbcom:), its
- * offsets the board's registers and mailboxes (arcade/chihiro.c) */
-enum FileKind { F_DISC, F_HOST, F_VOLUME, F_LINK, F_MBCOM };
+ * offsets the board's registers and mailboxes (arcade/chihiro.c); F_MBSYS
+ * its storage (\??\mbsys:), kept in a file */
+enum FileKind { F_DISC, F_HOST, F_VOLUME, F_LINK, F_MBCOM, F_MBSYS };
 #define DEV_MBCOM (-3)
+#define DEV_MBSYS (-4)
 #define MBCOM_DEVICE "\\Device\\MediaBoard\\Partition1"
+#define MBSYS_DEVICE "\\Device\\MediaBoard\\System"
 struct DirEntry;
 
 typedef struct NcFile {
@@ -437,6 +440,11 @@ static int device_of(const char *path, const char **rel)
     if (nc_chihiro_on() && !strcasecmp(path, mb)) {
         *rel = path + sizeof(mb) - 1;
         return DEV_MBCOM;
+    }
+    static const char ms[] = MBSYS_DEVICE;
+    if (nc_chihiro_on() && !strcasecmp(path, ms)) {
+        *rel = path + sizeof(ms) - 1;
+        return DEV_MBSYS;
     }
     static const char hd[] = "\\Device\\Harddisk0\\Partition";
     static const char mu[] = "\\Device\\MU_";
@@ -1973,12 +1981,12 @@ static uint32_t do_open(NcKernel *k, uint32_t access, uint32_t share, uint32_t a
         nf->disc = df;
         nf->is_dir = dir;
         *info = 1; /* FILE_OPENED */
-    } else if (dev == DEV_MBCOM) {
+    } else if (dev == DEV_MBCOM || dev == DEV_MBSYS) {
         nf = file_new();
         if (!nf) {
             return NC_STATUS_INSUFFICIENT_RESOURCES;
         }
-        nf->kind = F_MBCOM;
+        nf->kind = dev == DEV_MBCOM ? F_MBCOM : F_MBSYS;
         nf->partition = -1;
         *info = 1;
     } else if (dev == 0) {
@@ -2472,16 +2480,24 @@ static uint64_t read_runs(NcKernel *k, const uint32_t *a, IoRun *run, unsigned n
         return NC_STATUS_INVALID_HANDLE;
     }
     const uint32_t va0 = nrun ? run[0].va : 0;
-    if (nf->kind == F_MBCOM) {
-        /* the media board's registers and mailboxes, answered at once */
+    if (nf->kind == F_MBCOM || nf->kind == F_MBSYS) {
+        /* the media board's registers and mailboxes, or its storage:
+         * answered at once */
         if (!runs_resident(k, run, nrun)) {
             return 0;
         }
         uint64_t o = io_offset(k, nf, a[7]);
         for (unsigned i = 0; i < nrun; i++) {
             nc_vm_will_write(run[i].va, run[i].len);
-            nc_chihiro_com_read((uint32_t)o, nc_vm_host(k->vm, run[i].va), run[i].len);
+            if (nf->kind == F_MBCOM) {
+                nc_chihiro_com_read((uint32_t)o, nc_vm_host(k->vm, run[i].va), run[i].len);
+            } else {
+                nc_chihiro_sys_read(o, nc_vm_host(k->vm, run[i].va), run[i].len);
+            }
             o += run[i].len;
+        }
+        if (nf->kind == F_MBSYS) {
+            io_moved(k, nf, a[7], o);
         }
         return io_finish(k, nf, a, NC_STATUS_SUCCESS, len, false);
     }
@@ -2741,6 +2757,12 @@ static uint64_t write_data(NcKernel *k, const uint32_t *a, const uint8_t *src, u
         nc_chihiro_com_write((uint32_t)io_offset(k, nf, a[7]), src, len, mbcom_host, k);
         return io_finish(k, nf, a, NC_STATUS_SUCCESS, len, false);
     }
+    if (nf->kind == F_MBSYS) {
+        const uint64_t off = io_offset(k, nf, a[7]);
+        nc_chihiro_sys_write(off, src, len);
+        io_moved(k, nf, a[7], off + len);
+        return io_finish(k, nf, a, NC_STATUS_SUCCESS, len, false);
+    }
     if (nf->kind == F_VOLUME) {
         if (nf->partition == 0) {
             const uint64_t off = io_offset(k, nf, a[7]);
@@ -2906,22 +2928,29 @@ static uint64_t host_time(const struct timespec *t)
  * cache with its disc original by that time; seen stale, the copy was made
  * again over a file in use, that failed, and Fable formatted the cache and
  * stopped at the dirty disc screen, both regions (#741). */
+static void host_times(const char *path, const struct stat *st, uint64_t times[4])
+{
+#ifdef _WIN32
+    (void)st;
+    uint64_t ft[3] = {DISC_TIME, DISC_TIME, DISC_TIME};
+    nc_file_times(path, ft);
+    times[0] = ft[0];
+    times[1] = ft[1];
+    times[2] = times[3] = ft[2];
+#else
+    (void)path;
+    times[0] = host_time(&st->st_ctim);
+    times[1] = host_time(&st->st_atim);
+    times[2] = times[3] = host_time(&st->st_mtim);
+#endif
+}
+
 static void file_facts(const NcFile *nf, uint64_t times[4], uint64_t *size, uint32_t *attrs)
 {
     if (nf->kind == F_HOST) {
         struct stat st;
         if (stat(nf->host, &st) == 0) {
-#ifdef _WIN32
-            uint64_t ft[3] = {DISC_TIME, DISC_TIME, DISC_TIME};
-            nc_file_times(nf->host, ft);
-            times[0] = ft[0];
-            times[1] = ft[1];
-            times[2] = times[3] = ft[2];
-#else
-            times[0] = host_time(&st.st_ctim);
-            times[1] = host_time(&st.st_atim);
-            times[2] = times[3] = host_time(&st.st_mtim);
-#endif
+            host_times(nf->host, &st, times);
             *size = S_ISDIR(st.st_mode) ? 0 : (uint64_t)st.st_size;
             *attrs = S_ISDIR(st.st_mode) ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
             return;
@@ -3500,6 +3529,7 @@ static uint64_t IoQueryVolumeInformation(NcKernel *k, NcFrame *f, const uint32_t
 typedef struct DirEntry {
     char name[64];
     uint64_t size;
+    uint64_t times[4];                  /* creation, access, write, change */
     bool dir;
 } DirEntry;
 /* a listing's entries at most: a folder's whole listing (a disc folder up to
@@ -3530,7 +3560,9 @@ static DirEntry *dir_add(DirList *l)
         l->e = e;
         l->cap = c;
     }
-    return &l->e[l->n++];
+    DirEntry *d = &l->e[l->n++];
+    d->times[0] = d->times[1] = d->times[2] = d->times[3] = DISC_TIME;
+    return d;
 }
 
 /* A disc directory's entries (nc_disc_dir_each: its tree in order, then what
@@ -3623,8 +3655,12 @@ static void list_dir(NcKernel *k, const NcFile *nf, DirList *l)
             break;
         }
         snprintf(e->name, sizeof(e->name), "%s", guest);
-        e->dir = stat(p, &st) == 0 && S_ISDIR(st.st_mode);
-        e->size = e->dir ? 0 : (uint64_t)st.st_size;
+        const bool there = stat(p, &st) == 0;
+        e->dir = there && S_ISDIR(st.st_mode);
+        e->size = e->dir || !there ? 0 : (uint64_t)st.st_size;
+        if (there) {
+            host_times(p, &st, e->times);
+        }
     }
     if (d) {
         closedir(d);
@@ -3700,8 +3736,12 @@ static uint64_t NtQueryDirectoryFile(NcKernel *k, NcFrame *f, const uint32_t *a)
     uint8_t *o = nc_vm_host(k->vm, a[5]);
     memset(o, 0, 0x40);
     nc_wr32(o + 4, i);
+    /* a hard disk entry's times are its file's (file_facts), as a query
+     * of the file itself gives them: XFindFirstSaveGame's date of a save is
+     * its folder's write time, and at the disc's 2001-01-01 Blade II showed
+     * every save as made then (#237) */
     for (int t = 0; t < 4; t++) {
-        put64(o + 8 + 8 * t, DISC_TIME);
+        put64(o + 8 + 8 * t, e->times[t]);
     }
     put64(o + 0x28, e->size);
     put64(o + 0x30, nc_align_up((uint32_t)e->size, 4096));
@@ -4171,6 +4211,7 @@ void nc_io_register(NcKernel *k)
          * its communication area */
         link_set("\\??\\mbfs:", "\\Device\\CdRom0");
         link_set("\\??\\mbcom:", MBCOM_DEVICE);
+        link_set("\\??\\mbsys:", MBSYS_DEVICE);
     }
     nc_kernel_impl(k, "ExReadWriteRefurbInfo", ExReadWriteRefurbInfo);
     nc_kernel_impl(k, "IoDismountVolumeByName", IoDismountVolumeByName);

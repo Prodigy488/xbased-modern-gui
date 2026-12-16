@@ -307,17 +307,20 @@ static void rows_video(List *l)
     opt_choice(l, S_ASPECT, "aspect", av, an, 4, "auto");
     /* overscan as a TV's, in any shape: the share of the picture hidden
      * past the screen's edges (a CRT hid some 5-10%; 7% and 10% the
-     * action-safe areas, EBU's and the classic), or underscan's border */
-    static const char *const ov[] = {"-10", "-5", "-3", "0", "3", "5", "7", "10", "15", "20"};
-    const char *on[] = {"-10%", "-5%", "-3%", T(S_OFF), "3%", "5%", "7%", "10%", "15%", "20%"};
-    opt_choice(l, S_OVERSCAN, "overscan", ov, on, 10, "0");
-    /* a game's black borders cut off, the sides and the top and bottom
-     * apart (in console pixels each side, of 640x480): what overscan, the
-     * same all round, doesn't fit */
-    static const char *const crv[] = {"0", "2", "4", "8", "12", "16", "24", "32", "48"};
-    const char *crn[] = {T(S_OFF), "2 px", "4 px", "8 px", "12 px", "16 px", "24 px", "32 px", "48 px"};
-    opt_choice(l, S_CROP_H, "croph", crv, crn, 9, "0");
-    opt_choice(l, S_CROP_V, "cropv", crv, crn, 9, "0");
+     * action-safe areas, EBU's and the classic), or underscan's border;
+     * 1-2% for a thin edge (#756) */
+    static const char *const ov[] = {"-10", "-5", "-3", "-2", "-1", "0", "1", "2", "3", "5", "7", "10", "15", "20"};
+    const char *on[] = {"-10%", "-5%", "-3%", "-2%", "-1%", T(S_OFF), "1%", "2%", "3%", "5%", "7%", "10%", "15%", "20%"};
+    opt_choice(l, S_OVERSCAN, "overscan", ov, on, 14, "0");
+    /* a game's black borders cut off, each side on its own (in console
+     * pixels, of 640x480): what overscan, the same all round, doesn't fit;
+     * from 1 px, and one edge alone (#756: Tomb Raider's bottom edge) */
+    static const char *const crv[] = {"0", "1", "2", "3", "4", "6", "8", "12", "16", "24", "32", "48"};
+    const char *crn[] = {T(S_OFF), "1 px", "2 px", "3 px", "4 px", "6 px", "8 px", "12 px", "16 px", "24 px", "32 px", "48 px"};
+    opt_choice(l, S_CROP_LEFT, "cropl", crv, crn, 12, "0");
+    opt_choice(l, S_CROP_RIGHT, "cropr", crv, crn, 12, "0");
+    opt_choice(l, S_CROP_TOP, "cropt", crv, crn, 12, "0");
+    opt_choice(l, S_CROP_BOTTOM, "cropb", crv, crn, 12, "0");
     /* a CRT filter that's a preset scales the picture itself from the
      * console's resolution; a video signal starts from it (#463) */
     const char *crt = applied("crt", "0"), *sig = applied("signal", "off");
@@ -1218,11 +1221,19 @@ void scr_game_settings(void)
         rows_game_controls(&l);
         break;
     default:
-        /* a Chihiro has none of the console's rows: its language and region
-         * are its service menu's, its memory 128 MiB, its disc read into the
-         * board's memory before it starts */
+        /* a Chihiro has none of the console's rows: its memory 128 MiB, its
+         * disc read into the board's memory before it starts. Its region is
+         * the board's, which no game's test menu sets (#750: Japan before,
+         * the language of most of them then Japanese). */
         if (!xd_is_arcade(&D.cur->g)) {
             rows_game_console(&l);
+        } else {
+            static const char *const rv[] = {"jp", "us", "export"};
+            const char *rn[] = {T(S_ARC_JAPAN), T(S_ARC_USA), T(S_ARC_EXPORT)};
+            opt_choice(&l, S_ARC_REGION, "arcregion", rv, rn, 3, "jp");
+            if (list_selected(&l)) {
+                dash_help(T(S_H_ARC_REGION), HELP_NOW);
+            }
         }
 #ifndef XBASED_UWP
         {
@@ -1980,6 +1991,8 @@ static double g_sticks_seen;
 static void stick_box(int s, SDL_Gamepad *pad, float bx, float by, float S, float dz, float adz, float range,
                       bool round, bool on)
 {
+    float cvb[4];   /* its response curve (#356), as the game gets the stick */
+    const float *cv = im_stick_curve(D.editing_game ? &D.game : NULL, &D.global, s, cvb) ? cvb : NULL;
     const float cx = bx + S / 2, cy = by + S / 2, h = S / 2;
     /* the stick the rows below set: its name and its panel lit */
     ui_text(cx, by - 30, T(s ? S_IN_RSTICK : S_IN_LSTICK), 20, UI_FONT_BOLD, on ? UI_GREEN_HI : UI_GREY,
@@ -2030,7 +2043,7 @@ static void stick_box(int s, SDL_Gamepad *pad, float bx, float by, float S, floa
         const float *k = g_reach[s][i];
         got[i] = k[0] != 0 || k[1] != 0;
         if (got[i]) {
-            im_stick(k[0], k[1], dz, adz, range, round, &out[i][0], &out[i][1]);
+            im_stick_c(k[0], k[1], dz, adz, range, round, cv, &out[i][0], &out[i][1]);
             ngot++;
         }
     }
@@ -2081,7 +2094,7 @@ static void stick_box(int s, SDL_Gamepad *pad, float bx, float by, float S, floa
     reach /= STICK_DIRS;
     if (pad) {
         float ox, oy;
-        im_stick(x, y, dz, adz, range, round, &ox, &oy);
+        im_stick_c(x, y, dz, adz, range, round, cv, &ox, &oy);
         ui_circle(cx + x * h, cy - y * h, 5, ui_alpha(UI_GREY, 0.8f));      /* the stick itself */
         ui_glow(cx + ox * h, cy - oy * h, 22, ui_alpha(UI_GREEN_HI, 0.5f));
         ui_circle(cx + ox * h, cy - oy * h, 8, UI_GREEN_HI);                /* what the game gets */
@@ -2148,8 +2161,15 @@ void scr_sticks(void)
 
     SDL_Gamepad *pad = dash_active_pad();
     const float by = 196;
-    /* the boxes as large as the screen leaves above the four settings */
-    const float S = fminf(fminf(220, (W - 200) / 2 - 60), H - by - 96 - 4 * 44 - 70);
+    /* the boxes as large as the screen leaves above the settings: five, or
+     * nine with a custom response curve's points (#356), fewer shown (the
+     * list scrolls) rather than boxes under 140 */
+    const char *cur = im_stick_value(D.editing_game ? &D.game : NULL, &D.global, g_stick_on, IM_SK_CURVE);
+    int rows = cur && !strcmp(cur, "custom") ? 9 : 5;
+    while (rows > 4 && H - by - 96 - rows * 44 - 70 < 140) {
+        rows--;
+    }
+    const float S = fminf(fminf(220, (W - 200) / 2 - 60), H - by - 96 - rows * 44 - 70);
     const float gap = fminf(160, W - 2 * S - 200);
     const float bx[2] = {W / 2 - S - gap / 2, W / 2 + gap / 2};
     for (int s = 0; s < 2; s++) {
@@ -2169,7 +2189,7 @@ void scr_sticks(void)
             pad ? UI_GREY : UI_RED, UI_ALIGN_CENTER);
 
     List l;
-    list_begin(&l, 74, by + S + 96, W - 148, 4 * 44, 44);
+    list_begin(&l, 74, by + S + 96, W - 148, rows * 44, 44);
     const int s = g_stick_on;
     opt_int(&l, S_STICK_RANGE, im_stick_key(s, IM_SK_RANGE), 50, 150, 5, 100, "%");
     static const char *const sv[] = {"square", "round"};
@@ -2177,6 +2197,17 @@ void scr_sticks(void)
     opt_choice(&l, S_STICK_SHAPE, im_stick_key(s, IM_SK_SHAPE), sv, sn, 2, "square");
     opt_int(&l, S_DEADZONE, im_stick_key(s, IM_SK_DEADZONE), 0, 50, 5, 10, "%");
     opt_int(&l, S_ANTI_DEADZONE, im_stick_key(s, IM_SK_ANTIDZ), 0, 50, 5, 0, "%");
+    /* the response curve (#356): presets, or four points of its own */
+    static const char *const cv[] = {"linear", "relaxed", "aggressive", "strong", "custom"};
+    const char *cn[] = {T(S_CURVE_LINEAR), T(S_CURVE_RELAXED), T(S_CURVE_AGGRESSIVE), T(S_CURVE_STRONG),
+                        T(S_CURVE_CUSTOM)};
+    opt_choice(&l, S_STICK_CURVE, im_stick_key(s, IM_SK_CURVE), cv, cn, 5, "linear");
+    if (cur && !strcmp(cur, "custom")) {
+        static const enum UiStr cp[4] = {S_CURVE_AT20, S_CURVE_AT40, S_CURVE_AT60, S_CURVE_AT80};
+        for (int i = 0; i < 4; i++) {
+            opt_int(&l, cp[i], im_stick_key(s, IM_SK_CP1 + i), 0, 100, 5, 20 * (i + 1), "%");
+        }
+    }
     list_end(&l);
     if (D.in.x) {
         memset(g_reach, 0, sizeof(g_reach));

@@ -1,5 +1,51 @@
 # xbased changelog
 
+## 1.3.8 (2026-12)
+
+### New
+- Each stick has a response curve (#356), in Controls, Stick range:
+  linear, relaxed, aggressive, very aggressive, or four points of your own.
+- Chihiro games have a Board region setting (#750), Japan, USA or Export.
+  Some of them, as Ghost Squad, show their text in English on an Export or
+  USA board.
+- Overscan goes from 1 % and the crops from 1 pixel (#756). Each edge has
+  a crop of its own now, left, right, top and bottom, so a game with a bad
+  line at one edge only, as Tomb Raider at the bottom, keeps the other three.
+- Saves from an Xbox or an Xbox 360 can be imported from a folder without
+  xemu (#487). Put a BIOS and the MCPX 1.0 boot ROM in the folder and the
+  saves are signed again for xbased. Without them, xbased now says how many
+  files keep a signature it can't use.
+
+### Fixes
+- The CRT beam simulator stayed off on displays faster than 240 Hz, as
+  360 Hz ones (#729). It works up to 480 Hz.
+- Games on the 10x11 pixel modes, as Grand Theft Auto San Andreas and
+  Hitman Blood Money, came out 10 % too wide (#754). They're as narrow as on
+  a TV now, with a strip of black at each side.
+- On a processor without SSE4.1 or POPCNT, as a Core 2, xbased closed with
+  no word. It says what it needs now (#757).
+- A restart of xbased ended halfway could leave a broken handoff.bmp in its
+  folder (#746). The picture is written whole first and removed after.
+- OutRun 2 Special Tours forgot what its test menu changed, as the 15 course
+  mode (#759). The game also keeps its rankings in the media board's own
+  storage, and without it the game put its settings back at every start.
+  That storage is kept now next to the game's settings.
+- Games that list their saves with a date, as Blade II and Max Payne,
+  showed every save as made on January 1st 2001 (#237). They show the day
+  each save was made now.
+- Knights of the Old Republic saves brought in from xemu or a console
+  folder still said they were damaged (#132). Their main save file is
+  signed in three parts, each kept in a file of its own, and the importer
+  now signs all three anew. The sequel saves the same way.
+- WWE WrestleMania 21 froze when a match ended (#474). The game reads and
+  writes its cache in the background and checks on it in a way that, on a
+  console, leaves the finished reads waiting. xbased finished them right
+  there, and one of them had nothing to call.
+- Morrowind stopped with the GPU lost when it built its world map, as on
+  leaving the Census and Excise Office (#415). It copies each tile of the
+  map as a run of bytes, and xbased took that copy for a picture four times
+  wider than its memory.
+
 ## 1.3.7 (2026-12)
 
 ### New

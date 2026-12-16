@@ -671,19 +671,17 @@ static void poll_spin(NcKernel *k)
 
 /* Waits on objects with an NT timeout (PLARGE_INTEGER in 100 ns: NULL forever,
  * negative relative, positive absolute system time, zero a poll). An
- * alertable wait runs the thread's queued APCs instead and returns
- * STATUS_USER_APC (apc.c). */
+ * alertable wait that can't be satisfied at once runs the thread's queued
+ * APCs instead and returns STATUS_USER_APC (apc.c). The objects come first,
+ * as in the console's KeWaitForSingleObject and KeWaitForMultipleObjects:
+ * a signalled one ends the wait and the APCs stay queued. WrestleMania 21
+ * reads and writes its cache with ReadFileEx and WriteFileEx and no
+ * completion routine, then polls the cache file alertably. Run there, the
+ * read's APC called address 0 and the match froze at its end (#474). */
 static uint32_t wait(NcKernel *k, const uint32_t *objs, unsigned count, bool wait_all, uint32_t timeout_va,
                      uint32_t cs, bool alertable)
 {
     NcThread *t = k->current;
-    if (alertable && nc_apc_pending(t) && k->frame) {
-        const uint32_t esp = nc_frame_gpr(k->frame, NC_ESP);
-        if (nc_apc_begin_frame(k, k->frame, t, esp + k->call_pop, nc_vm_rd32(k->vm, esp))) {
-            k->redirected = true;
-            return 0;
-        }
-    }
     NcWait w = {.count = count, .wait_all = wait_all, .cs = cs, .alertable = alertable};
     memcpy(w.objects, objs, count * sizeof(uint32_t));
 
@@ -691,6 +689,13 @@ static uint32_t wait(NcKernel *k, const uint32_t *objs, unsigned count, bool wai
     if (idx >= 0) {
         take(k, t, &w, idx);
         return (uint32_t)idx;
+    }
+    if (alertable && nc_apc_pending(t) && k->frame) {
+        const uint32_t esp = nc_frame_gpr(k->frame, NC_ESP);
+        if (nc_apc_begin_frame(k, k->frame, t, esp + k->call_pop, nc_vm_rd32(k->vm, esp))) {
+            k->redirected = true;
+            return 0;
+        }
     }
     const int64_t to = timeout_va ? (int64_t)((uint64_t)nc_vm_rd32(k->vm, timeout_va) |
                                               ((uint64_t)nc_vm_rd32(k->vm, timeout_va + 4) << 32))

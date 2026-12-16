@@ -191,14 +191,22 @@ static void wheel_rest(Board *b, bool made)
 static void board_id(Board *b)
 {
     uint8_t *e = b->nv + NV_EEPROM1 + BOARD_ID;
-    for (int i = 0; i < 0x20; i++) {
-        if (e[i]) {
-            return;
-        }
+    bool empty = true;
+    for (int i = 0; i < 0x20 && empty; i++) {
+        empty = !e[i];
     }
-    memset(e, 0xFF, 0x20);
-    e[0] = 0x01, e[1] = 0xFE;
-    memcpy(e + 0x10, "AAEE-01A21000416", 16);
+    if (empty) {
+        memset(e, 0xFF, 0x20);
+        memcpy(e + 0x10, "AAEE-01A21000416", 16);
+    }
+    /* its first byte the board's region and the next its complement: 1
+     * Japan, 2 USA, 4 Export, kept in the board and set by no game's test menu. The
+     * games take their language from it: Ghost Squad's texts in English on
+     * an Export board, Japanese on a Japanese one (#750) */
+    const char *r = getenv("NC_ARC_REGION");
+    e[0] = r && !strcmp(r, "us") ? 0x02 : r && !strcmp(r, "export") ? 0x04 : 0x01;
+    e[1] = (uint8_t)~e[0];
+    nc_log("xbased-arcade", "board region: %s", e[0] == 4 ? "Export" : e[0] == 2 ? "USA" : "Japan");
 }
 
 /* The game's settings from its file, none (zeros) the first time */

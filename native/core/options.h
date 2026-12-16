@@ -18,6 +18,7 @@
  *                    skipped meanwhile, or waited for
  *   asyncpipe=0|1    the older switch: 1 is shaders=async
  *   prebuild=0|1     the cached shaders built before the game (on)
+ *   arcregion=jp|us|export   a Chihiro board's region (#750; jp the default)
  *   pads=MASK        the players with a controller plugged in (hex, bit n
  *                    player n + 1; default player 1)
  *   voice=0|1        the Xbox Communicator in player 1's controller, the

@@ -66,6 +66,8 @@
 #include "native/kernel/kernel.h"
 #include "native/net/net.h"
 #include "native/state/save.h"
+
+#include <cpuid.h>
 #include "native/hle/hle_native.h"
 #include "hw/xbox/hle/vk/window.h"
 
@@ -1752,7 +1754,7 @@ static bool g_uncap;    /* the run's frame rate setting (fast forward goes back 
  * advantage, as a console playing the game from its hard disk loads faster,
  * and Halo 2's map copies at the drive's speed made its online loads long. */
 static bool g_online;
-static int g_crop[2];   /* croph=, cropv= of the run's options */
+static int g_crop[4];   /* cropl=, cropr=, cropt=, cropb= of the run's options (croph=, cropv= two at once) */
 static int g_maxfps = -1;   /* maxfps=: an uncapped game's limit (-1 the display's refresh, 0 none) */
 static bool g_fs60;         /* fsrate=60: full screen in the panel's highest mode a multiple of 60 Hz */
 
@@ -1901,7 +1903,6 @@ static void screenshot_end(void)
  * if there were none. */
 static bool g_fx = true;        /* ui.fx: the transitions */
 static UiTex *g_hold;           /* the picture the run before this one left (XBASED_HOLD) */
-static char g_hold_path[MAX_PATH + 32];
 static int g_boot;              /* 0 before the first frame, 1 coming in, 2 done */
 static double g_boot_t0;
 static bool g_ov_up;            /* an overlay of the window loop's is set */
@@ -2105,10 +2106,14 @@ static void hold_picture(char *path, size_t n)
     snprintf(path, n, "%shandoff.bmp", g_data_dir);
     remove(path);
     hle_present_shot(path);
-    for (int i = 0; i < 60 && GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES; i++) {
+    /* written whole: the file is there as soon as its writing starts, and
+     * the next run read a 4K picture's first part (#746) */
+    int end = 0;
+    for (const uint64_t until = SDL_GetTicks() + 3000; !end && SDL_GetTicks() < until;) {
         ov_present();
+        end = hle_present_shot_end(path, NULL, 0);
     }
-    if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) {
+    if (end != 1) {
         path[0] = 0;
     }
 }
@@ -2280,7 +2285,6 @@ static void overlay_tick(void)
             if (g_hold) {
                 ui_texture_free(g_hold);
                 g_hold = NULL;
-                remove(g_hold_path);
             }
         }
     }
@@ -2343,7 +2347,7 @@ static void overlay_tick(void)
 
 /* The CRT filter ("crt": a built-in one, 1-3, or a preset) and the video
  * signal ("signal") as set (#463); the beam simulator only while the
- * emulated vblank keeps to 2-4 of the display's refreshes (presets_tick). */
+ * emulated vblank keeps to 2-8 of the display's refreshes (presets_tick). */
 static struct {
     char crt[160], sig[64];
     bool beam;              /* the beam simulator asked for */
@@ -2377,14 +2381,15 @@ static void presets_apply(void)
     if (beam && !g_pre.k) {
         tube[0] = 0;        /* not before the display's refreshes are seen to fit it */
     }
-    /* black frames: not with the beam simulator, the vblank let lock to up
-     * to 8 refreshes for them (480 Hz) */
+    /* black frames: not with the beam simulator. The vblank let lock to up
+     * to 8 refreshes for either (480 Hz; a 360 Hz panel's 6 kept the beam
+     * simulator off, #729) */
     const bool bfi = !beam && g_pre.bfi > 0;
     if (!bfi) {
         g_pre.bfi_k = 0;
         g_pre.bfi_bad_t0 = 0;
     }
-    nc_dev_nv2a_set_lock_max(bfi ? 8 : 4);
+    nc_dev_nv2a_set_lock_max(bfi || beam ? 8 : 4);
     const unsigned k = beam ? g_pre.k : g_pre.bfi_k;
     hle_present_set_subframes(k ? k : 1);
     hle_present_set_bfi(bfi && g_pre.bfi_k ? ((unsigned)g_pre.bfi < g_pre.bfi_k ? (unsigned)g_pre.bfi : g_pre.bfi_k - 1) : 0);
@@ -2474,7 +2479,7 @@ static void presets_tick(void)
     }
     const unsigned k = nc_dev_nv2a_vblank_refreshes();
     const double now = ui_time();
-    if (k >= 2 && k <= 4) {
+    if (k >= 2 && k <= 8) {
         g_pre.bad_t0 = 0;
         if (k != g_pre.k) {
             g_pre.k = k;
@@ -2498,7 +2503,7 @@ static void presets_tick(void)
     if (!g_pre.told) {
         g_pre.told = true;
         nc_log("xbased-app", "CRT beam simulator: off, the vblank keeps to %u of the display's refreshes "
-               "(needs 2-4: 120, 180 or 240 Hz for 60 Hz games, no G-Sync or FreeSync)", k);
+               "(needs 2-8: a multiple of 60 Hz from 120 to 480 Hz for 60 Hz games, no G-Sync or FreeSync)", k);
         notice(T(S_BEAM_OFF), NULL);
     }
 }
@@ -2645,7 +2650,7 @@ static void apply_cfg(const Config *global, const Config *game, bool sound)
 {
     live_apply(global, game);
     const Config *pick[2] = {game, global};
-    int crop_h = 0, crop_v = 0;     /* none unless set (a game's back to "global" leaves none) */
+    int crop[4] = {0, 0, 0, 0};     /* left, right, top, bottom: none unless set (a game's back to "global" leaves none) */
     bool smooth2d = true;           /* (#657) */
     const char *crt = "0", *sig = "off";
     int fps_level = -1;             /* (the counter's level once, the game's over the global one) */
@@ -2660,11 +2665,19 @@ static void apply_cfg(const Config *global, const Config *game, bool sound)
         if ((v = cfg_get(c, "overscan"))) {
             nc_present_set_overscan(atoi(v));
         }
+        /* each side on its own (#756); before 1.3.8 both sides at once,
+         * croph and cropv (cfg_shaders_migrate makes them the four) */
         if ((v = cfg_get(c, "croph"))) {
-            crop_h = atoi(v);
+            crop[0] = crop[1] = atoi(v);
         }
         if ((v = cfg_get(c, "cropv"))) {
-            crop_v = atoi(v);
+            crop[2] = crop[3] = atoi(v);
+        }
+        static const char *const crop_keys[4] = {"cropl", "cropr", "cropt", "cropb"};
+        for (int i = 0; i < 4; i++) {
+            if ((v = cfg_get(c, crop_keys[i]))) {
+                crop[i] = atoi(v);
+            }
         }
         if ((v = cfg_get(c, "fxaa"))) {
             nc_present_set_fxaa(atoi(v) != 0);
@@ -2711,7 +2724,7 @@ static void apply_cfg(const Config *global, const Config *game, bool sound)
             nc_apu_set_hrtf(atoi(v) != 0);
         }
     }
-    nc_present_set_crop(crop_h, crop_v);
+    nc_present_set_crop(crop[0], crop[1], crop[2], crop[3]);
     nc_present_set_smooth2d(smooth2d);
     presets_set(crt, sig, bfi);
     if (fps_level >= 0) {
@@ -3003,8 +3016,11 @@ static void ingame_menu(SDL_Window *win, bool *paused, bool minimized)
     snprintf(pic, sizeof(pic), "%smenu_frame.bmp", g_data_dir);
     remove(pic);
     hle_present_shot(pic);
-    for (int i = 0; i < 30 && GetFileAttributesA(pic) == INVALID_FILE_ATTRIBUTES; i++) {
+    for (const uint64_t until = SDL_GetTicks() + 1000; SDL_GetTicks() < until;) {
         nc_present_frame(&g_nw);
+        if (hle_present_shot_end(pic, NULL, 0)) {
+            break;      /* written whole, or not at all (#746) */
+        }
         SDL_Delay(5);
     }
     nc_present_frame(NULL);     /* the surface goes */
@@ -3529,9 +3545,34 @@ int main(int argc, char *argv[])
 
 static int xb_main(int argc, char *argv[])
 #else
+/* The processor's SSE4.1 and POPCNT, which the build uses everywhere (win.cmake,
+ * linux.cmake): without them the first such instruction ended the run with
+ * no word (a Core 2's, #757); said now before anything runs. */
+static bool cpu_ok(void)
+{
+    unsigned a, b, c, d;
+    if (!__get_cpuid(1, &a, &b, &c, &d) || !(c & bit_SSE4_1) || !(c & bit_POPCNT)) {
+        static const char msg[] = "xbased needs a processor with SSE4.1 and POPCNT (an Intel Core i, "
+                                  "an AMD FX or newer), and this one doesn't have them.";
+#ifdef _WIN32
+        MessageBoxA(NULL, msg, "xbased", MB_OK | MB_ICONERROR);
+#else
+        fprintf(stderr, "xbased: %s\n", msg);
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "xbased", msg, NULL);
+#endif
+        return false;
+    }
+    return true;
+}
+
 int main(int argc, char *argv[])
 #endif
 {
+#ifndef XBASED_UWP
+    if (!cpu_ok()) {
+        return 1;
+    }
+#endif
 #if defined(_WIN32) && !defined(XBASED_UWP)
     if (argc > 1 && !strcmp(argv[1], "frame")) {
         return nc_frame_main(argc, argv);      /* the game's frame (win_frame.h) */
@@ -3893,12 +3934,15 @@ int main(int argc, char *argv[])
             g_maxfps = !strcmp(a + 7, "refresh") ? -1 : atoi(a + 7);
         } else if (!strncmp(a, "fsrate=", 7)) {
             g_fs60 = !strcmp(a + 7, "60");
-        } else if (!strncmp(a, "croph=", 6)) {
-            g_crop[0] = atoi(a + 6);
-            nc_present_set_crop(g_crop[0], g_crop[1]);
-        } else if (!strncmp(a, "cropv=", 6)) {
-            g_crop[1] = atoi(a + 6);
-            nc_present_set_crop(g_crop[0], g_crop[1]);
+        } else if (!strncmp(a, "crop", 4) && a[4] && a[5] == '=' && strchr("hvlrtb", a[4])) {
+            static const char sides[] = "lrtb";
+            const int v = atoi(a + 6);
+            if (a[4] == 'h' || a[4] == 'v') {
+                g_crop[a[4] == 'h' ? 0 : 2] = g_crop[a[4] == 'h' ? 1 : 3] = v;
+            } else {
+                g_crop[strchr(sides, a[4]) - sides] = v;
+            }
+            nc_present_set_crop(g_crop[0], g_crop[1], g_crop[2], g_crop[3]);
         } else if (!strncmp(a, "fxaa=", 5)) {
             nc_present_set_fxaa(atoi(a + 5) != 0);
         } else if (!strncmp(a, "smooth2d=", 9)) {
@@ -4081,8 +4125,18 @@ int main(int argc, char *argv[])
             if (sf) {
                 g_hold = ui_texture_surface(sf);
                 SDL_DestroySurface(sf);
-                snprintf(g_hold_path, sizeof(g_hold_path), "%s", hp);
             }
+        }
+        /* the pictures handed over: read, or left by a run that ended (or
+         * was ended) before the next one began (#746) */
+        if (hp && hp[0]) {
+            remove(hp);
+        }
+        static const char *const left[] = {"handoff.bmp", "menu_frame.bmp"};
+        for (size_t i = 0; i < sizeof(left) / sizeof(left[0]); i++) {
+            char lp[MAX_PATH + 32];
+            snprintf(lp, sizeof(lp), "%s%s", g_data_dir, left[i]);
+            remove(lp);
         }
 #ifdef _WIN32
         const char *rv = getenv("XBASED_READY");

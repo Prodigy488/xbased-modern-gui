@@ -62,6 +62,12 @@ void nc_chihiro_com_read(uint32_t off, uint8_t *buf, uint32_t len);
 void nc_chihiro_com_write(uint32_t off, const uint8_t *buf, uint32_t len, uint8_t *(*host)(void *ctx, uint32_t va),
                           void *ctx);
 
+/* \??\mbsys: the media board's own storage, where the games keep what has
+ * to last (OutRun 2 SP its rankings): read and written at off, kept in the
+ * game's file next to its settings (<hdd>/chihiro/<save name>.mbsys). */
+void nc_chihiro_sys_read(uint64_t off, uint8_t *buf, uint32_t len);
+void nc_chihiro_sys_write(uint64_t off, const uint8_t *buf, uint32_t len);
+
 #ifdef __cplusplus
 }
 #endif

@@ -100,6 +100,8 @@ bool nc_option(NcOptions *o, const char *arg)
     } else if ((v = value(arg, "devtime="))) {
         nc_io_set_device_time(atoi(v) ? 2 : 0); /* console timing (native/kernel/io.c): 0 fast, 2 the drive's
                                                  * (1, a quarter of it, gone in 1.0.80: the drive's) */
+    } else if ((v = value(arg, "arcregion="))) {
+        setenv("NC_ARC_REGION", v, 1);          /* a Chihiro board's region, read at boot (arcade/baseboard.c) */
     } else if ((v = value(arg, "pads="))) {
         setenv("NC_PAD_MASK", v, 1);            /* read by the USB at boot (ohci.c) */
     } else if ((v = value(arg, "voice="))) {

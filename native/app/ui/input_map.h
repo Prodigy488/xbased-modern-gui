@@ -224,6 +224,8 @@ typedef struct ImMap {
     float stick_antidz[2];      /* the least a stick out of its dead zone gives, 0..1 */
     float stick_range[2];       /* the output's scale, 1 = the stick's own */
     bool stick_round[2];        /* shape "round": the stick's circle kept, not the Duke's square */
+    bool curve_on[2];           /* a response curve other than linear (#356) */
+    float curve[2][4];          /* ... the output at 20, 40, 60 and 80 % of the travel, 0..1 */
     uint8_t linvert, rinvert;   /* stick.linvert, stick.rinvert: the axes turned over, 1 X, 2 Y */
     float trigger_dz;           /* trigger.deadzone: travel ignored at the start, 0..1 */
     float trigger_full;         /* trigger.full: the travel that is already a full press */
@@ -244,8 +246,12 @@ void im_resolve(ImMap *m, const Config *global, const Config *game);
 /* The sticks' settings, each stick its own (#404): stick.ldeadzone,
  * stick.lantidz, stick.lrange and stick.lshape for the left one, the same
  * with "r" for the right one. The keys of before, without a side
- * (deadzone, stick.antidz, stick.range, stick.shape), set both sticks. */
-enum { IM_SK_DEADZONE, IM_SK_ANTIDZ, IM_SK_RANGE, IM_SK_SHAPE, IM_SK_COUNT };
+ * (deadzone, stick.antidz, stick.range, stick.shape), set both sticks.
+ * The response curve (#356): stick.lcurve linear, relaxed, aggressive,
+ * strong or custom, custom's points stick.lcp1-4 (the output in % at 20,
+ * 40, 60 and 80 % of the travel). */
+enum { IM_SK_DEADZONE, IM_SK_ANTIDZ, IM_SK_RANGE, IM_SK_SHAPE, IM_SK_CURVE, IM_SK_CP1, IM_SK_CP2, IM_SK_CP3,
+       IM_SK_CP4, IM_SK_COUNT };
 const char *im_stick_key(int stick, int what);
 /* A stick's setting as it applies: the game's own (its side's key, else the
  * one for both sticks), else the global one the same way; NULL when none
@@ -254,9 +260,16 @@ const char *im_stick_value(const Config *game, const Config *global, int stick, 
 /* A file's keys for both sticks turned into each side's (a side already
  * set keeps its value), so the two can be set apart; true when it changed. */
 bool im_stick_split(Config *c);
+/* A stick's response curve as it applies (game may be NULL): its four
+ * points (0..1) in out; false when it's linear. */
+bool im_stick_curve(const Config *game, const Config *global, int stick, float out[4]);
 /* A stick's position (x, y: -1..1, up positive) as the title gets it,
  * -1..1 on each axis: the dead zone, the shape and the range applied. */
 void im_stick(float x, float y, float deadzone, float antidz, float range, bool round, float *ox, float *oy);
+/* ... with a response curve (its four points, NULL linear) between the dead
+ * zone and the anti dead zone */
+void im_stick_c(float x, float y, float deadzone, float antidz, float range, bool round, const float *curve,
+                float *ox, float *oy);
 /* A trigger's travel (0..1) as the title gets it, 0..1: nothing up to the
  * dead zone, full from full on, in proportion between. */
 float im_trigger(float a, float deadzone, float full);

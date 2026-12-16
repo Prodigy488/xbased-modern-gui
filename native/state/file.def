@@ -9,9 +9,10 @@ NC_F(NcDiscFile, size, U32, 1, 1, 0)
 NC_F(NcDiscFile, attr, U8, 1, 1, 0)
 NC_END(NcDiscFile)
 
-NC_REC(DirEntry, 80)
+NC_REC(DirEntry, 112)
 NC_F(DirEntry, name, U8, 64, 1, 0)
 NC_F(DirEntry, size, U64, 1, 1, 0)
+NC_SKIP(DirEntry, times)
 NC_F(DirEntry, dir, BOOL, 1, 1, 0)
 NC_END(DirEntry)
 

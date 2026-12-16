@@ -171,6 +171,17 @@ static bool bios_cert_key(const uint8_t *mcpx, size_t mn, const uint8_t *flash, 
 static const uint8_t k_mcpx10_key_sha1[20] = {0xd9, 0xff, 0xec, 0xb1, 0xda, 0x78, 0xa4, 0x02, 0xe1, 0x1d,
                                               0xde, 0x3e, 0x98, 0x52, 0x65, 0x20, 0x87, 0x4d, 0x83, 0xef};
 
+/* A 512-byte boot ROM's RC4 key the MCPX 1.0's */
+static bool is_mcpx10(const uint8_t *mcpx)
+{
+    uint8_t h[20];
+    NcSha1 sh;
+    nc_sha1_init(&sh);
+    nc_sha1_update(&sh, mcpx + 0x1A5, 16);
+    nc_sha1_final(&sh, h);
+    return !memcmp(h, k_mcpx10_key_sha1, sizeof(h));
+}
+
 /* The certificate key from xemu's boot ROM and BIOS (paths from its
  * xemu.toml, "" not named); none: why, for the log and the message. The
  * key is the same on every retail Xbox, so any BIOS that boots in xemu
@@ -204,12 +215,7 @@ static bool cert_from_files(const char *mcpxp, const char *flashp, uint8_t key[1
     } else if (mn != 512) {
         snprintf(why, wn, "the boot ROM %s is %zu bytes, not the 512 of the MCPX 1.0 boot ROM", mname, mn);
     } else {
-        uint8_t h[20];
-        NcSha1 sh;
-        nc_sha1_init(&sh);
-        nc_sha1_update(&sh, mcpx + 0x1A5, 16);
-        nc_sha1_final(&sh, h);
-        if (memcmp(h, k_mcpx10_key_sha1, sizeof(h))) {
+        if (!is_mcpx10(mcpx)) {
             snprintf(why, wn, "the boot ROM %s isn't the MCPX 1.0 one xemu uses (an MCPX 1.1 or a damaged dump)", mname);
         } else if (fn < 0x40000) {
             snprintf(why, wn, "the BIOS %s is %zu bytes, less than a BIOS's 256 KiB", fname, fn);
@@ -222,6 +228,47 @@ static bool cert_from_files(const char *mcpxp, const char *flashp, uint8_t key[1
     }
     SDL_free(mcpx);
     SDL_free(flash);
+    return ok;
+}
+
+/* The certificate key from a BIOS and the MCPX 1.0 boot ROM put in the
+ * folder of a folder import without xemu (#487): an Xbox's saves, or an
+ * Xbox 360's of its original Xbox games (they sign as an Xbox does), are
+ * signed with it, not with xbased's zero key. Found by their contents, not
+ * their names: the boot ROM a 512-byte file holding the MCPX 1.0's RC4 key,
+ * the BIOS a file of 256 KiB to 1 MiB whose 2BL opens with it. Their paths
+ * into mcpxp and flashp. */
+static bool cert_from_folder(const char *dir, char *mcpxp, size_t mpn, char *flashp, size_t fpn, uint8_t key[16])
+{
+    int n = 0;
+    char **names = SDL_GlobDirectory(dir, NULL, 0, &n);
+    uint8_t *mcpx = NULL;
+    bool ok = false;
+    for (int pass = 0; pass < 2 && !ok; pass++) {
+        for (int i = 0; names && i < n && !ok && (pass == 0 ? !mcpx : mcpx != NULL); i++) {
+            char p[1300];
+            snprintf(p, sizeof(p), "%s/%s", dir, names[i]);
+            SDL_PathInfo pi;
+            if (!SDL_GetPathInfo(p, &pi) || pi.type != SDL_PATHTYPE_FILE ||
+                (pass == 0 ? pi.size != 512 : pi.size < 0x40000 || pi.size > 0x100000)) {
+                continue;
+            }
+            size_t len = 0;
+            uint8_t *d = SDL_LoadFile(p, &len);
+            if (d && pass == 0 && len == 512 && is_mcpx10(d)) {
+                mcpx = d;
+                snprintf(mcpxp, mpn, "%s", p);
+                continue;
+            }
+            if (d && pass == 1 && bios_cert_key(mcpx, 512, d, len, key)) {
+                snprintf(flashp, fpn, "%s", p);
+                ok = true;
+            }
+            SDL_free(d);
+        }
+    }
+    SDL_free(mcpx);
+    SDL_free(names);
     return ok;
 }
 
@@ -791,6 +838,7 @@ typedef struct Hit {
     uint32_t off;
     int title;              /* its title's index in the keys */
     bool zeroed;            /* [a, b) holds the signature's place, zeros while it's signed */
+    bool with_len;          /* the file's length (4 bytes) signed after [a, b) (find_erf_sigs) */
 } Hit;
 
 static uint8_t *load(const char *p, size_t *n)
@@ -1133,6 +1181,72 @@ static bool find_sig_zeroed(int fi, const uint8_t *d, uint32_t n, const uint8_t 
     return found;
 }
 
+/* Hit h's data signed under key (its roaming signature): [a, b) of d, and
+ * for a BioWare header the file's length n after it. */
+static void sign_hit(const uint8_t key[16], const uint8_t *d, uint32_t n, const Hit *h, uint8_t out[20])
+{
+    const uint8_t len[4] = {(uint8_t)n, (uint8_t)(n >> 8), (uint8_t)(n >> 16), (uint8_t)(n >> 24)};
+    nc_hmac_sha1(key, 16, d + h->a, h->b - h->a, h->with_len ? len : NULL, h->with_len ? 4 : 0, out);
+}
+
+/* BioWare's saves (Star Wars: Knights of the Old Republic and its sequel,
+ * #132): an ERF archive ("MOD V1.0") signed in three parts, each signature
+ * in a file of its own beside it: its 160-byte header with the file's
+ * length after it (SAVE_HEADER.sig), the key and resource lists after the
+ * header (SAVE_HEADERVAR.sig), the data after those (SAVE_DATA.sig);
+ * REBOOT.sav the same with REBOOT_*.sig. None covers the whole file, so
+ * none was found: SAVEGAME.sav kept the other console's three and the game
+ * took every save for damaged. (The header without the length is looked
+ * for too, one of them taken.) Into hits (up to 3); how many. */
+static int find_erf_sigs(Run *r, const char *root, int fi, const uint8_t *d, uint32_t n, const uint8_t auth[16],
+                         const uint8_t hd[16], Hit *hits)
+{
+    static const char *const types[4] = {"MOD ", "ERF ", "SAV ", "HAK "};
+    bool erf = false;
+    for (int i = 0; i < 4 && n >= 0xA0; i++) {
+        erf |= !memcmp(d, types[i], 4) && !memcmp(d + 4, "V1.0", 4);
+    }
+    if (!erf) {
+        return 0;
+    }
+    const uint32_t count = rd32le(d + 0x10), res = rd32le(d + 0x1C);
+    if (res < 0xA0 || res > n || count > (n - res) / 8) {
+        return 0;
+    }
+    const uint32_t data = res + count * 8;
+    const Hit want[4] = {{fi, 0, 0xA0, .with_len = true}, {fi, 0, 0xA0}, {fi, 0xA0, data}, {fi, data, n}};
+    uint8_t sig[4][2][20];
+    for (int w = 0; w < 4; w++) {
+        sign_hit(auth, d, n, &want[w], sig[w][ROAM]);
+        hmac(hd, 16, sig[w][ROAM], 20, sig[w][NOROAM]);
+    }
+    int k = 0;
+    bool got[4] = {false, false, false, false};
+    for (int s = 0; s < r->nfiles && k < 3; s++) {
+        if (s == fi || !same_dir(r->files[s], r->files[fi])) {
+            continue;
+        }
+        char sp[1400];
+        snprintf(sp, sizeof(sp), "%s/%s", root, r->files[s]);
+        size_t sn = 0;
+        uint8_t *sd = load(sp, &sn);
+        for (int w = 0; sd && sn >= 20 && sn <= 4096 && w < 4; w++) {
+            for (int kind = 0; kind < 2 && !got[w] && !(w < 2 && got[1 - w]); kind++) {
+                const int q = find_bytes(sd, sn, sig[w][kind]);
+                if (q >= 0) {
+                    hits[k] = want[w];
+                    hits[k].kind = kind;
+                    hits[k].holder = s;
+                    hits[k++].off = (uint32_t)q;
+                    got[w] = true;
+                }
+            }
+        }
+        SDL_free(sd);
+    }
+    return k;
+}
+
 static int cmp_span(const void *x, const void *y)
 {
     const Hit *a = x, *b = y;
@@ -1237,7 +1351,15 @@ static void resign(Run *r, const char *root, Keys *k, XiReport *rep, bool to_xem
             }
             nh += nb;
         }
-        if (!found && !nhead) {
+        const int nerf = found || nhead ? 0 : find_erf_sigs(r, root, fi, d, (uint32_t)n, auth, hd, hits + nh);
+        for (int i = 0; i < nerf; i++) {
+            hits[nh + i].title = ti;
+            LOG("%s: %s signature of [%u, %u)%s at %s+%u\n", rel, hits[nh + i].kind == NOROAM ? "console" : "roaming",
+                hits[nh + i].a, hits[nh + i].b, hits[nh + i].with_len ? " and its length" : "",
+                r->files[hits[nh + i].holder], hits[nh + i].off);
+        }
+        nh += nerf;
+        if (!found && !nhead && !nerf) {
             found = find_sig_zeroed(fi, d, (uint32_t)n, auth, hd, &h) || find_sig_wide(fi, d, (uint32_t)n, auth, hd, &h);
             h.title = ti;
         }
@@ -1245,7 +1367,7 @@ static void resign(Run *r, const char *root, Keys *k, XiReport *rep, bool to_xem
             hits[nh++] = h;
             LOG("%s: %s signature of [%u, %u) at %s+%u%s\n", rel, h.kind == NOROAM ? "console" : "roaming", h.a, h.b,
                 h.holder >= 0 ? r->files[h.holder] : "itself", h.off, h.zeroed ? " (its place zeros)" : "");
-        } else if (!nhead) {
+        } else if (!nhead && !nerf) {
             rep->unsigned_files++;
             LOG("%s: no signature found (%u bytes)\n", rel, (unsigned)n);
         }
@@ -1304,7 +1426,7 @@ static void resign(Run *r, const char *root, Keys *k, XiReport *rep, bool to_xem
             if (hits[i].zeroed) {
                 memset(d + hits[i].off, 0, 20);
             }
-            hmac(to_xemu ? k->auth[hits[i].title] : k_zero, 16, d + hits[i].a, hits[i].b - hits[i].a, sig);
+            sign_hit(to_xemu ? k->auth[hits[i].title] : k_zero, d, (uint32_t)n, &hits[i], sig);
             if (hits[i].kind == NOROAM) {
                 hmac(to_xemu ? k->src_hd : k->dst_hd, 16, sig, 20, nr);
                 memcpy(sig, nr, 20);
@@ -1554,10 +1676,11 @@ out:
  * for the roaming signatures, its EEPROM for the console's) or, for saves
  * locked to another console, the eeprom.bin put in the folder (that
  * console's). xbased itself needs none of them; only this import does.
- * Without xemu's files (the Xbox never has them) the saves are another
- * xbased's, as its Export saves wrote them: signed as xbased signs (the
- * zero roaming key, the HD key every xbased console has, or the one of the
- * eeprom.bin put in the folder). */
+ * Without xemu's files (the Xbox never has them) the saves are an Xbox's
+ * when a BIOS and the MCPX 1.0 boot ROM are in the folder (cert_from_folder),
+ * else another xbased's, as its Export saves wrote them: signed as xbased
+ * signs (the zero roaming key, the HD key every xbased console has, or the
+ * one of the eeprom.bin put in the folder). */
 
 /* The HD key every xbased console has (ex.c's k_legacy_hd_key) */
 static const uint8_t k_xbased_hd_key[16] = {'0', '0', '0', '0', '0', '0', '0', '0', '0', '1', 0x00, 0x50, 0xF2, 0x00,
@@ -1714,6 +1837,8 @@ static int folder_thread(void *arg)
         k->have_cert = cert_from_files(mcpxp, flashp, k->cert, k->why, sizeof(k->why));
         rep.no_cert = !k->have_cert;
         snprintf(rep.key_why, sizeof(rep.key_why), "%s", k->why);
+    } else {
+        k->have_cert = cert_from_folder(g_folder, mcpxp, sizeof(mcpxp), flashp, sizeof(flashp), k->cert);
     }
     native_hd_key(g_hdd, k->dst_hd);
     native_mac(g_hdd, k->dst_mac);
@@ -1756,14 +1881,17 @@ static int folder_thread(void *arg)
     char lp[1200];
     snprintf(lp, sizeof(lp), "%ssave_import.log", cfg_data_dir());
     r->log = fopen(lp, "w");
-    if (!toml) {
-        LOG("folder: %s\nkeys: another xbased's, the console's EEPROM %s\n", g_folder,
-            own_eeprom ? own : "xbased's own");
+    if (!toml && k->have_cert) {
+        LOG("folder: %s\nkeys: an Xbox's, from the BIOS %s with the boot ROM %s in the folder, the console's EEPROM "
+            "%s\n", g_folder, base_name(flashp), base_name(mcpxp), own_eeprom ? own : "xbased's own");
+    } else if (!toml) {
+        LOG("folder: %s\nkeys: another xbased's, the console's EEPROM %s (no BIOS with the MCPX 1.0 boot ROM in "
+            "the folder)\n", g_folder, own_eeprom ? own : "xbased's own");
     } else {
         LOG("folder: %s\nkeys: xemu's settings %s, the console's EEPROM %s, BIOS key %s%s\n", g_folder, g_toml,
             own_eeprom ? own : eep, k->have_cert ? "found" : "not found: ", k->why);
     }
-    if (!toml) {
+    if (!toml && !k->have_cert) {
         /* xbased's roaming key: zero for every title (k->auth calloc'd) */
         k->n = r->ntitles;
         memcpy(k->ids, r->titles, sizeof(uint32_t) * (size_t)r->ntitles);
@@ -1779,6 +1907,9 @@ static int folder_thread(void *arg)
     resign(r, p1, k, &rep, false);
     LOG("%d files of %d titles, %d signatures replaced, %d files without one found, %d titles without their game\n",
         rep.files, rep.titles, rep.resigned, rep.unsigned_files, rep.no_key);
+    /* signed, but not as xbased signs: an Xbox's or an Xbox 360's saves, the
+     * key they need not given (the message says how) */
+    rep.foreign = !toml && !k->have_cert ? rep.unsigned_files : 0;
     if (r->titles_full || r->files_full) {
         LOG("more than %d titles or %d files: the rest were copied but not re-signed\n", MAX_TITLES, MAX_FILES);
     }

@@ -3632,6 +3632,14 @@ bool hle_pbd_blit_images(uint32_t sbase, uint32_t sp, uint32_t dbase, uint32_t d
         dst = fit ? fit->id : 0;
     }
     PbObj *so = obj_of(src), *dd = obj_of(dst);
+    /* The blit's pixels the source's own, or the copy is a block of bytes
+     * to the 2D engine (Y8 rows over a 32-bit target), memory's below.
+     * Morrowind copies each 64 x 64 tile of its world map (16 KiB) as
+     * 4096 x 4 bytes into a block of its own: made a 4096-pixel object in
+     * that 4096-byte pitch, its rows ran four times past their memory, and
+     * the GPU stopped responding once the map was built (#415). */
+    const HleFmtInfo *si = so ? hle_fmt_info(so->d.xfmt) : NULL;
+    const bool units = si && si->bpp == bpp * 8;
     if (g_dlog_left > 0) {
         hle_log("xbased-hle-pb", "blit %08x/%u -> %08x/%u bpp %u %ux%u from %u,%u to %u,%u objects %u -> %u",
                 sbase, sp, dbase, dp, bpp, w, h, ix, iy, ox, oy, src, dst);
@@ -3640,13 +3648,13 @@ bool hle_pbd_blit_images(uint32_t sbase, uint32_t sp, uint32_t dbase, uint32_t d
      * blit's place and size are the title's, 16 bits each) */
     /* ... and as wide as its pitch (rows wider than it spill under the next: memory's copy) */
     const uint32_t nw = bpp && ox + w <= dp / bpp ? dp / bpp : 0, nh = oy + h;
-    if (so && so->d.pitch && !dd && dp && nw && nw <= 8192 && nh <= 8192 &&
+    if (units && so->d.pitch && !dd && dp && nw && nw <= 8192 && nh <= 8192 &&
         (uint64_t)dbase + (uint64_t)dp * nh <= hle_ram_size()) {
         dst = object(dbase, so->d.xfmt, dp, nw, nh);
         so = obj_of(src);                   /* (a slot may have gone to it) */
         dd = obj_of(dst);
     }
-    if (!so || !so->d.pitch || !dd || !dd->d.pitch || dst == src) {
+    if (!units || !so || !so->d.pitch || !dd || !dd->d.pitch || dst == src) {
         rt_cpu_sync(src);
         rt_cpu_sync(dst);
         return false;

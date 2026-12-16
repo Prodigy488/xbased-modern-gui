@@ -72,14 +72,15 @@ feel like a console. You don't need a BIOS, an MCPX ROM or a hard disk image.
 
 | Platform | File | |
 |---|---|---|
-| **Windows** 10/11 (x64) | `xbased-1.3.7-windows-x64.zip` | Unzip it into any folder and run `xbased.exe`. There's nothing to install, and everything stays in that folder. |
-| **Linux** (x86-64) | `xbased-1.3.7-x86_64.AppImage` | Make it executable with `chmod +x` and run it. It needs Ubuntu 22.04 or newer, or any distribution of the same age. |
-| **Xbox** Series X\|S (Developer Mode) | `xbased-1.3.7-xbox-x64.appx` | Install it from your PC through the console's Device Portal. The [Xbox guide](docs/XBOX.md) has the steps. |
+| **Windows** 10/11 (x64) | `xbased-1.3.8-windows-x64.zip` | Unzip it into any folder and run `xbased.exe`. There's nothing to install, and everything stays in that folder. |
+| **Linux** (x86-64) | `xbased-1.3.8-x86_64.AppImage` | Make it executable with `chmod +x` and run it. It needs Ubuntu 22.04 or newer, or any distribution of the same age. |
+| **Xbox** Series X\|S (Developer Mode) | `xbased-1.3.8-xbox-x64.appx` | Install it from your PC through the console's Device Portal. The [Xbox guide](docs/XBOX.md) has the steps. |
 
 You can get all three from **[Releases](https://github.com/crazyriddler/xbased/releases/latest)**.
 
 You'll need a graphics card with Vulkan 1.1 or newer (1.3 works best), a CPU
-with SSE4.1 and your own game images (ISO or XISO) dumped from discs you own.
+with SSE4.1 and POPCNT (an Intel Core i, an AMD FX or newer) and your own game
+images (ISO or XISO) dumped from discs you own.
 A Chihiro game needs its GD-ROM dump (cue, gdi or CHD) with the game's MAME
 zip beside it, or the game's extracted folder.
 xbased doesn't include any copyrighted Xbox or Sega software. On the Xbox you need the
@@ -101,9 +102,9 @@ console in Developer Mode and a USB drive for your games.
   G-Sync or FreeSync, full screen can switch to the monitor's highest mode
   that's a multiple of 60 Hz (Settings › Video › Full screen refresh), so
   every frame stays on screen for the same time.
-- Overscan and crop hide a game's borders all round, or its sides and its top
-  and bottom separately, for all games or for one. What's cut stays cut,
-  also beside a 4:3 picture.
+- Overscan and crop hide a game's borders all round, or each edge on its
+  own, for all games or for one. What's cut stays cut, also beside a 4:3
+  picture.
 - You can quit from the gamepad, and it asks you to confirm first.
 - When a new release comes out, xbased offers it as it starts and installs it
   by itself. You can turn the check off in Settings › Interface.
@@ -167,7 +168,7 @@ console in Developer Mode and a USB drive for your games.
   original look.
 - The CRT filters include soft scanlines, a classic TV, an arcade monitor and
   RetroArch's CRT Guest Advanced, Lottes and Geom shaders. There's also
-  Blur Busters' CRT beam simulator for 120, 180 and 240 Hz displays, and your
+  Blur Busters' CRT beam simulator for 120 to 480 Hz displays, and your
   own `.slangp` presets work too ([shaders/README.md](shaders/README.md)).
 - The video signal can look like NTSC composite, S-Video, PAL composite or RF,
   on its own or under any CRT filter.

@@ -1435,6 +1435,7 @@ static bool g_osd_ff; /* fast forward's sign shown */
 
 static float g_clip_x = 1.0f, g_clip_y = 1.0f;
 static float g_grow_x = 1.0f, g_grow_y = 1.0f;
+static float g_shift_x, g_shift_y;  /* of the frame's half sizes, left and up (hle_present_set_shift) */
 static float g_frame_rect[4] = { -1.0f, -1.0f, 1.0f, 1.0f };
 
 void hle_present_frame_rect(float r[4])
@@ -1446,6 +1447,12 @@ void hle_present_set_growth(float kx, float ky)
 {
     g_grow_x = kx > 0.0f ? kx : 1.0f;
     g_grow_y = ky > 0.0f ? ky : 1.0f;
+}
+
+void hle_present_set_shift(float dx, float dy)
+{
+    g_shift_x = dx > -1.0f && dx < 1.0f ? dx : 0.0f;
+    g_shift_y = dy > -1.0f && dy < 1.0f ? dy : 0.0f;
 }
 
 void hle_present_set_clip(float cx, float cy)
@@ -2872,8 +2879,10 @@ static bool sl_input(VkCommandBuffer cb, PsFrame *f, VkImageView src, float sx, 
     if (!g_ps.pipe[P_SLIN] || !img_target(&g_sl.in, w, h, VK_FORMAT_R8G8B8A8_UNORM, "shader presets' input")) {
         return false;
     }
-    /* the quad past the image's edges by the part out of sight */
-    const float rect[4] = { -1.0f / fu, -1.0f / fv, 1.0f / fu, 1.0f / fv };
+    /* the quad past the image's edges by the part out of sight, moved over
+     * by a crop more on one side (hle_present_set_shift) */
+    const float rect[4] = { (-1.0f - g_shift_x) / fu, (-1.0f - g_shift_y) / fv, (1.0f - g_shift_x) / fu,
+                            (1.0f - g_shift_y) / fv };
     const float extra[4] = { (float)g_ps.f.w * fu / (float)w, (float)g_ps.f.h * fv / (float)h, 0.0f, 0.0f };
     img_pass_rect(cb, f, f->set[SET_DOWN], &g_sl.in, g_ps.pipe[P_SLIN], src, rect, extra);
     *out = (HleSlangImg){ g_sl.in.img, VK_FORMAT_R8G8B8A8_UNORM, w, h };
@@ -3937,7 +3946,10 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, i
      * same size on the screen. The frame as rendered while it fits once,
      * else the console's pixels (the frame averaged down into them). Grown
      * by overscan or the crop, the clip is the multiple's part in sight. */
-    float rect[4] = { -sx, -sy, sx, sy };
+    /* (a crop more on one side moves the frame over, hle_present_set_shift;
+     * the presets' input took it already) */
+    const float shx = sl ? 0.0f : g_shift_x, shy = sl ? 0.0f : g_shift_y;
+    float rect[4] = { -sx - sx * shx, -sy - sy * shy, sx - sx * shx, sy - sy * shy };
     const uint32_t cw = g_ps.f.w / (uint32_t)MAX(scale, 1), ch = g_ps.f.h / (uint32_t)MAX(scale, 1);
     if (g_ps.have && upscale == HLE_UPSCALE_INTEGER && cw && ch && iw && ih && sx > 0.0f && sy > 0.0f) {
         const float kx = g_grow_x, ky = g_grow_y;
@@ -3953,7 +3965,8 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, i
         float kw = fmaxf(roundf(nh * a / uw), 1.0f);
         kw = fmaxf(fminf(kw, floorf(bw * kx / uw + 0.0001f)), 1.0f);
         const float nw = kw * uw;
-        const float x0 = floorf(((float)iw - nw) * 0.5f), y0 = floorf(((float)ih - nh) * 0.5f);
+        const float x0 = floorf(((float)iw - nw) * 0.5f - nw * 0.5f * shx);
+        const float y0 = floorf(((float)ih - nh) * 0.5f - nh * 0.5f * shy);
         rect[0] = 2.0f * x0 / (float)iw - 1.0f;
         rect[2] = rect[0] + 2.0f * nw / (float)iw;
         rect[1] = 2.0f * y0 / (float)ih - 1.0f;
@@ -3992,10 +4005,11 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, i
      * alone, the rest past the window's edges */
     {
         const float gx = sl && vis_x > 0.0f ? full_x / vis_x : 1.0f, gy = sl && vis_y > 0.0f ? full_y / vis_y : 1.0f;
-        g_frame_rect[0] = rect[0] * gx;
-        g_frame_rect[1] = rect[1] * gy;
-        g_frame_rect[2] = rect[2] * gx;
-        g_frame_rect[3] = rect[3] * gy;
+        const float mx = sl ? -full_x * g_shift_x : 0.0f, my = sl ? -full_y * g_shift_y : 0.0f;
+        g_frame_rect[0] = rect[0] * gx + mx;
+        g_frame_rect[1] = rect[1] * gy + my;
+        g_frame_rect[2] = rect[2] * gx + mx;
+        g_frame_rect[3] = rect[3] * gy + my;
     }
     /* the picture's pass: p over the frame's place, from `from` */
     unsigned p = P_BILINEAR;

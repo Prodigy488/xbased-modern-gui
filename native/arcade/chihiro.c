@@ -9,8 +9,13 @@
 #include "native/core/irq.h"
 #include "native/core/nc.h"
 
+#include "native/kernel/kernel.h"
+
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 
 #define MB_IRQ 10           /* the media board's interrupt line */
 
@@ -208,6 +213,154 @@ const NcChihiroBootId *nc_chihiro_game(void)
     return g_mb.on ? &g_mb.id : NULL;
 }
 
+/* The media board's storage: the parts the game wrote (its offsets reach
+ * far, the board's memory is up to a GiB), kept in memory and in the game's
+ * file, "XBMS" then each part's offset, length and bytes */
+typedef struct {
+    uint64_t off;
+    uint32_t len;
+    uint8_t *data;
+} SysPart;
+#define SYS_MAX (64u << 20)                     /* what a game may keep there */
+static SysPart *g_sys;
+static int g_nsys;
+static bool g_sys_loaded;
+static char g_sys_path[1024];
+
+static void sys_load(void)
+{
+    if (g_sys_loaded) {
+        return;
+    }
+    g_sys_loaded = true;
+    const char *name = nc_chihiro_save_name();
+    const char *hdd = nc_io_hdd_root();
+    if (!name || !hdd || !hdd[0]) {
+        return;
+    }
+    snprintf(g_sys_path, sizeof(g_sys_path), "%s/chihiro", hdd);
+    mkdir(g_sys_path, 0755);
+    snprintf(g_sys_path, sizeof(g_sys_path), "%s/chihiro/%s.mbsys", hdd, name);
+    FILE *f = fopen(g_sys_path, "rb");
+    if (!f) {
+        return;
+    }
+    char magic[4];
+    uint64_t total = 0;
+    if (fread(magic, 1, 4, f) == 4 && !memcmp(magic, "XBMS", 4)) {
+        uint8_t h[12];
+        while (fread(h, 1, sizeof(h), f) == sizeof(h)) {
+            SysPart p = {0};
+            memcpy(&p.off, h, 8);
+            memcpy(&p.len, h + 8, 4);
+            total += p.len;
+            SysPart *grown = total <= SYS_MAX ? realloc(g_sys, (size_t)(g_nsys + 1) * sizeof(*g_sys)) : NULL;
+            p.data = grown && p.len ? malloc(p.len) : NULL;
+            if (!p.data || fread(p.data, 1, p.len, f) != p.len) {
+                free(p.data);
+                if (grown) {
+                    g_sys = grown;
+                }
+                break;
+            }
+            g_sys = grown;
+            g_sys[g_nsys++] = p;
+        }
+    }
+    fclose(f);
+    nc_log("xbased-arcade", "media board: storage from %s (%d parts)", g_sys_path, g_nsys);
+}
+
+static void sys_save(void)
+{
+    if (!g_sys_path[0]) {
+        return;
+    }
+    char tmp[1040];
+    snprintf(tmp, sizeof(tmp), "%s.new", g_sys_path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) {
+        return;
+    }
+    bool ok = fwrite("XBMS", 1, 4, f) == 4;
+    for (int i = 0; ok && i < g_nsys; i++) {
+        uint8_t h[12];
+        memcpy(h, &g_sys[i].off, 8);
+        memcpy(h + 8, &g_sys[i].len, 4);
+        ok = fwrite(h, 1, sizeof(h), f) == sizeof(h) && fwrite(g_sys[i].data, 1, g_sys[i].len, f) == g_sys[i].len;
+    }
+    ok = fclose(f) == 0 && ok;
+    if (ok) {
+        remove(g_sys_path);
+        ok = rename(tmp, g_sys_path) == 0;
+    }
+    if (!ok) {
+        remove(tmp);
+    }
+}
+
+void nc_chihiro_sys_read(uint64_t off, uint8_t *buf, uint32_t len)
+{
+    memset(buf, 0, len);                        /* never written: zeros */
+    sys_load();
+    for (int i = 0; i < g_nsys; i++) {
+        const SysPart *p = &g_sys[i];
+        const uint64_t a = off > p->off ? off : p->off;
+        const uint64_t b = off + len < p->off + p->len ? off + len : p->off + p->len;
+        if (a < b) {
+            memcpy(buf + (a - off), p->data + (a - p->off), (size_t)(b - a));
+        }
+    }
+}
+
+void nc_chihiro_sys_write(uint64_t off, const uint8_t *buf, uint32_t len)
+{
+    sys_load();
+    if (!len || !g_sys_path[0]) {
+        return;
+    }
+    /* the parts it touches or meets, one with the new bytes */
+    uint64_t lo = off, hi = off + len, total = 0;
+    for (int i = 0; i < g_nsys; i++) {
+        const SysPart *p = &g_sys[i];
+        if (p->off <= hi && off <= p->off + p->len) {
+            lo = p->off < lo ? p->off : lo;
+            hi = p->off + p->len > hi ? p->off + p->len : hi;
+        } else {
+            total += p->len;
+        }
+    }
+    if (total + (hi - lo) > SYS_MAX) {
+        return;
+    }
+    SysPart n = {lo, (uint32_t)(hi - lo), malloc((size_t)(hi - lo))};
+    if (!n.data) {
+        return;
+    }
+    memset(n.data, 0, n.len);
+    int kept = 0;
+    for (int i = 0; i < g_nsys; i++) {
+        SysPart *p = &g_sys[i];
+        if (p->off <= hi && off <= p->off + p->len) {
+            memcpy(n.data + (p->off - lo), p->data, p->len);
+            free(p->data);
+        } else {
+            g_sys[kept++] = *p;
+        }
+    }
+    memcpy(n.data + (off - lo), buf, len);
+    SysPart *grown = realloc(g_sys, (size_t)(kept + 1) * sizeof(*g_sys));
+    if (!grown) {
+        free(n.data);
+        g_nsys = kept;
+        return;
+    }
+    g_sys = grown;
+    g_sys[kept] = n;
+    g_nsys = kept + 1;
+    sys_save();
+}
+
 static void note_port(uint16_t port, bool out, uint32_t v)
 {
     static struct {
@@ -363,7 +516,11 @@ bool nc_chihiro_port_in(uint16_t port, unsigned bytes, uint32_t *value)
     case 0x4024: v = 0x4D41; break;
     case 0x4026: v = g_mb.handshake; break;
     case 0x40F0: v = g_mb.newer ? 0x0100 : 0; break;   /* which board */
-    case 0x40F4: v = 3; break;                  /* its memory's size */
+    /* its memory: the size in bits 0-1 (3, a GiB), and in bits 4-6 a kind
+     * the 2004 library wants 4 to 6 in before it reads or writes there
+     * with the newer board (OutRun 2 SP's test program: its rankings, and
+     * the settings it clears when it can't read them, #759) */
+    case 0x40F4: v = 0x43; break;
     default: break;
     }
     if (bytes < 4) {

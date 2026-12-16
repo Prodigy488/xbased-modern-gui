@@ -209,6 +209,89 @@ int main(void)
         SDL_free(o);
         free(d);
     }
+    /* Knights of the Old Republic (#132): SAVEGAME.sav an ERF ("MOD V1.0",
+     * 3 resources), signed in three parts in files beside it: the 160-byte
+     * header with the file's length after it, the lists after the header,
+     * the data after those; savenfo.res signed whole in SAVE_INFO.sig */
+    {
+        SDL_CreateDirectory("resign_test/UDATA/4c410003/000003 - Slot3");
+        const char *const kd = "resign_test/UDATA/4c410003/000003 - Slot3";
+        const uint32_t n = 0xA0 + 3 * 16 + 3 * 8 + 5000, res = 0xA0 + 3 * 16, data = res + 3 * 8;
+        uint8_t *d = calloc(1, n);
+        memcpy(d, "MOD V1.0", 8);
+        wr32(d + 0x10, 3);
+        wr32(d + 0x14, 0xA0);
+        wr32(d + 0x18, 0xA0);
+        wr32(d + 0x1C, res);
+        for (uint32_t i = 0xA0; i < n; i++) {
+            d[i] = (uint8_t)(i * 3 + 17);
+        }
+        const uint8_t len[4] = {(uint8_t)n, (uint8_t)(n >> 8), (uint8_t)(n >> 16), (uint8_t)(n >> 24)};
+        uint8_t sh[20], sv[20], sd[20], si[20];
+        nc_hmac_sha1(k_xemu, 16, d, 0xA0, len, 4, sh);
+        hmac(k_xemu, 16, d + 0xA0, data - 0xA0, sv);
+        hmac(k_xemu, 16, d + data, n - data, sd);
+        const uint8_t info[] = "savenfo of slot 3, a GFF of the area, the time played and the party";
+        hmac(k_xemu, 16, info, sizeof(info), si);
+        char p[300];
+        static const char *const names[5] = {"SAVEGAME.sav", "SAVE_HEADER.sig", "SAVE_HEADERVAR.sig", "SAVE_DATA.sig",
+                                             "savenfo.res"};
+        snprintf(p, sizeof(p), "%s/%s", kd, names[0]);
+        save(p, d, n);
+        snprintf(p, sizeof(p), "%s/%s", kd, names[1]);
+        save(p, sh, 20);
+        snprintf(p, sizeof(p), "%s/%s", kd, names[2]);
+        save(p, sv, 20);
+        snprintf(p, sizeof(p), "%s/%s", kd, names[3]);
+        save(p, sd, 20);
+        snprintf(p, sizeof(p), "%s/%s", kd, names[4]);
+        save(p, info, sizeof(info));
+        snprintf(p, sizeof(p), "%s/SAVE_INFO.sig", kd);
+        save(p, si, 20);
+        memset(&g_run, 0, sizeof(g_run));
+        memset(&g_keys, 0, sizeof(g_keys));
+        for (int i = 0; i < 5; i++) {
+            snprintf(g_run.files[i], sizeof(g_run.files[i]), "UDATA/4c410003/000003 - Slot3/%s", names[i]);
+        }
+        snprintf(g_run.files[5], sizeof(g_run.files[5]), "UDATA/4c410003/000003 - Slot3/SAVE_INFO.sig");
+        g_run.nfiles = 6;
+        g_run.titles[0] = 0x4c410003;
+        g_run.ntitles = 1;
+        g_keys.n = 1;
+        g_keys.ids[0] = 0x4c410003;
+        memcpy(g_keys.auth[0], k_xemu, 16);
+        g_keys.have[0] = true;
+        XiReport rep = {0};
+        resign(&g_run, dir, &g_keys, &rep, false);
+        CHECK(rep.unsigned_files == 0, "KOTOR: %d files without a signature found", rep.unsigned_files);
+        uint8_t want[20];
+        size_t m = 0;
+        snprintf(p, sizeof(p), "%s/SAVE_HEADER.sig", kd);
+        uint8_t *o = read_all(p, &m);
+        nc_hmac_sha1(k_zero, 16, d, 0xA0, len, 4, want);
+        CHECK(o && m == 20 && !memcmp(o, want, 20), "KOTOR: the header's, its length after it");
+        SDL_free(o);
+        snprintf(p, sizeof(p), "%s/SAVE_HEADERVAR.sig", kd);
+        o = read_all(p, &m);
+        hmac(k_zero, 16, d + 0xA0, data - 0xA0, want);
+        CHECK(o && m == 20 && !memcmp(o, want, 20), "KOTOR: the lists'");
+        SDL_free(o);
+        snprintf(p, sizeof(p), "%s/SAVE_DATA.sig", kd);
+        o = read_all(p, &m);
+        hmac(k_zero, 16, d + data, n - data, want);
+        CHECK(o && m == 20 && !memcmp(o, want, 20), "KOTOR: the data's");
+        SDL_free(o);
+        snprintf(p, sizeof(p), "%s/SAVE_INFO.sig", kd);
+        o = read_all(p, &m);
+        hmac(k_zero, 16, info, sizeof(info), want);
+        CHECK(o && m == 20 && !memcmp(o, want, 20), "KOTOR: savenfo.res's, whole");
+        SDL_free(o);
+        snprintf(p, sizeof(p), "%s/SAVEGAME.sav", kd);
+        o = read_all(p, &m);
+        CHECK(o && m == n && !memcmp(o, d, n), "KOTOR: SAVEGAME.sav itself as it was");
+        SDL_free(o);
+        free(d);
+    }
     /* Dead or Alive 2 Ultimate: made on xemu's console (MAC xemu), its
      * profile comes out encrypted for this one's (MAC ours); one encrypted
      * for neither stays as it was, signed anew */
@@ -346,6 +429,52 @@ int main(void)
         void *copied = SDL_LoadFile("resign_test/hdd/Partition1/UDATA/4d530004/000000000001/save", &n2);
         CHECK(copied && n2 == 4, "the save copied");
         SDL_free(copied);
+    }
+    /* A folder import without xemu (#487): a save signed with another key
+     * (an Xbox's, an Xbox 360's) is copied as it is and counted foreign; a
+     * boot ROM that isn't the MCPX 1.0 and a BIOS in the folder give no key */
+    {
+        SDL_CreateDirectory("resign_test/x360/UDATA/4d530053/000000000001");
+        uint8_t sv[0x400];
+        for (int i = 0; i < (int)sizeof(sv); i++) {
+            sv[i] = (uint8_t)(i * 13 + 5);
+        }
+        put_sig(sv, 0x3EC, k_xemu, 0, 0x3EC);
+        save("resign_test/x360/UDATA/4d530053/000000000001/progress.xsv", sv, sizeof(sv));
+        size_t jn = 0;
+        uint8_t *junk = read_all("resign_test/bios.bin", &jn);
+        save("resign_test/x360/UDATA/boot.bin", junk, 512);
+        save("resign_test/x360/UDATA/flash.bin", junk, jn);
+        SDL_free(junk);
+        SDL_CreateDirectory("resign_test/hdd2");
+        xi_start_folder("resign_test/x360/UDATA", NULL, "resign_test/hdd2");
+        XiReport rep = {0};
+        for (int i = 0; i < 1000 && !xi_take_report(&rep); i++) {
+            SDL_Delay(10);
+        }
+        CHECK(rep.ok && rep.titles == 1 && rep.files == 1, "folder import without xemu: %s (%d titles, %d files)",
+              rep.error, rep.titles, rep.files);
+        CHECK(rep.foreign == 1 && !rep.resigned, "a signature not xbased's: %d foreign, %d re-signed", rep.foreign,
+              rep.resigned);
+        size_t m = 0;
+        char *log = SDL_LoadFile("save_import.log", &m);
+        CHECK(log && strstr(log, "no BIOS with the MCPX 1.0 boot ROM in the folder"), "the keys' line in the log");
+        SDL_free(log);
+        size_t n2 = 0;
+        uint8_t *copied = (uint8_t *)SDL_LoadFile("resign_test/hdd2/Partition1/UDATA/4d530053/000000000001/progress.xsv",
+                                                  &n2);
+        CHECK(copied && n2 == sizeof(sv) && !memcmp(copied, sv, sizeof(sv)), "the save copied as it was");
+        SDL_free(copied);
+        /* xbased's own save in the same import: its signature found, none foreign */
+        put_sig(sv, 0x3EC, k_zero, 0, 0x3EC);
+        save("resign_test/x360/UDATA/4d530053/000000000001/progress.xsv", sv, sizeof(sv));
+        xi_start_folder("resign_test/x360/UDATA", NULL, "resign_test/hdd2");
+        memset(&rep, 0, sizeof(rep));
+        for (int i = 0; i < 1000 && !xi_take_report(&rep); i++) {
+            SDL_Delay(10);
+        }
+        CHECK(rep.ok && rep.foreign == 0 && rep.resigned == 1, "xbased's save: %d foreign, %d re-signed", rep.foreign,
+              rep.resigned);
     }
     printf("%s\n", g_fail ? "xemu_resign_test: FAILED" : "xemu_resign_test: ok");
     return g_fail != 0;

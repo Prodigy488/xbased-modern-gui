@@ -23,6 +23,8 @@ typedef struct XiReport {
     bool no_cert;           /* no BIOS key: only the console-locked part could change */
     char key_why[400];      /* no_cert: why (its boot ROM or BIOS) */
     bool folder;            /* from a folder (xi_start_folder), not xemu's disk */
+    int foreign;            /* from a folder without xemu or a BIOS in it: files whose signature
+                               isn't xbased's (an Xbox's or an Xbox 360's saves, left as they were) */
     bool content;           /* downloads and title updates (xi_start_content) */
     bool mu, mu_out;        /* a memory unit's image brought in (xi_start_mu_import), made (_export) */
     bool no_keys;           /* no xemu settings or EEPROM: the signatures left as they were */
