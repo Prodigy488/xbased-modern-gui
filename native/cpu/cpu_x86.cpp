@@ -276,6 +276,41 @@ static void call_abs(Asm &a, const void *fn)
 extern "C" uint8_t *nc_x86_sysop_entry(NcFrame *f);
 extern "C" uint8_t *nc_x86_lookup_entry(NcFrame *f);
 
+/* The indirect-transfer trace's ring (NC_ITRACE=1): a 16-bit write index, then 65536 pairs (from, to). */
+static struct {
+    uint32_t idx;
+    uint32_t pad;
+    uint32_t e[65536][2];
+} g_itr;
+
+extern "C" bool nc_x86_itrace_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("NC_ITRACE");
+        on = v && *v && *v != '0';
+    }
+    return on != 0;
+}
+
+extern "C" unsigned nc_x86_itrace_dump(uint32_t *from, uint32_t *to, unsigned max)
+{
+    const uint16_t idx = (uint16_t)g_itr.idx;
+    unsigned n = 0;
+    if (max > 65536) {
+        max = 65536;
+    }
+    for (unsigned k = max; k > 0; k--) {
+        const uint16_t at = (uint16_t)(idx - k);
+        if (g_itr.e[at][0] || g_itr.e[at][1]) {
+            from[n] = g_itr.e[at][0];
+            to[n] = g_itr.e[at][1];
+            n++;
+        }
+    }
+    return n;
+}
+
 static bool build_stubs(NcCpu *cpu)
 {
     Asm a(cpu->region + REGION_STUBS, cpu->region + REGION_STUBS + STUBS_SIZE);
@@ -502,6 +537,21 @@ struct Translator {
         exits.push_back({a.jcc(cc, cpu->s_lookup), target});
     }
     void dispatch_r13() { a.jmp(cpu->s_dispatch); }
+
+    /* NC_ITRACE: r13d is the target of an indirect call or jmp at at; the ring takes both. Only moves and
+     * lea, the flags are live; r10, r11 and r14 are free here (the dispatcher takes them next). */
+    void itrace(uint32_t at, bool is_call)
+    {
+        if (!nc_x86_itrace_on()) {
+            return;
+        }
+        a.op(ZYDIS_MNEMONIC_MOV, {R(ZYDIS_REGISTER_R14), I((int64_t)(uintptr_t)&g_itr)});
+        a.op(ZYDIS_MNEMONIC_MOVZX, {R(ZYDIS_REGISTER_R10D), M(ZYDIS_REGISTER_R14, 0, 2)});
+        a.op(ZYDIS_MNEMONIC_LEA, {R(ZYDIS_REGISTER_R11D), M(ZYDIS_REGISTER_R10, 1, 0)});
+        a.op(ZYDIS_MNEMONIC_MOV, {M(ZYDIS_REGISTER_R14, 0, 2), R(ZYDIS_REGISTER_R11W)});
+        a.op(ZYDIS_MNEMONIC_MOV, {M(ZYDIS_REGISTER_R14, 8, 4, ZYDIS_REGISTER_R10, 8), I((int32_t)(at | (is_call ? 0x80000000u : 0)))});
+        a.op(ZYDIS_MNEMONIC_MOV, {M(ZYDIS_REGISTER_R14, 12, 4, ZYDIS_REGISTER_R10, 8), R(ZYDIS_REGISTER_R13D)});
+    }
 
     void sysop(uint32_t at, unsigned op, unsigned size)
     {
@@ -781,6 +831,7 @@ struct Translator {
             if (!load_r13(o0, 4)) {
                 return FAIL;
             }
+            itrace(eip, false);
             dispatch_r13();
             return END;
         case ZYDIS_MNEMONIC_CALL:
@@ -802,6 +853,7 @@ struct Translator {
             if (!load_r13(o0, 4)) {
                 return FAIL;
             }
+            itrace(eip, true);
             push_imm(next);
             a.op(ZYDIS_MNEMONIC_PUSH, {I((int32_t)(0u - next))});
             a.call(cpu->s_dispatch);

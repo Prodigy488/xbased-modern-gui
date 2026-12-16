@@ -386,6 +386,26 @@ static bool fault_report(NcCore *c, uintptr_t pc, uint64_t va, const char *what)
             }
         }
     }
+    if (nc_x86_itrace_on()) {   /* NC_ITRACE=1: the last indirect calls and jumps, in logs/itrace/ of their own */
+        static uint32_t from[4096], to[4096];
+        const unsigned n = nc_x86_itrace_dump(from, to, 4096);
+        FILE *f = nc_debug_log_open("itrace");
+        if (f) {
+            fprintf(f, "%s at guest %08llx, eip %08x: the last %u indirect calls and jumps, oldest first\n"
+                       "(call/jmp: the instruction's address -> where it went)\n", what, (unsigned long long)va, eip, n);
+            for (unsigned i = 0; i < n; i++) {
+                fprintf(f, "%s %08x -> %08x\n", from[i] >> 31 ? "call" : "jmp ", from[i] & 0x7FFFFFFFu, to[i]);
+            }
+            fclose(f);
+        }
+        char line[240];
+        size_t o = 0;
+        for (unsigned i = n > 8 ? n - 8 : 0; i < n; i++) {
+            o += (size_t)snprintf(line + o, sizeof(line) - o, " %s:%08x>%08x", from[i] >> 31 ? "call" : "jmp",
+                                  from[i] & 0x7FFFFFFFu, to[i]);
+        }
+        nc_log("xbased-native-itrace", "the newest of %u:%s", n, o ? line : " none");
+    }
     nc_kernel_dump_recent(-1);
     nc_kernel_dump_threads(&c->kernel, -1);
     return false;

@@ -1,3 +1,9 @@
+## 1.3.6.29 (Modern GUI fork)
+
+- Two new debug logs, each in a folder of its own in logs/ beside xbased.log, named like the game logs (date, time, the disc's name; the 20 newest of each kept). Both are off unless set, in the game's ini or xbased.ini as debug.xbased.env=NC_ITRACE=1;NC_XDKLOG=1 (or either one).
+- logs/itrace/ (NC_ITRACE=1): the last 4096 calls and jumps the game made through a register or memory operand (call/jmp: the instruction's address, where it went), written when the game takes a fault it can't handle. xbased.log gets the folder's file name and the newest eight. It costs a little speed while on, so it stays off in normal play.
+- logs/xdk/ (NC_XDKLOG=1): the game's own debug output (DbgPrint, OutputDebugString and the XDK's prints), all of it with the time since start, one line each. Before, only the first 200 lines of one kind were in xbased.log.
+
 ## 1.3.6.28 (Modern GUI fork)
 
 - Chat keeps history. The room's messages that xbased saw are saved to chat_history.txt in the data folder, and the newest 100 for the room are shown, dimmed, above a line that says where they end, when you open Chat. The file keeps its newest 400 lines. Only what xbased saw is there: IRC servers send nothing from before you joined. chat.history=0 in xbased.ini turns saving and showing off; deleting the file clears it.

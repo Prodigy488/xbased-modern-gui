@@ -2006,6 +2006,25 @@ int main(int argc, char *argv[])
         mkdir(base, 0775);
         setenv("XBASED_NATIVE_BASE", base, 0);
         shader_cache_by_version(getenv("XBASED_NATIVE_BASE"));
+        /* the debug logs (NC_XDKLOG, NC_ITRACE: debug.xbased.env) go to logs/xdk and logs/itrace of the data
+         * folder, named by the disc, apart from xbased.log */
+        snprintf(base, sizeof(base), "%slogs", g_data_dir);
+        setenv("XBASED_LOGS_DIR", base, 1);
+        const char *gb = g_disc + strlen(g_disc);
+        while (gb > g_disc && gb[-1] != '/' && gb[-1] != '\\') {
+            gb--;
+        }
+        char gname[80];
+        size_t gk = 0;
+        for (const char *p = gb; *p && gk < sizeof(gname) - 1; p++) {
+            gname[gk++] = (unsigned char)*p < 32 || strchr("<>:\"/\\|?*", *p) ? '_' : *p;
+        }
+        gname[gk] = 0;
+        char *gdot = strrchr(gname, '.');
+        if (gdot && gdot != gname) {
+            *gdot = 0;
+        }
+        setenv("XBASED_GAME_LOG_NAME", gname, 1);
     }
 
     NcOptions opt;

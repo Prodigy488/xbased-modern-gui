@@ -176,6 +176,12 @@ uint32_t nc_cpu_guest_eip_at(NcCpu *cpu, uintptr_t host_pc);
  * synced RIP. */
 bool nc_cpu_sample_pc(NcCpu *cpu, uintptr_t host_pc, uint32_t *eip);
 
+/* debug (NC_ITRACE=1): every call and jmp through a register or memory operand of the translated guest is
+ * recorded (the last 65536): the instruction's address (bit 31 set for a call) and where it went. The
+ * dump gives up to max of the newest, oldest first. */
+bool nc_x86_itrace_on(void);
+unsigned nc_x86_itrace_dump(uint32_t *from, uint32_t *to, unsigned max);
+
 /* A host fault (ucontext a ucontext_t *) in translated guest code, as for an
  * exception the guest takes: the guest state at the faulting instruction is
  * written back to the frame (EIP is that instruction) and returned, or NULL

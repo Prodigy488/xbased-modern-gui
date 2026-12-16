@@ -2,6 +2,7 @@
  * xbased native core — kernel area, kernel calls and system ops.
  */
 #include "native/kernel/kernel.h"
+#include "native/cpu/cpu.h"
 #include "native/state/save.h"
 #include "native/dev/dev.h"
 #include "native/core/mmio.h"
@@ -10,6 +11,14 @@
 #include "hw/xbox/hle/hitch.h"
 
 #include <ctype.h>
+#include <dirent.h>
+#ifdef _WIN32
+#include <direct.h>
+#define NC_MKDIR(p) _mkdir(p)
+#else
+#include <sys/stat.h>
+#define NC_MKDIR(p) mkdir((p), 0755)
+#endif
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -487,6 +496,7 @@ uint32_t nc_kernel_xbdm_stub(NcKernel *k, unsigned ordinal, const char **name)
 
 bool nc_kernel_init(NcKernel *k, NcVm *vm)
 {
+    nc_xdk_log_on();       /* NC_XDKLOG: the file is there from the start */
     memset(k, 0, sizeof(*k));
     k->vm = vm;
     if (!nc_vm_claim_phys(vm, NC_KERNEL_PA, K_CLAIMED)) {
@@ -1658,11 +1668,97 @@ static bool sysop(void *opaque, NcFrame *f, enum NcSysOp op, unsigned size);
  * (BREAKPOINT_PRINT 1, ECX a STRING: Length, MaximumLength, Buffer) and
  * the other services, returns STATUS_SUCCESS (a prompt reads nothing) and
  * resumes past the int 3. Prints are logged, the first 200. */
+FILE *nc_debug_log_open(const char *sub)
+{
+    const char *root = getenv("XBASED_LOGS_DIR"), *game = getenv("XBASED_GAME_LOG_NAME");
+    char dir[600], path[900];
+    snprintf(dir, sizeof(dir), "%s", root && *root ? root : "logs");
+    NC_MKDIR(dir);
+    snprintf(path, sizeof(path), "%s/%s", dir, sub);
+    NC_MKDIR(path);
+    time_t now = time(NULL);
+    struct tm tmv;
+#ifdef _WIN32
+    localtime_s(&tmv, &now);
+#else
+    localtime_r(&now, &tmv);
+#endif
+    char file[900];
+    snprintf(file, sizeof(file), "%s/%04d%02d%02d-%02d%02d%02d %s.log", path, tmv.tm_year + 1900, tmv.tm_mon + 1,
+             tmv.tm_mday, tmv.tm_hour, tmv.tm_min, tmv.tm_sec, game && *game ? game : "game");
+    FILE *f = fopen(file, "wb");
+    if (!f) {
+        nc_log("xbased-native-dbg", "can't make %s", file);
+        return NULL;
+    }
+    nc_log("xbased-native-dbg", "%s log: %s", sub, file);
+    /* keep the 20 newest of the folder (the names start with the time) */
+    char names[64][160];
+    int count = 0;
+    DIR *d = opendir(path);
+    for (struct dirent *e; d && (e = readdir(d)) && count < 64;) {
+        if (strstr(e->d_name, ".log")) {
+            snprintf(names[count++], sizeof(names[0]), "%s", e->d_name);
+        }
+    }
+    if (d) {
+        closedir(d);
+    }
+    for (int i = 0; i < count; i++) {
+        for (int j = i + 1; j < count; j++) {
+            if (strcmp(names[j], names[i]) < 0) {
+                char t[160];
+                memcpy(t, names[i], sizeof(t));
+                memcpy(names[i], names[j], sizeof(t));
+                memcpy(names[j], t, sizeof(t));
+            }
+        }
+    }
+    for (int i = 0; i < count - 20; i++) {
+        char old[1100];
+        snprintf(old, sizeof(old), "%s/%s", path, names[i]);
+        remove(old);
+    }
+    return f;
+}
+
+static FILE *g_xdk;
+static int g_xdk_state = -1;       /* -1 not looked at yet, 0 off, 1 on */
+
+bool nc_xdk_log_on(void)
+{
+    if (g_xdk_state < 0) {
+        const char *v = getenv("NC_XDKLOG");
+        g_xdk_state = 0;
+        if (v && *v && strcmp(v, "0")) {
+            g_xdk = nc_debug_log_open("xdk");
+            g_xdk_state = g_xdk != NULL;
+        }
+    }
+    return g_xdk_state > 0;
+}
+
+void nc_xdk_log(const char *text)
+{
+    if (!nc_xdk_log_on()) {
+        return;
+    }
+    static struct timespec t0;
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    if (!t0.tv_sec && !t0.tv_nsec) {
+        t0 = t;
+    }
+    const double s = (double)(t.tv_sec - t0.tv_sec) + (double)(t.tv_nsec - t0.tv_nsec) / 1e9;
+    fprintf(g_xdk, "[%9.3f] %s\n", s, text);
+    fflush(g_xdk);
+}
+
 static void debug_service(NcKernel *k, NcFrame *f, uint32_t eip)
 {
     const uint32_t service = nc_frame_gpr(f, NC_EAX), str = nc_frame_gpr(f, NC_ECX);
     static unsigned logged;
-    if (service == 1 && str && logged < 200 && nc_vm_phys(k->vm, str) != UINT32_MAX &&
+    if (service == 1 && str && (logged < 200 || nc_xdk_log_on()) && nc_vm_phys(k->vm, str) != UINT32_MAX &&
         nc_vm_phys(k->vm, str + 7) != UINT32_MAX) {
         const uint32_t len = nc_vm_rd32(k->vm, str) & 0xFFFF, buf = nc_vm_rd32(k->vm, str + 4);
         char text[256];
@@ -1672,8 +1768,10 @@ static void debug_service(NcKernel *k, NcFrame *f, uint32_t eip)
             text[n] = c == '\n' || c == '\r' ? ' ' : c;
         }
         text[n] = 0;
-        logged++;
-        nc_log("xbased-native-dbg", "%s", text);
+        nc_xdk_log(text);
+        if (logged++ < 200) {
+            nc_log("xbased-native-dbg", "%s", text);
+        }
     }
     nc_frame_set_gpr(f, NC_EAX, 0);
     const uint32_t next = eip + 2;

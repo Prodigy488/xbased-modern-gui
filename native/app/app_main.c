@@ -534,6 +534,25 @@ EXPORT int SDL_main(int argc, char *argv[])
         char base[512];
         snprintf(base, sizeof(base), "%s/../hle", argv[2]);
         setenv("XBASED_NATIVE_BASE", base, 1);
+        /* the debug logs (NC_XDKLOG, NC_ITRACE) go to logs/xdk and logs/itrace beside the hard disk, named by
+         * the disc */
+        snprintf(base, sizeof(base), "%s/../logs", argv[2]);
+        setenv("XBASED_LOGS_DIR", base, 1);
+        const char *b = disc + strlen(disc);
+        while (b > disc && b[-1] != '/' && b[-1] != '\\') {
+            b--;
+        }
+        char gname[80];
+        size_t gk = 0;
+        for (const char *p = b; *p && gk < sizeof(gname) - 1; p++) {
+            gname[gk++] = (unsigned char)*p < 32 || strchr("<>:\"/\\|?*", *p) ? '_' : *p;
+        }
+        gname[gk] = 0;
+        char *gdot = strrchr(gname, '.');
+        if (gdot && gdot != gname) {
+            *gdot = 0;
+        }
+        setenv("XBASED_GAME_LOG_NAME", gname, 1);
     }
     /* debug: debug.xbased.env="NAME=value;NAME=value" sets the runner's
      * environment switches (NC_TRACE_*, XBASED_HLE_*) for the next game, and

@@ -702,6 +702,16 @@ void nc_intr_return(NcKernel *k);
 
 /* Writes the last kernel calls to fd (fault reports; async-signal tolerant). */
 void nc_kernel_dump_recent(int fd);
+
+/* debug (NC_XDKLOG=1, or =path): the title's own debug output (DbgPrint, OutputDebugString, the XDK's
+ * debug prints) goes to a file as well, all of it, one line each with the time since start. Off: false. */
+bool nc_xdk_log_on(void);
+void nc_xdk_log(const char *text);
+
+/* A new debug log file in logs/<sub>/ of the data folder ("<date>-<time> <the disc's name>.log"; the 20
+ * newest kept): the XDK's debug output (sub "xdk") and the indirect-transfer trace ("itrace") each have
+ * their own, apart from xbased.log. NULL if it can't be made. The path is logged. */
+FILE *nc_debug_log_open(const char *sub);
 unsigned nc_kernel_recent_rets(uint32_t *out, unsigned max);
 /* Every guest thread: state, wait objects, top of stack (ps.c). */
 void nc_kernel_dump_threads(NcKernel *k, int fd);
