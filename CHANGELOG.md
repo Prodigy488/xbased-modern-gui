@@ -1,3 +1,7 @@
+## 1.3.6.32 (Modern GUI fork)
+
+- Kung Fu Chaos: in a level the picture is no longer squeezed into the top half of the screen. The game draws each frame into the upper half of its buffers; the whole buffer, with its unused half, was being shown. Checked in a level (from a save state) and in the intro movies.
+
 ## 1.3.6.31 (Modern GUI fork)
 
 - Links 2004: the distant tree lines no longer show streaks of horizontal dashes. The game draws its tree sprites into small render targets and builds their mip levels on the CPU; the sprites were sampled from the target's image, which has only the first level, so far trees were minified without mips under the alpha test. A mipmapped texture over a target the CPU also wrote is now defined from the memory, with the game's own mips.

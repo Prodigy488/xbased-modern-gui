@@ -145,6 +145,8 @@ typedef struct PbObj {
     bool want;                          /* ... drawn into since its last landing */
     uint8_t unread;                     /* its landings in a row the guest didn't take */
     bool display;                       /* shown: the front-buffer path keeps its memory */
+    uint32_t ext_w, ext_h;              /* the part of a linear target drawn into or cleared since
+                                           it was last swapped (the surface clip's, in its pixels) */
 } PbObj;
 
 /* A texture the stage registers described: the back end's image of it,
@@ -461,6 +463,7 @@ void hle_pbd_draw_counts(uint64_t *draws, uint64_t *ff, uint64_t *skipped, uint6
 }
 
 static uint32_t tile_pitch(uint32_t bytes);
+static void rt_extent(void);
 
 /* The display AvSetDisplayMode set (hle_pb_display_mode): as wide as its
  * frame buffer's rows (exactly, or in their tile pitch), and as tall as the
@@ -1405,6 +1408,7 @@ static void clear(uint32_t flags)
     }
     hle_fe_commit();
     if (g_pd.rt_obj && (c->flags & HLE_CLEAR_TARGET)) {
+        rt_extent();
         g_pd.rt_obj->written = ++g_pd.wseq;
         coh_drawn(g_pd.rt_obj);
     }
@@ -1467,6 +1471,20 @@ static void front_stale(const PbObj *o)
 
 static void shown_part(const PbObj *o, uint32_t ax, uint32_t ay, uint32_t *w, uint32_t *h);
 
+/* The bound target's drawn part, from the surface clip (shown_part). */
+static void rt_extent(void)
+{
+    PbObj *o = g_pd.rt_obj;
+    if (!o || !o->d.pitch) {
+        return;
+    }
+    const uint32_t hz = R(NV097_SET_SURFACE_CLIP_HORIZONTAL), vt = R(NV097_SET_SURFACE_CLIP_VERTICAL);
+    const uint32_t w = ((hz & 0xFFFF) + (hz >> 16)) * MAX(g_pd.aa_x, 1u);
+    const uint32_t h = ((vt & 0xFFFF) + (vt >> 16)) * MAX(g_pd.aa_y, 1u);
+    o->ext_w = MAX(o->ext_w, w);
+    o->ext_h = MAX(o->ext_h, h);
+}
+
 /* FLIP_INCREMENT_WRITE: the frame in the colour target is done; it goes to
  * the display (D3D's vblank handler shows it there too). The display scans
  * out D3D's back buffer, whatever is bound: a target smaller than the
@@ -1513,6 +1531,9 @@ static void swap(void)
     c->value = hle_fe_next_value();
     c->swap_id = ++g_pd.swap_ids;
     shown_part(fo, ax, ay, &c->src_w, &c->src_h);
+    if (fo) {
+        fo->ext_w = fo->ext_h = 0;          /* the next frame's own */
+    }
     g_pd.swaps++;
     g_pd.epoch++;
     g_pd.kick_ns = hle_now_ns();
@@ -1621,6 +1642,17 @@ static void shown_part(const PbObj *o, uint32_t ax, uint32_t ay, uint32_t *w, ui
     const bool crop = o && g_disp_moded && g_pd.disp_w && g_pd.disp_h;
     *w = crop ? MIN(g_pd.disp_w * MAX(ax, 1u), o->d.w) : 0;
     *h = crop ? MIN(g_pd.disp_h * MAX(ay, 1u), o->d.h) : 0;
+    /* A frame drawn into the top half of a buffer the display's height (the
+     * surface clip 640 x 240 in 640 x 480: Kung Fu Chaos in a level) is half a
+     * frame of lines: the display shows those stretched, not the buffer with its
+     * other half stale. Only when the clip is exactly the upper half of a
+     * display-sized target. */
+    const uint32_t bh = crop ? *h : o ? o->d.h : 0;
+    if (o && g_pd.disp_h && o->ext_w >= o->d.w && o->ext_h && o->ext_h * 2 == bh &&
+        bh == g_pd.disp_h * MAX(ay, 1u)) {
+        *w = o->d.w;
+        *h = o->ext_h;
+    }
 }
 
 /* id goes on screen as it is now, with no flip: the display scans out the
@@ -3493,6 +3525,7 @@ static void emit(HleCmdDraw *d)
     }
     rt_first_write(false);
     if (g_pd.rt_obj) {
+        rt_extent();
         g_pd.rt_obj->written = ++g_pd.wseq;
         coh_drawn(g_pd.rt_obj);
     }
