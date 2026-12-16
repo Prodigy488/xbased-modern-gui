@@ -19,6 +19,7 @@
   <a href="#download">Download</a> ·
   <a href="#highlights">Highlights</a> ·
   <a href="#features">Features</a> ·
+  <a href="#compatibility">Compatibility</a> ·
   <a href="#screenshots">Screenshots</a> ·
   <a href="#getting-started">Getting started</a> ·
   <a href="#building-from-source">Building</a> ·
@@ -26,8 +27,8 @@
 </p>
 
 > **About this fork.** This is an unofficial fork of [xbased](https://github.com/crazyriddler/xbased)
-> by crazyriddler (itself based on [xbased](https://github.com/rfandango/xbased)), currently on
-> upstream 1.0.76. It is not made or supported by the xbased project: please report problems with
+> by crazyriddler (itself based on [xbased](https://github.com/rfandango/xbased)), continuing from
+> upstream 1.0.76, with its own fixes and features since (see the [changelog](CHANGELOG.md)). It is not made or supported by the xbased project: please report problems with
 > this build [here](https://github.com/Prodigy488/xbased-modern-gui/issues), not upstream. What it adds: 11 dashboard styles in 3 themes (Original Blades by default),
 > an Insignia tab with the Setup Assistant, play time, Resume (auto-save when leaving a game),
 > floating covers and 3D cases, a Homebrew tab with a store, an OG Dashboard tab, GPU and disk-size
@@ -37,9 +38,10 @@
 > Its update check follows this fork's releases. GPL-3.0, like upstream.
 
 <!-- trailer -->
-https://github.com/user-attachments/assets/bf62adff-002a-4dc6-9b28-eee775181646
-
-<p align="center"><sub>Trailer for upstream xbased · <a href="https://youtu.be/0Kq3bW7XKxI">Watch on YouTube</a> · <a href="https://github.com/crazyriddler/xbased/releases/download/v1.0/xbased-trailer-1080p60.mp4">Download in 1080p60</a></sub></p>
+<p align="center">
+  <a href="docs/media/xbased-trailer.mp4"><img src="docs/media/xbased-trailer-preview.webp" alt="xbased Modern GUI trailer" width="800"></a><br>
+  <sub>Trailer for this build · <a href="docs/media/xbased-trailer.mp4">Watch the full 47-second video (1080p)</a></sub>
+</p>
 <!-- /trailer -->
 
 ---
@@ -78,6 +80,16 @@ What this build adds on top of upstream xbased, the big items first.
 - **Insignia setup, memory manager and xemu import.** Online play, saves with their icons, and xemu's saves brought
   across.
 
+**New in the 1.3.6 builds**
+- **Your whole games folder.** The library lists disc images, compressed `.cci` images (including two-part sets) and
+  extracted game folders with a `default.xbe`. A folder game is turned into a cached disc image the first time you
+  play it.
+- **Add to Steam.** A game's settings screen adds it to Steam as a non-Steam game with its box art, the way RPCS3 does.
+- **Halo and Halo 2 at 60 fps** by default, and Project Gotham Racing 1 and 2 at 60 fps.
+- **Skip a cutscene** by holding F4 (or Back on a controller).
+- **Autofix** no longer restarts a game that is installing itself to the hard disk.
+- **Compatibility list.** 739 games were boot-tested in all three formats: see [Compatibility](#compatibility).
+
 **Day to day**
 - **Fast start-up.** The dashboard appears at once even with a big library and many texture dumps.
 - **Updates inside the app.** A new release is offered as xbased starts and installs itself.
@@ -87,8 +99,8 @@ What this build adds on top of upstream xbased, the big items first.
 
 | Platform | File | |
 |---|---|---|
-| **Windows** 10/11 (x64) | `xbased-modern-gui-1.0.76.46-windows-x64.zip` | Unzip anywhere and run `xbased.exe`. Portable: everything stays in its folder. |
-| **Linux** (x86-64) | `xbased-1.0.76.46-x86_64.AppImage` | `chmod +x` it and run it. Needs a Vulkan driver and glibc 2.38 or newer (Ubuntu 24.04, Fedora 39, Debian 13). |
+| **Windows** 10/11 (x64) | `xbased-modern-gui-1.3.6.19-windows-x64.zip` | Unzip anywhere and run `xbased.exe`. Portable: everything stays in its folder. |
+| **Linux** (x86-64) | `xbased-1.0.76.46-x86_64.AppImage` (older release, [v1.0.76.46](https://github.com/Prodigy488/xbased-modern-gui/releases/tag/v1.0.76.46)) | `chmod +x` it and run it. Needs a Vulkan driver and glibc 2.38 or newer (Ubuntu 24.04, Fedora 39, Debian 13). |
 
 Get it from **[Releases](https://github.com/Prodigy488/xbased-modern-gui/releases/latest)**.
 The Linux AppImage starts, but it has not been run with a GPU or sound on Linux (it was
@@ -256,7 +268,7 @@ xbased doesn't include any copyrighted Xbox software.
 
 ![xbased compatibility](docs/media/compat-summary.svg)
 
-739 games were tested in all three formats xbased reads: **CCI**, **XISO** and **XBE** (extracted game folders). Each was booted for about 30 seconds with a few button presses, so this is a smoke test, not a playthrough. See the [full compatibility list](COMPATIBILITY.md) for every game.
+739 games were tested in all three formats xbased reads: **CCI**, **XISO** and **XBE** (extracted game folders). Each was booted for about 30 seconds with a few button presses, so this is a smoke test, not a playthrough. **[Search the full compatibility list](https://prodigy488.github.io/xbased-modern-gui/compatibility.html)**, or read it as a [plain page](COMPATIBILITY.md).
 
 ## Reporting a problem
 

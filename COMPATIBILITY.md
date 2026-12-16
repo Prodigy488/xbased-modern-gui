@@ -2,6 +2,8 @@
 
 ![summary](docs/media/compat-summary.svg)
 
+**[Search this list as a web page](https://prodigy488.github.io/xbased-modern-gui/compatibility.html)** (filter by name, result or format).
+
 ## How it was tested
 
 - **739 games**, in the three forms xbased reads from a games folder: **CCI** (compressed XISO, 536), **XISO** (`.iso`, 12), and **XBE** (an extracted game folder with a `default.xbe`, 191; xbased builds an XISO image of the folder first, and the test boots that).
