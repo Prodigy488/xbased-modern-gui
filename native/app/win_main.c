@@ -30,6 +30,7 @@
 
 #include "native/app/app.h"
 #include "native/app/version.h"
+#include "native/app/soundtrack.h"
 #include "native/app/ui/autofix.h"
 #include "native/app/ui/compat_scan.h"
 #include "native/app/ui/config.h"
@@ -1975,6 +1976,7 @@ int main(int argc, char *argv[])
         snprintf(hdd, sizeof(hdd), "%shdd", g_data_dir);
     }
     make_hdd(hdd);
+    st_import(g_data_dir, hdd);
     if (g_title_id) {
         /* downloaded content and title updates copied in by hand: signed for this console */
         const int resigned = xi_resign_downloads(hdd, g_title_id);

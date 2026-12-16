@@ -23,7 +23,7 @@ static int g_aspect = NC_ASPECT_AUTO;
 static bool g_widescreen;
 static int g_overscan;          /* percent: > 0 the edges cut off, < 0 a border */
 static bool g_fxaa, g_smaa, g_interp, g_integer;
-static int g_vidfx = 2;        /* 0 off, 1 light, 2 medium, 3 strong: the movie (FMV) cleanup */
+static int g_vidfx = 1;        /* 0 off, 1 light, 2 medium, 3 strong: the movie (FMV) cleanup */
 static int g_sharpen;           /* 0 off, 1 to 3: sharpening when no upscaler does it */
 static int g_upscale = NC_UPSCALE_BILINEAR;
 static int g_nis_sharp = 50;

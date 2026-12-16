@@ -1,3 +1,8 @@
+## 1.3.6.34 (Modern GUI fork)
+
+- Custom soundtracks: put one folder of music per soundtrack in a `soundtracks` folder beside xbased (mp3, flac, ogg, wav, m4a, aac, opus, wma). At launch xbased builds the dashboard's soundtrack store (`TDATA/fffe0000/music` with an `ST.DB`) for the games, and again only when the folders change. Songs become WMA v2 at 128 kbit/s as the Xbox's own ripper makes them (needs `ffmpeg.exe` beside xbased or on the PATH); a .wma that is already WMA v2 is copied as it is. `tools/soundtrack.py` does the same by hand. Not yet checked in a game's soundtrack menu.
+- Movies (FMV): the cleanup is light by default. At the medium level it smeared dark detail into streaks (Return of the King's Orthanc shot); the Settings choice is still there for those who prefer more.
+
 ## 1.3.6.33 (Modern GUI fork)
 
 - Serious Sam: no longer crashes at boot. The game reserves a stream's buffer as no-access memory and commits and fills it from its own exception handler when the first read touches it. A read of unmapped memory now goes to the title's exception handlers as an access violation (as the Xbox kernel does) when the title has no page-fault handler of its own, instead of ending the game. Checked from boot through the menus into the first level's opening cutscene; other games not re-tested.
