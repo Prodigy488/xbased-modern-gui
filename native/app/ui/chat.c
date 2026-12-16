@@ -849,10 +849,19 @@ void scr_chat(void)
     if (never && state == ST_IDLE) {
         add_line(K_SYS, NULL, "This is a public IRC chat room (%s on %s). Anyone can read what you write.", chan_copy, C.server);
         add_line(K_SYS, NULL, "Connecting shows your IP address to the room and the server's staff.");
-        add_line(K_SYS, NULL, "Press Enter to connect, Esc to go back. Your name: %s (/nick to change it).", nick);
+        const char *ac = cfg_get(&D.global, "chat.autoconnect");
+        const bool autoc = !(ac && (ac[0] == '0' || !strcmp(ac, "off") || !strcmp(ac, "no")));
+        if (autoc) {
+            add_line(K_SYS, NULL, "Your name: %s (/nick to change it). Esc goes back; /quit leaves. chat.autoconnect=0 in xbased.ini turns off connecting on open.", nick);
+        } else {
+            add_line(K_SYS, NULL, "Press Enter to connect, Esc to go back. Your name: %s (/nick to change it).", nick);
+        }
         lock();
         C.started = true;
         unlock();
+        if (autoc) {
+            connect_now();
+        }
     }
 
     /* the line being typed */

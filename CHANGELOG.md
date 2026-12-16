@@ -1,3 +1,7 @@
+## 1.3.6.27 (Modern GUI fork)
+
+- Chat connects as soon as you open it, with no Enter first. The screen still says at the top that connecting shows your IP address to the room and the server. Set chat.autoconnect=0 in xbased.ini to go back to connecting only when you press Enter. /nick and /join changes made in the room are kept as before.
+
 ## 1.3.6.26 (Modern GUI fork)
 
 - New Chat item on the home screen (a tab in the Tabs style): a public IRC room inside the app. It talks to irc.libera.chat over TLS (Windows' own TLS, the server's certificate and name checked) and joins #xbased. Nothing connects until you press Enter on the Chat screen, which says first that connecting shows your IP address to the room and the server. Type to talk; /nick name, /join #room, /me action, /quit, /help. Enter on an empty line connects again; PgUp/PgDn or the wheel scroll back. Your name and room are kept in xbased.ini (chat.nick, chat.channel; chat.server to use another server on TLS port 6697). Text from the network is cleaned before it is drawn. Needs a keyboard. On systems without Windows' TLS the screen says chat is not available.
