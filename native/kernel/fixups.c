@@ -424,6 +424,16 @@ static uint32_t fence_stub(NcKernel *k, uint32_t va)
 
 void nc_kernel_gpu_spin(NcKernel *k, NcFrame *f)
 {
+    {
+        /* debug (NC_DUMP_THREADS): what the stuck fence wait is waiting for */
+        static unsigned n;
+        if (getenv("NC_DUMP_THREADS") && (++n % 400000) == 1) {
+            const uint32_t edx = nc_frame_gpr(f, NC_EDX);
+            nc_log("xbased-native", "fence wait #%u: eax %08x esi %08x edi %08x edx %08x [edx] %08x", n,
+                   nc_frame_gpr(f, NC_EAX), nc_frame_gpr(f, NC_ESI), nc_frame_gpr(f, NC_EDI), edx,
+                   nc_vm_phys(k->vm, edx) != UINT32_MAX ? nc_vm_rd32(k->vm, edx) : 0);
+        }
+    }
     nc_frame_set_eip(f, nc_frame_eip(f) + 4); /* past the int: the stub reads the fence again */
     NcThread *cur = k->current;
     for (unsigned i = 0; i < k->threads_hi; i++) {

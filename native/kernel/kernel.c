@@ -798,6 +798,10 @@ static void stats_tick(NcKernel *k)
     }
     const double s = (double)(now - last_ns) / 1e9;
     last_ns = now;
+    if (getenv("NC_DUMP_THREADS")) {
+        /* debug: every guest thread with each stats line (where a game that looks hung is) */
+        nc_kernel_dump_threads(k, -1);
+    }
     peek(k);
     char top[400], isr[256];
     int n = 0, m = 0;
