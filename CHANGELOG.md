@@ -1,3 +1,7 @@
+## 1.3.6.30 (Modern GUI fork)
+
+- The two debug logs from 1.3.6.29 are now each game's own setting, in its Game settings menu: "Debug: log indirect calls and jumps (logs/itrace)" and "Debug: log the game's debug output (logs/xdk)". Both are off unless a game is set to log (they grow fast), and they are saved in that game's ini as itrace=1 and xdklog=1. A game's row steps on, off and back to the global setting; a line in xbased.ini sets it for every game. The debug.xbased.env way (NC_ITRACE, NC_XDKLOG) still works.
+
 ## 1.3.6.29 (Modern GUI fork)
 
 - Two new debug logs, each in a folder of its own in logs/ beside xbased.log, named like the game logs (date, time, the disc's name; the 20 newest of each kept). Both are off unless set, in the game's ini or xbased.ini as debug.xbased.env=NC_ITRACE=1;NC_XDKLOG=1 (or either one).

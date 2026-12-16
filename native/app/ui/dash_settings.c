@@ -585,6 +585,9 @@ void scr_game_settings(void)
         snprintf(def, sizeof(def), "%d", gv ? atoi(gv) : nc_io_title_device_mode(D.cur->g.title_id, D.cur->g.title));
         opt_choice(&l, S_DISC_SPEED, "devtime", dv, dn, 3, def);
     }
+    /* debug logs, each in a folder of its own in logs/: off unless this game is set to log them (they grow fast) */
+    opt_bool(&l, S_LOG_ITRACE, "itrace", false, false);
+    opt_bool(&l, S_LOG_XDK, "xdklog", false, false);
     if (list_row(&l, T(S_RESET_GAME), NULL, NULL)) {
         dash_ask(T(S_RESET_GAME), reset_game);
     }

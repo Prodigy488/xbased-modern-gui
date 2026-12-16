@@ -98,6 +98,21 @@ bool nc_option(NcOptions *o, const char *arg)
         (void)v;                                /* asynchronous shaders: none (1.0.74), an old line ignored */
     } else if ((v = value(arg, "prebuild="))) {
         o->prebuild = atoi(v) != 0;
+    } else if ((v = value(arg, "itrace="))) {
+        /* debug: the indirect calls and jumps of the translated code (logs/itrace/, on a fault); the
+         * game's own setting, a line of its ini (the game's menu) */
+        if (atoi(v)) {
+            setenv("NC_ITRACE", "1", 1);
+        } else {
+            unsetenv("NC_ITRACE");
+        }
+    } else if ((v = value(arg, "xdklog="))) {
+        /* debug: the title's own debug output to logs/xdk/ */
+        if (atoi(v)) {
+            setenv("NC_XDKLOG", "1", 1);
+        } else {
+            unsetenv("NC_XDKLOG");
+        }
     } else if ((v = value(arg, "devtime="))) {
         nc_io_set_device_time(atoi(v));         /* console timing (native/kernel/io.c): 0, 1, 2 */
     } else if ((v = value(arg, "pads="))) {
