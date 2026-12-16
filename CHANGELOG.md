@@ -1,3 +1,9 @@
+## 1.3.6.23 (Modern GUI fork)
+
+- Half-LifeX starts a new game again when its folder is just called "Half-LifeX". The 128 MB of memory it needs was
+  only given to games with "128MB" in the name, so a plain "Half-LifeX" ran out of memory at New Game and quit to
+  the dashboard. Both names get 128 MB now (unless you set the memory yourself).
+
 ## 1.3.6.22 (Modern GUI fork)
 
 - Half-LifeX 128MB now plays on past the tram ride. The game wipes its old saves when a new game starts, and the

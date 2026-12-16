@@ -263,8 +263,8 @@ static void game_options(const char *disc)
         }
         add_arg(a);
     }
-    if (disc && SDL_strcasestr(disc, "128MB") && !opt_value("ram")) {
-        /* a build made for 128 MB of memory (Half-LifeX 128MB): a debug kit's memory, as the name says */
+    if (disc && (SDL_strcasestr(disc, "128MB") || SDL_strcasestr(disc, "Half-LifeX")) && !opt_value("ram")) {
+        /* a build made for 128 MB of memory (Half-LifeX, with or without 128MB in its name: it quits at New Game on 64 MB): a debug kit's memory, as the name says */
         add_arg("ram=128");
     }
     for (int i = 0; i < ncmd; i++) {
