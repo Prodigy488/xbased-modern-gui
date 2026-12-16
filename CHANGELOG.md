@@ -1,3 +1,7 @@
+## 1.3.6.28 (Modern GUI fork)
+
+- Chat keeps history. The room's messages that xbased saw are saved to chat_history.txt in the data folder, and the newest 100 for the room are shown, dimmed, above a line that says where they end, when you open Chat. The file keeps its newest 400 lines. Only what xbased saw is there: IRC servers send nothing from before you joined. chat.history=0 in xbased.ini turns saving and showing off; deleting the file clears it.
+
 ## 1.3.6.27 (Modern GUI fork)
 
 - Chat connects as soon as you open it, with no Enter first. The screen still says at the top that connecting shows your IP address to the room and the server. Set chat.autoconnect=0 in xbased.ini to go back to connecting only when you press Enter. /nick and /join changes made in the room are kept as before.

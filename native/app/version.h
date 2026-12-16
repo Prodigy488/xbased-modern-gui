@@ -6,6 +6,6 @@
 #ifndef NC_APP_VERSION_H
 #define NC_APP_VERSION_H
 
-#define XBASED_VERSION "1.3.6.27"
+#define XBASED_VERSION "1.3.6.28"
 
 #endif

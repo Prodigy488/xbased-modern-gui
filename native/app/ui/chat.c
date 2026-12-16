@@ -34,6 +34,7 @@ typedef struct {
     char nick[40];
     time_t t;
     uint8_t kind;
+    uint8_t old;                    /* kept from an earlier visit (drawn dimmer) */
 } ChatLine;
 
 static struct {
@@ -124,6 +125,40 @@ static void clean(char *dst, size_t n, const char *src)
     dst[o] = 0;
 }
 
+/* History: the room's messages this app has seen are kept in chat_history.txt (in the data folder), one
+ * per line: time, kind, room, name, text. The newest are read back when Chat is first opened, under a line
+ * saying where they end. chat.history=0 in xbased.ini stops both. Only what this app saw is there: the
+ * server sends nothing from before you joined. */
+#define HIST_SHOW 100
+#define HIST_KEEP 400
+
+static bool hist_on(void)
+{
+    const char *v = cfg_get(&D.global, "chat.history");
+    return !(v && (v[0] == '0' || !strcmp(v, "off") || !strcmp(v, "no")));
+}
+
+static void hist_path(char *out, size_t n)
+{
+    snprintf(out, n, "%schat_history.txt", cfg_data_dir());
+}
+
+/* Called with the lock held, from add_line, for a message in the room being talked in. */
+static void hist_append(const ChatLine *l, const char *chan)
+{
+    if (!hist_on()) {
+        return;
+    }
+    char p[600];
+    hist_path(p, sizeof(p));
+    FILE *f = fopen(p, "ab");
+    if (!f) {
+        return;
+    }
+    fprintf(f, "%lld\t%d\t%s\t%s\t%s\n", (long long)l->t, (int)l->kind, chan, l->nick, l->text);
+    fclose(f);
+}
+
 static void add_line(int kind, const char *nick, const char *fmt, ...)
 {
     char raw[LINE_LEN];
@@ -143,10 +178,110 @@ static void add_line(int kind, const char *nick, const char *fmt, ...)
     clean(l->nick, sizeof(l->nick), nick ? nick : "");
     l->kind = (uint8_t)kind;
     l->t = time(NULL);
+    l->old = 0;
+    if (kind == K_MSG || kind == K_ACTION || kind == K_OWN) {
+        hist_append(l, C.chan);
+    }
     if (C.scroll > 0) {
         C.scroll++;     /* reading back: the view stays where it is */
     }
     unlock();
+}
+
+/* The newest earlier messages of this room into the ring, then a line that says they are earlier ones. */
+static void hist_load(void)
+{
+    if (!hist_on()) {
+        return;
+    }
+    char p[600];
+    hist_path(p, sizeof(p));
+    FILE *f = fopen(p, "rb");
+    if (!f) {
+        return;
+    }
+    static char keep[HIST_SHOW][LINE_LEN + 160];
+    int n = 0, total = 0;
+    long read_lines = 0;
+    char buf[LINE_LEN + 160];
+    char chan[64];
+    lock();
+    snprintf(chan, sizeof(chan), "%s", C.chan);
+    unlock();
+    /* the file keeps its newest HIST_KEEP lines; the room's last HIST_SHOW are shown */
+    static char all[HIST_KEEP][LINE_LEN + 160];
+    while (fgets(buf, sizeof(buf), f)) {
+        size_t len = strlen(buf);
+        while (len && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) {
+            buf[--len] = 0;
+        }
+        if (!len) {
+            continue;
+        }
+        read_lines++;
+        if (total < HIST_KEEP) {
+            snprintf(all[total++], sizeof(all[0]), "%s", buf);
+        } else {
+            memmove(all[0], all[1], sizeof(all[0]) * (HIST_KEEP - 1));
+            snprintf(all[HIST_KEEP - 1], sizeof(all[0]), "%s", buf);
+        }
+    }
+    fclose(f);
+    if (read_lines > HIST_KEEP) {       /* the file only grows: cut it back to its newest lines */
+        FILE *w = fopen(p, "wb");
+        if (w) {
+            for (int i = 0; i < total; i++) {
+                fprintf(w, "%s\n", all[i]);
+            }
+            fclose(w);
+        }
+    }
+    for (int i = 0; i < total; i++) {
+        long long t = 0;
+        int kind = 0, off = 0;
+        char room[64] = "";
+        if (sscanf(all[i], "%lld\t%d\t%63[^\t]\t%n", &t, &kind, room, &off) < 3 || !off || strcmp(room, chan)) {
+            continue;
+        }
+        if (kind != K_MSG && kind != K_ACTION && kind != K_OWN) {
+            continue;
+        }
+        if (n < HIST_SHOW) {
+            snprintf(keep[n++], sizeof(keep[0]), "%s", all[i]);
+        } else {
+            memmove(keep[0], keep[1], sizeof(keep[0]) * (HIST_SHOW - 1));
+            snprintf(keep[HIST_SHOW - 1], sizeof(keep[0]), "%s", all[i]);
+        }
+    }
+    if (!n) {
+        return;
+    }
+    lock();
+    for (int i = 0; i < n; i++) {
+        long long t = 0;
+        int kind = 0, off = 0;
+        char room[64] = "";
+        sscanf(keep[i], "%lld\t%d\t%63[^\t]\t%n", &t, &kind, room, &off);
+        char *nk = keep[i] + off, *tx = strchr(nk, '\t');
+        if (!tx) {
+            continue;
+        }
+        *tx++ = 0;
+        const int slot = (C.first + C.count) % MAX_LINES;
+        ChatLine *l = &C.lines[slot];
+        if (C.count < MAX_LINES) {
+            C.count++;
+        } else {
+            C.first = (C.first + 1) % MAX_LINES;
+        }
+        clean(l->text, sizeof(l->text), tx);
+        clean(l->nick, sizeof(l->nick), nk);
+        l->kind = (uint8_t)kind;
+        l->t = (time_t)t;
+        l->old = 1;
+    }
+    unlock();
+    add_line(K_SYS, NULL, "---- the messages above are from earlier visits; nothing from before you joined is available ----");
 }
 
 static bool valid_nick(const char *n)
@@ -813,7 +948,7 @@ void scr_chat(void)
             ui_text(x0, y, ts, 16, UI_FONT_REGULAR, ui_alpha(UI_GREY, 0.7f), UI_ALIGN_LEFT);
         }
         float tx = x0 + ts_w + (row->seg ? 24.0f : 0.0f);
-        UiColor body = UI_WHITE;
+        UiColor body = l->old ? ui_alpha(UI_WHITE, 0.55f) : UI_WHITE;
         if (row->seg == 0) {
             if (l->kind == K_MSG || l->kind == K_OWN || l->kind == K_ACTION) {
                 char head[80];
@@ -822,7 +957,10 @@ void scr_chat(void)
                 } else {
                     snprintf(head, sizeof(head), "<%s> ", l->nick);
                 }
-                const UiColor nc = l->kind == K_OWN ? UI_GREEN_HI : nick_color(l->nick);
+                UiColor nc = l->kind == K_OWN ? UI_GREEN_HI : nick_color(l->nick);
+                if (l->old) {
+                    nc = ui_alpha(nc, 0.6f);
+                }
                 ui_text(tx, y, head, size, UI_FONT_BOLD, nc, UI_ALIGN_LEFT);
                 tx += ui_text_width(head, size, UI_FONT_BOLD);
             }
@@ -832,7 +970,7 @@ void scr_chat(void)
         } else if (l->kind == K_ERR) {
             body = UI_RED;
         } else if (l->kind == K_ACTION) {
-            body = nick_color(l->nick);
+            body = l->old ? ui_alpha(nick_color(l->nick), 0.6f) : nick_color(l->nick);
         }
         ui_text(tx, y, piece, size, UI_FONT_REGULAR, body, UI_ALIGN_LEFT);
     }
@@ -847,6 +985,7 @@ void scr_chat(void)
     const bool never = !C.started && C.count == 0;
     unlock();
     if (never && state == ST_IDLE) {
+        hist_load();
         add_line(K_SYS, NULL, "This is a public IRC chat room (%s on %s). Anyone can read what you write.", chan_copy, C.server);
         add_line(K_SYS, NULL, "Connecting shows your IP address to the room and the server's staff.");
         const char *ac = cfg_get(&D.global, "chat.autoconnect");
