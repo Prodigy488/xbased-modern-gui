@@ -1,3 +1,7 @@
+## 1.3.6.33 (Modern GUI fork)
+
+- Serious Sam: no longer crashes at boot. The game reserves a stream's buffer as no-access memory and commits and fills it from its own exception handler when the first read touches it. A read of unmapped memory now goes to the title's exception handlers as an access violation (as the Xbox kernel does) when the title has no page-fault handler of its own, instead of ending the game. Checked from boot through the menus into the first level's opening cutscene; other games not re-tested.
+
 ## 1.3.6.32 (Modern GUI fork)
 
 - Kung Fu Chaos: in a level the picture is no longer squeezed into the top half of the screen. The game draws each frame into the upper half of its buffers; the whole buffer, with its unused half, was being shown. Checked in a level (from a save state) and in the intro movies.

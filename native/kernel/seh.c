@@ -290,6 +290,44 @@ static uint64_t RtlRaiseException(NcKernel *k, NcFrame *f, const uint32_t *a)
     return 0;
 }
 
+/* A guest access to memory nothing maps, with no page-fault handler of the
+ * title's own: the kernel's trap dispatches STATUS_ACCESS_VIOLATION to the
+ * thread's handlers (KiDispatchException), as on the Xbox. Serious Sam
+ * reserves each stream's buffer PAGE_NOACCESS and takes its first read of a
+ * page as the cue to commit and fill it. False when it can't be dispatched. */
+bool nc_seh_fault(NcKernel *k, NcFrame *f, uint32_t va, bool write)
+{
+    NcThread *t = k->current;
+    const uint32_t esp = nc_frame_gpr(f, NC_ESP);
+    if (!t || nc_vm_phys(k->vm, esp - LV_SIZE - 64) == UINT32_MAX) {
+        return false;
+    }
+    const uint32_t chain = chain_head(k), base = rd(k, k->kpcr_va + 4), limit = rd(k, k->kpcr_va + 8);
+    if (chain == CHAIN_END || (chain & 3) || chain < limit || chain + 8 > base) {
+        return false;
+    }
+    NcSeh *l = push_level(k, f, t, esp - 64);
+    if (!l) {
+        return false;
+    }
+    const uint32_t eip = nc_frame_eip(f);
+    l->rec = l->base + LV_REC;
+    memset(nc_vm_host(k->vm, l->rec), 0, ER_SIZE);
+    wr(k, l->rec + ER_CODE, 0xC0000005u);
+    wr(k, l->rec + ER_ADDRESS, eip);
+    wr(k, l->rec + ER_NPARAMS, 2);
+    wr(k, l->rec + ER_INFO, write ? 1u : 0u);
+    wr(k, l->rec + ER_INFO + 4, va);
+    capture(k, f, l->ctx, eip, esp);
+    l->reg = chain;
+    static unsigned s_logged;
+    if (s_logged++ < 16) {
+        nc_log("xbased-native", "seh: t%u access violation at %08x (%s %08x)", t->id, eip, write ? "write" : "read", va);
+    }
+    step(k, f, t);
+    return true;
+}
+
 /* RtlUnwind(TargetFrame, TargetIp, ExceptionRecord, ReturnValue): calls the
  * handlers above TargetFrame to unwind and unlinks them, then returns. */
 static uint64_t RtlUnwind(NcKernel *k, NcFrame *f, const uint32_t *a)

@@ -465,6 +465,7 @@ void nc_kernel_gpu_spin(NcKernel *k, NcFrame *f);
 
 /* seh.c: RtlRaiseException and RtlUnwind, and their stubs. */
 void nc_seh_register(NcKernel *k);
+bool nc_seh_fault(NcKernel *k, NcFrame *f, uint32_t va, bool write);
 void nc_seh_stub(NcKernel *k, NcFrame *f, unsigned ordinal);
 /* After the XBE is loaded: what the kernel exposes about the title. xbe_fd:
  * the XBE's host file when it isn't on the disc (else -1). */
