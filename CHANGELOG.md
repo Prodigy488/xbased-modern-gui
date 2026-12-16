@@ -1,3 +1,7 @@
+## 1.3.6.25 (Modern GUI fork)
+
+- Fatal Frame II: the warm glow and heavy ghosting that covered the picture after walking into the house (and again in the cutscene after the next door) is gone. The game keeps two 320 x 240 bloom buffers stacked in one block of memory; an earlier scene had made a 320 x 480 image over both, and the upper buffer's draws were sent to that taller image, so the stale face in its lower half was blurred into the glow. A taller image no longer stands in for a shorter surface when another surface starts inside its extra rows.
+
 ## 1.3.6.24 (Modern GUI fork)
 
 - No change to how games run. This build adds diagnostics for tracking down crashes (NC_DUMP_THREADS, NC_DUMP_CODE,

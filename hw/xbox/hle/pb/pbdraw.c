@@ -693,6 +693,23 @@ static PbObj *evict_slot(void)
     return best;
 }
 
+/* Whether another surface starts inside the rows of o below its first h: a taller object is no
+ * view of a shorter surface then, its extra rows are that surface's memory. Fatal Frame II keeps
+ * its two bloom buffers 320 x 240 stacked in one block; a 320 x 480 object an earlier scene made
+ * over both (a face, in its lower half) stood in for the upper one, and the glow it blurred out
+ * of the lower half's stale face stayed over the picture. */
+static bool rows_hold_other(const PbObj *o, uint32_t h)
+{
+    const uint32_t from = o->d.pa + o->d.pitch * h, to = o->d.pa + o->d.pitch * o->d.h;
+    for (unsigned j = 0; j < g_pd.nobjs; j++) {
+        const HleSurfDesc *e = &g_pd.objs[j].d;
+        if (&g_pd.objs[j] != o && e->pitch && e->pa >= from && e->pa < to) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* The object for a surface (memory, format, pitch, size), made the first
  * time; 0 if none can be. A linear surface's height is only what its clip
  * reaches (the NV2A has none): a view of the top rows of one already made,
@@ -716,7 +733,8 @@ static uint32_t object(uint32_t pa, uint32_t xfmt, uint32_t pitch, uint32_t w, u
             return g_pd.objs[i].id;
         }
         const uint64_t area = (uint64_t)d->w * d->h;
-        if (pitch && d->w == w && d->h >= h && area > best_area) {
+        if (pitch && d->w == w && d->h >= h && area > best_area &&
+            !rows_hold_other(&g_pd.objs[i], h)) {
             best = g_pd.objs[i].id;
             best_area = area;
         }
