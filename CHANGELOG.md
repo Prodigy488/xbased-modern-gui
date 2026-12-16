@@ -1,3 +1,10 @@
+## 1.3.6.24 (Modern GUI fork)
+
+- No change to how games run. This build adds diagnostics for tracking down crashes (NC_DUMP_THREADS, NC_DUMP_CODE,
+  NC_WATCH_MM environment switches, and a log line for host faults outside translated code). Known games that still
+  fail: Finding Nemo, Rainbow Six Lockdown / Critical Hour, Serious Sam, The Sims 2, Land of the Dead, Midway
+  Arcade Treasures 3, Pulse Racer, Scooby-Doo, Hitman 2, Ed Edd n Eddy, Crash Tag Team Racing, Trivial Pursuit.
+
 ## 1.3.6.23 (Modern GUI fork)
 
 - Half-LifeX starts a new game again when its folder is just called "Half-LifeX". The 128 MB of memory it needs was
