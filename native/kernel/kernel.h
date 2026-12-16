@@ -643,6 +643,7 @@ const char *nc_io_hdd_root(void);
 bool nc_io_host_file(const char *xbox_path, char *out, size_t n);
 /* \??\D:, the directory the title was launched from (its XBE's). */
 void nc_io_set_launch_dir(const char *dir);
+void nc_io_set_overlay_key(const char *key);
 /* Whether the disc has language folders, English's among them, and none for
  * XC_LANGUAGE lang next to it (Fable's Data\lang\English without Spanish). */
 bool nc_io_disc_lacks_language(const struct NcDisc *disc, int lang);

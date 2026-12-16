@@ -407,6 +407,22 @@ static int device_of(const char *path, const char **rel)
 
 static int host_path(int part, const char *rel, char *out, size_t cap);
 
+/* A game that came from an extracted folder runs from a disc image built out of it, and the image is read only.
+ * Many such games (homebrew ports above all) write beside their files: a settings file, a save, a temporary
+ * file. Those writes go to <hdd>/dvd-overlay/<key>/ as "partition" OVERLAY_PART, and an open of a file that is
+ * there reads that one instead of the disc's. */
+#define OVERLAY_PART 9
+static char g_ov_key[160];
+void nc_io_set_overlay_key(const char *key)
+{
+    snprintf(g_ov_key, sizeof(g_ov_key), "%s", key ? key : "");
+    for (char *c = g_ov_key; *c; c++) {
+        if (!isalnum((unsigned char)*c) && *c != '-' && *c != '_' && *c != '.' && *c != ' ') {
+            *c = '_';
+        }
+    }
+}
+
 bool nc_io_host_file(const char *xbox_path, char *out, size_t n)
 {
     char path[512];
@@ -509,7 +525,8 @@ static void name_from_host(const char *h, char *g, size_t cap)
  * missing. */
 static int host_path(int part, const char *rel, char *out, size_t cap)
 {
-    size_t len = (size_t)snprintf(out, cap, "%s/Partition%d", g_hdd_root, part);
+    size_t len = part == OVERLAY_PART ? (size_t)snprintf(out, cap, "%s/dvd-overlay/%s", g_hdd_root, g_ov_key)
+                                      : (size_t)snprintf(out, cap, "%s/Partition%d", g_hdd_root, part);
     mkdirs(out);
     char tmp[512];
     snprintf(tmp, sizeof(tmp), "%s", rel);
@@ -1507,7 +1524,7 @@ static uint32_t do_open(NcKernel *k, uint32_t access, uint32_t share, uint32_t a
         }
     }
     const char *rel;
-    const int dev = device_of(path, &rel);
+    int dev = device_of(path, &rel);
     *info = 5; /* FILE_DOES_NOT_EXIST */
     NcFile *nf = NULL;
 
@@ -1523,6 +1540,35 @@ static uint32_t do_open(NcKernel *k, uint32_t access, uint32_t share, uint32_t a
                             (at == 7 && !strncasecmp(path, "\\Device", 7));
         nc_log("xbased-native-io", "open %s: unknown device (a missing %s)", path, in_dir ? "name" : "path");
         return in_dir ? STATUS_OBJECT_NAME_NOT_FOUND : STATUS_OBJECT_PATH_NOT_FOUND;
+    }
+    if (dev == -1 && g_ov_key[0] && *rel) {
+        /* a write to the disc of a folder game, or a file it wrote before: the overlay's */
+        char oh[512];
+        const int ex = host_path(OVERLAY_PART, rel, oh, sizeof(oh));
+        struct stat ost;
+        const bool wr = (disposition != FILE_OPEN && disposition != FILE_OPEN_IF) || (access & ACCESS_WRITES);
+        if (ex == 1 && stat(oh, &ost) == 0 && S_ISREG(ost.st_mode)) {
+            dev = OVERLAY_PART;
+        } else if (wr) {
+            /* its folders, as the disc has them, made in the overlay */
+            char tmp[512];
+            snprintf(tmp, sizeof(tmp), "%s", rel);
+            char *last = strrchr(tmp, '\\');
+            if (last && last != tmp) {
+                *last = 0;
+                char base[512], full[1024];
+                host_path(OVERLAY_PART, "", base, sizeof(base));
+                char *save = NULL;
+                snprintf(full, sizeof(full), "%s", base);
+                for (char *tok = strtok_r(tmp, "\\", &save); tok; tok = strtok_r(NULL, "\\", &save)) {
+                    char enc[512];
+                    name_to_host(tok, enc, sizeof(enc));
+                    snprintf(full + strlen(full), sizeof(full) - strlen(full), "/%s", enc);
+                    mkdir(full, 0775);
+                }
+            }
+            dev = OVERLAY_PART;
+        }
     }
     if (dev == -1) {
         if (k->disc->fd < 0 && !k->disc->ov) {

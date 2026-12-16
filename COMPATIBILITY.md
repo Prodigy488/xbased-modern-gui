@@ -17,35 +17,37 @@
 | | Status | Meaning |
 |---|---|---|
 | 🟢 | Boots and runs | Running, with a picture (697) |
-| 🟡 | Black screen | Running, but the picture was still black after 80 seconds (2) |
-| 🟠 | Exits | The game ended on its own, or returned to the dashboard (7) |
-| 🔴 | Crashes | The emulator stopped with an access violation (10) |
+| 🟡 | Black screen in the test | Running, but the picture was still black after 80 seconds (2) |
+| 🟠 | Exited in the test | The game ended on its own, or returned to the dashboard (7) |
+| 🔴 | Crashed in the test | The emulator stopped with an access violation (10) |
 
 FPS is the average of the last readings; 60 is NTSC games, 50 is PAL games, 30 is a game that runs at 30 on a real Xbox.
 
-## Games that need attention
+## Games that failed the automated test
+
+These did not pass the test. **Some of them are reported to work fine when played by hand**: the test only presses a few keys, and it can end a game that is waiting for something else. Treat this list as "needs a look", not "does not work".
 
 | Game | Format | Status | FPS |
 |---|---|---|---|
-| Crash Tag Team Racing | CCI | 🟡 Black screen | 50 |
-| DiabloX | XBE folder | 🟠 Exits | 60 |
-| Doom Legacy | XBE folder | 🔴 Crashes | 60 |
-| Ed, Edd n Eddy: The MIS-EDventures | CCI | 🟠 Exits | 60 |
-| Finding Nemo | CCI | 🔴 Crashes | 60 |
-| Hitman2: Silent Assassin | CCI | 🟠 Exits | 60 |
-| Land of the Dead | CCI | 🔴 Crashes | 50 |
-| Midway Arcade Treasures 3 | CCI | 🔴 Crashes | 50 |
-| Out of This World X | XBE folder | 🟠 Exits | 12 |
-| Pulse Racer | CCI | 🔴 Crashes | 60 |
-| Quake III Arena | XBE folder | 🔴 Crashes | 55 |
-| Rainbow Six - Critical Hour | XBE folder | 🔴 Crashes | 30 |
-| Rainbow Six - Lockdown | XBE folder | 🔴 Crashes | 30 |
-| Scooby-Doo!™ Mystery Mayhem | CCI | 🔴 Crashes | 8 |
-| Serious Sam | CCI | 🔴 Crashes | 60 |
-| Sonic CD | XBE folder | 🟠 Exits | 60 |
-| The Sims 2 | XBE folder | 🟠 Exits | 36 |
-| Trivial Pursuit Unhinged | XBE folder | 🟡 Black screen | 30 |
-| Wolfenstein 3D | XBE folder | 🟠 Exits | 59 |
+| Crash Tag Team Racing | CCI | 🟡 Black screen in the test | 50 |
+| DiabloX | XBE folder | 🟠 Exited in the test | 60 |
+| Doom Legacy | XBE folder | 🔴 Crashed in the test | 60 |
+| Ed, Edd n Eddy: The MIS-EDventures | CCI | 🟠 Exited in the test | 60 |
+| Finding Nemo | CCI | 🔴 Crashed in the test | 60 |
+| Hitman2: Silent Assassin | CCI | 🟠 Exited in the test | 60 |
+| Land of the Dead | CCI | 🔴 Crashed in the test | 50 |
+| Midway Arcade Treasures 3 | CCI | 🔴 Crashed in the test | 50 |
+| Out of This World X | XBE folder | 🟠 Exited in the test | 12 |
+| Pulse Racer | CCI | 🔴 Crashed in the test | 60 |
+| Quake III Arena | XBE folder | 🔴 Crashed in the test | 55 |
+| Rainbow Six - Critical Hour | XBE folder | 🔴 Crashed in the test | 30 |
+| Rainbow Six - Lockdown | XBE folder | 🔴 Crashed in the test | 30 |
+| Scooby-Doo!™ Mystery Mayhem | CCI | 🔴 Crashed in the test | 8 |
+| Serious Sam | CCI | 🔴 Crashed in the test | 60 |
+| Sonic CD | XBE folder | 🟠 Exited in the test | 60 |
+| The Sims 2 | XBE folder | 🟠 Exited in the test | 36 |
+| Trivial Pursuit Unhinged | XBE folder | 🟡 Black screen in the test | 30 |
+| Wolfenstein 3D | XBE folder | 🟠 Exited in the test | 59 |
 
 ## Every game tested
 
@@ -193,7 +195,7 @@ FPS is the average of the last readings; 60 is NTSC games, 50 is PAL games, 30 i
 | Crash &#x27;n&#x27; Burn | CCI | 🟢 Boots and runs | 60 |
 | Crash Bandicoot: tWoC | CCI | 🟢 Boots and runs | 50 |
 | Crash Nitro Kart | CCI | 🟢 Boots and runs | 50 |
-| Crash Tag Team Racing | CCI | 🟡 Black screen | 50 |
+| Crash Tag Team Racing | CCI | 🟡 Black screen in the test | 50 |
 | Crash Twinsanity | CCI | 🟢 Boots and runs | 60 |
 | CRAZY TAXI 3 High Roller | CCI | 🟢 Boots and runs | 60 |
 | CrimeLife | CCI | 🟢 Boots and runs | 33 |
@@ -226,7 +228,7 @@ FPS is the average of the last readings; 60 is NTSC games, 50 is PAL games, 30 i
 | Destroy All Humans! | CCI | 🟢 Boots and runs | 60 |
 | Destroy All Humans! 2 | CCI | 🟢 Boots and runs | 50 |
 | Deus Ex: Invisible War | CCI | 🟢 Boots and runs | 60 |
-| DiabloX | XBE folder | 🟠 Exits | 60 |
+| DiabloX | XBE folder | 🟠 Exited in the test | 60 |
 | Digimon Rumble Arena 2 | CCI | 🟢 Boots and runs | 60 |
 | DigimonWorld4 | CCI | 🟢 Boots and runs | 60 |
 | Dinotopia: The Sunstone Odyssey | CCI | 🟢 Boots and runs | 50 |
@@ -234,7 +236,7 @@ FPS is the average of the last readings; 60 is NTSC games, 50 is PAL games, 30 i
 | DJFFNY | CCI | 🟢 Boots and runs | 59 |
 | DOOM 3 | CCI | 🟢 Boots and runs | 50 |
 | DOOM 3 RoE | CCI | 🟢 Boots and runs | 50 |
-| Doom Legacy | XBE folder | 🔴 Crashes | 60 |
+| Doom Legacy | XBE folder | 🔴 Crashed in the test | 60 |
 | Dr. Muto | CCI | 🟢 Boots and runs | 60 |
 | Dragon Ball Z Sagas | CCI | 🟢 Boots and runs | 60 |
 | Dragon&#x27;s Lair 3D | CCI | 🟢 Boots and runs | 50 |
@@ -250,7 +252,7 @@ FPS is the average of the last readings; 60 is NTSC games, 50 is PAL games, 30 i
 | EA SPORTS FN 3 | CCI | 🟢 Boots and runs | 60 |
 | EA SPORTS™ RUGBY 2005 | CCI | 🟢 Boots and runs | 60 |
 | Earned In Blood | CCI | 🟢 Boots and runs | 60 |
-| Ed, Edd n Eddy: The MIS-EDventures | CCI | 🟠 Exits | 60 |
+| Ed, Edd n Eddy: The MIS-EDventures | CCI | 🟠 Exited in the test | 60 |
 | Egg Mania | CCI | 🟢 Boots and runs | 60 |
 | Enclave | CCI | 🟢 Boots and runs | 60 |
 | Enter The Matrix | CCI | 🟢 Boots and runs | 50 |
@@ -281,7 +283,7 @@ FPS is the average of the last readings; 60 is NTSC games, 50 is PAL games, 30 i
 | Fight Night 2004 | CCI | 🟢 Boots and runs | 50 |
 | FightClub | CCI | 🟢 Boots and runs | 60 |
 | Final Fight Streetwise | CCI | 🟢 Boots and runs | 60 |
-| Finding Nemo | CCI | 🔴 Crashes | 60 |
+| Finding Nemo | CCI | 🔴 Crashed in the test | 60 |
 | Fireblade | CCI | 🟢 Boots and runs | 50 |
 | FlatOut | CCI | 🟢 Boots and runs | 60 |
 | Ford Mustang | CCI | 🟢 Boots and runs | 50 |
@@ -342,7 +344,7 @@ FPS is the average of the last readings; 60 is NTSC games, 50 is PAL games, 30 i
 | High Rollers Casino | CCI | 🟢 Boots and runs | 60 |
 | Hitman Blood Money | CCI | 🟢 Boots and runs | 60 |
 | Hitman Contracts | CCI | 🟢 Boots and runs | 52 |
-| Hitman2: Silent Assassin | CCI | 🟠 Exits | 60 |
+| Hitman2: Silent Assassin | CCI | 🟠 Exited in the test | 60 |
 | Hoops 2K6 | CCI | 🟢 Boots and runs | 60 |
 | Hoops 2K7 | CCI | 🟢 Boots and runs | 50 |
 | Hot Wheels Stunt Track Challenge | CCI | 🟢 Boots and runs | 40 |
@@ -384,7 +386,7 @@ FPS is the average of the last readings; 60 is NTSC games, 50 is PAL games, 30 i
 | KOTT2 | CCI | 🟢 Boots and runs | 50 |
 | Kung Fu Chaos | CCI | 🟢 Boots and runs | 50 |
 | LA Rush | CCI | 🟢 Boots and runs | 50 |
-| Land of the Dead | CCI | 🔴 Crashes | 50 |
+| Land of the Dead | CCI | 🔴 Crashed in the test | 50 |
 | Legends of Wrestling | CCI | 🟢 Boots and runs | 50 |
 | Legends of Wrestling 2 | CCI | 🟢 Boots and runs | 60 |
 | Lego Star Wars | CCI | 🟢 Boots and runs | 50 |
@@ -426,7 +428,7 @@ FPS is the average of the last readings; 60 is NTSC games, 50 is PAL games, 30 i
 | Midnight Club 2 | CCI | 🟢 Boots and runs | 50 |
 | Midnight Club 3: DUB edition | CCI | 🟢 Boots and runs | 60 |
 | Midtown Madness 3 | CCI | 🟢 Boots and runs | 60 |
-| Midway Arcade Treasures 3 | CCI | 🔴 Crashes | 50 |
+| Midway Arcade Treasures 3 | CCI | 🔴 Crashed in the test | 50 |
 | Mike Tyson Heavyweight Boxing | CCI | 🟢 Boots and runs | 60 |
 | Minority Report | CCI | 🟢 Boots and runs | 60 |
 | MK Deadly Alliance | CCI | 🟢 Boots and runs | 49 |
@@ -488,7 +490,7 @@ FPS is the average of the last readings; 60 is NTSC games, 50 is PAL games, 30 i
 | Operation Flashpoint: Elite | CCI | 🟢 Boots and runs | 50 |
 | OTOGI | CCI | 🟢 Boots and runs | 50 |
 | OTOGI2 | CCI | 🟢 Boots and runs | 50 |
-| Out of This World X | XBE folder | 🟠 Exits | 12 |
+| Out of This World X | XBE folder | 🟠 Exited in the test | 12 |
 | OUTLAW GOLF | CCI | 🟢 Boots and runs | 60 |
 | Outlaw Golf 2 | CCI | 🟢 Boots and runs | 50 |
 | Outlaw Tennis | CCI | 🟢 Boots and runs | 60 |
@@ -523,17 +525,17 @@ FPS is the average of the last readings; 60 is NTSC games, 50 is PAL games, 30 i
 | PsiOps | CCI | 🟢 Boots and runs | 50 |
 | PSO | CCI | 🟢 Boots and runs | 60 |
 | Psychonauts | CCI | 🟢 Boots and runs | 50 |
-| Pulse Racer | CCI | 🔴 Crashes | 60 |
+| Pulse Racer | CCI | 🔴 Crashed in the test | 60 |
 | PUMP IT UP: EXCEED | CCI | 🟢 Boots and runs | 60 |
 | Pure Pinball | CCI | 🟢 Boots and runs | 50 |
 | Quake II | XBE folder | 🟢 Boots and runs | 60 |
-| Quake III Arena | XBE folder | 🔴 Crashes | 55 |
+| Quake III Arena | XBE folder | 🔴 Crashed in the test | 55 |
 | Quantum Redshift | CCI | 🟢 Boots and runs | 50 |
 | Quidditch World Cup | CCI | 🟢 Boots and runs | 50 |
 | R:RACING EVOLUTION | CCI | 🟢 Boots and runs | 60 |
 | Race Driver | CCI | 🟢 Boots and runs | 60 |
-| Rainbow Six - Critical Hour | XBE folder | 🔴 Crashes | 30 |
-| Rainbow Six - Lockdown | XBE folder | 🔴 Crashes | 30 |
+| Rainbow Six - Critical Hour | XBE folder | 🔴 Crashed in the test | 30 |
+| Rainbow Six - Lockdown | XBE folder | 🔴 Crashed in the test | 30 |
 | Rainbow Six 3 | XBE folder | 🟢 Boots and runs | 50 |
 | Rainbow Six 3 - Black Arrow | XBE folder | 🟢 Boots and runs | 49 |
 | RalliSport Challenge | CCI | 🟢 Boots and runs | 50 |
@@ -569,7 +571,7 @@ FPS is the average of the last readings; 60 is NTSC games, 50 is PAL games, 30 i
 | Scaler | CCI | 🟢 Boots and runs | 50 |
 | Scarface | CCI | 🟢 Boots and runs | 29 |
 | Scooby-Doo!: Night of 100 Frights | CCI | 🟢 Boots and runs | 60 |
-| Scooby-Doo!™ Mystery Mayhem | CCI | 🔴 Crashes | 8 |
+| Scooby-Doo!™ Mystery Mayhem | CCI | 🔴 Crashed in the test | 8 |
 | Scooby-Doo!™ Unmasked | CCI | 🟢 Boots and runs | 50 |
 | Scrapland | CCI | 🟢 Boots and runs | 50 |
 | Seablade | CCI | 🟢 Boots and runs | 50 |
@@ -578,7 +580,7 @@ FPS is the average of the last readings; 60 is NTSC games, 50 is PAL games, 30 i
 | Sega Soccer Slam | CCI | 🟢 Boots and runs | 60 |
 | segaGT 2002 | CCI | 🟢 Boots and runs | 60 |
 | segaGTOnline | CCI | 🟢 Boots and runs | 50 |
-| Serious Sam | CCI | 🔴 Crashes | 60 |
+| Serious Sam | CCI | 🔴 Crashed in the test | 60 |
 | Serious Sam 2 | CCI | 🟢 Boots and runs | 60 |
 | Shadow The Hedgehog | CCI | 🟢 Boots and runs | 60 |
 | Shamu&#x27;s Deep Sea Adventures | CCI | 🟢 Boots and runs | 50 |
@@ -600,7 +602,7 @@ FPS is the average of the last readings; 60 is NTSC games, 50 is PAL games, 30 i
 | SNK VS. CAPCOM SVC CHAOS | CCI | 🟢 Boots and runs | 60 |
 | SO:RM | CCI | 🟢 Boots and runs | 50 |
 | Soldier of Fortune II | CCI | 🟢 Boots and runs | 50 |
-| Sonic CD | XBE folder | 🟠 Exits | 60 |
+| Sonic CD | XBE folder | 🟠 Exited in the test | 60 |
 | SONICHEROES | CCI | 🟢 Boots and runs | 55 |
 | SOULCALIBUR2 | XBE folder | 🟢 Boots and runs | 60 |
 | Spartan: Total Warrior | CCI | 🟢 Boots and runs | 60 |
@@ -689,7 +691,7 @@ FPS is the average of the last readings; 60 is NTSC games, 50 is PAL games, 30 i
 | The Red Star | XBE folder | 🟢 Boots and runs | 56 |
 | The Sims | XBE folder | 🟢 Boots and runs | 50 |
 | The Sims - Bustin Out | XBE folder | 🟢 Boots and runs | 56 |
-| The Sims 2 | XBE folder | 🟠 Exits | 36 |
+| The Sims 2 | XBE folder | 🟠 Exited in the test | 36 |
 | The Suffering | XBE folder | 🟢 Boots and runs | 47 |
 | The Suffering - Ties That Bind | XBE folder | 🟢 Boots and runs | 60 |
 | The Thing | XBE folder | 🟢 Boots and runs | 50 |
@@ -722,7 +724,7 @@ FPS is the average of the last readings; 60 is NTSC games, 50 is PAL games, 30 i
 | Toxic Grind | XBE folder | 🟢 Boots and runs | 50 |
 | Transworld Snowboarding | XBE folder | 🟢 Boots and runs | 43 |
 | Transworld Surf | XBE folder | 🟢 Boots and runs | 46 |
-| Trivial Pursuit Unhinged | XBE folder | 🟡 Black screen | 30 |
+| Trivial Pursuit Unhinged | XBE folder | 🟡 Black screen in the test | 30 |
 | True Crime - New York City | XBE folder | 🟢 Boots and runs | 30 |
 | True Crime - Streets of LA | XBE folder | 🟢 Boots and runs | 50 |
 | Turok - Evolution | XBE folder | 🟢 Boots and runs | 60 |
@@ -748,7 +750,7 @@ FPS is the average of the last readings; 60 is NTSC games, 50 is PAL games, 30 i
 | WhiteOut | XBE folder | 🟢 Boots and runs | 40 |
 | Winter Sports 2002 | CCI | 🟢 Boots and runs | 60 |
 | Wolfenstein | CCI | 🟢 Boots and runs | 50 |
-| Wolfenstein 3D | XBE folder | 🟠 Exits | 59 |
+| Wolfenstein 3D | XBE folder | 🟠 Exited in the test | 59 |
 | World War II Combat - Iwo Jima | XBE folder | 🟢 Boots and runs | 36 |
 | World War II Combat - Road To Berlin | XBE folder | 🟢 Boots and runs | 40 |
 | Worms 3D | XBE folder | 🟢 Boots and runs | 56 |

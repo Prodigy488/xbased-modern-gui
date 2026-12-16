@@ -263,6 +263,10 @@ static void game_options(const char *disc)
         }
         add_arg(a);
     }
+    if (disc && SDL_strcasestr(disc, "128MB") && !opt_value("ram")) {
+        /* a build made for 128 MB of memory (Half-LifeX 128MB): a debug kit's memory, as the name says */
+        add_arg("ram=128");
+    }
     for (int i = 0; i < ncmd; i++) {
         if (g_nargs < MAX_ARGS) {
             g_args[g_nargs++] = cmdline[i];
@@ -1979,6 +1983,22 @@ int main(int argc, char *argv[])
         }
     }
     nc_io_set_hdd_root(hdd);
+    {
+        /* a game built from a folder (Library-<name>.xiso) may write beside its files: kept apart per game */
+        const char *b = strrchr(g_disc, '/');
+        const char *b2 = strrchr(g_disc, '\\');
+        b = b ? (b2 && b2 > b ? b2 : b) : b2;
+        b = b ? b + 1 : g_disc;
+        if (!xbox_dash && !strncmp(b, "Library-", 8)) {
+            char key[160];
+            snprintf(key, sizeof(key), "%s", b + 8);
+            char *dot = strrchr(key, '.');
+            if (dot) {
+                *dot = 0;
+            }
+            nc_io_set_overlay_key(key);
+        }
+    }
     setenv("XBASED_HLE_MODE", "replace", 0);
     {
         char base[1100];

@@ -1,3 +1,14 @@
+## 1.3.6.21 (Modern GUI fork)
+
+- A game played from an extracted folder can now write beside its files. The disc image built from the folder is read
+  only, so a game that saves a config or a temporary file next to its own files (Half-LifeX, other homebrew ports)
+  was refused and quit to the dashboard when a new game began. Its writes now go to <data>/hdd/dvd-overlay/<game>/,
+  and a file it wrote there is read back from there. Games from disc images are unchanged.
+- A game whose name has "128MB" in it (Half-LifeX 128MB) starts with 128 MB of memory, as the name says, unless you
+  have set the memory yourself.
+- Half-LifeX 128MB now starts a new game and runs the tram ride. A black picture a couple of minutes into the ride is
+  not explained yet.
+
 ## 1.3.6.20 (Modern GUI fork)
 
 - The library no longer lists a folder that holds only a default.xbe and its art. Those are launcher stubs (an ISO
