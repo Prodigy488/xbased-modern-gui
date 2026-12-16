@@ -240,6 +240,7 @@ typedef struct ImMap {
     int mouse_stick;
     float mouse_sens;
     int gun_sight;          /* gun.sight: the light guns' sights drawn, 2 all, 1 those aimed with a stick or keys, 0 none */
+    bool gun_point;         /* gun.aim=point: a stick's push is where the sight is, the middle at rest (#771) */
 } ImMap;
 void im_resolve(ImMap *m, const Config *global, const Config *game);
 

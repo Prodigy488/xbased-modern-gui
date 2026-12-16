@@ -1214,6 +1214,9 @@ static HCURSOR arrow(void)
     if (c) {
         return c;
     }
+    if (ptr_system()) {
+        return c = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
+    }
     const UINT dpi = g_fw ? GetDpiForWindow(g_fw) : 0;
     const float s = dpi ? dpi / 96.0f : 1.0f;
     const int n = ptr_art_size(s), row = (n + 15) / 16 * 2;

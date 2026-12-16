@@ -2024,6 +2024,18 @@ static void sync_rt(void)
         v->y = swz ? 0 : cy * sy;
         v->w = swz ? w : cw * sx;
         v->h = swz ? h : ch * sy;
+        if (swz && cw && ch && cx < w && cy < h) {
+            /* a swizzled target's clip bounds its draws too: Sonic Heroes
+             * draws each character's shadow map inside a 2-pixel border it
+             * keeps clear, the edge its clamped projection repeats over the
+             * ground. Drawn to the edge, Big's tail there ran as a dark
+             * streak across the grass (#747). A clip left from a larger
+             * target ends at the surface's edge. */
+            v->x = cx;
+            v->y = cy;
+            v->w = MIN(cw, w - cx);
+            v->h = MIN(ch, h - cy);
+        }
         v->minz = 0.0f;
         v->maxz = 1.0f;
         int32_t r[4], ex[8][4];
@@ -3432,7 +3444,42 @@ static PbObj *level_target_at(uint32_t pa, uint32_t w, uint32_t h, uint32_t byte
  * each from the one before, then draws its villager's glow over the 128
  * texel level's memory: the boy's hair came out bald at the crown, a hard
  * white outline round whoever he could talk to and the light washed out
- * (#338). */
+ * (#338).
+ *
+ * A level whose target the draw renders into is copied as it is before
+ * that draw (what the memory holds when the draw reads it) and again at the
+ * next binding, with what the draw left there. A title that fills the
+ * levels from the one above binds the texture for each of those draws: its
+ * level's copy, taken as the target's draw stamp already counted the draw,
+ * held the level as it was before, and nothing copied it again until that
+ * target was drawn once more. NBA Inside Drive 2004 renders its crowd's
+ * people into 128 x 1024 and 64 x 512 textures, a few each frame, and
+ * fills their 64 x 512, 32 x 256 and 16 x 128 levels that way: the people
+ * far from the camera, drawn from those levels, were the ones of the
+ * texture's update before, and a texture used again after a while showed
+ * people sitting where the crowd stood, for a few frames (#712).
+ *
+ * A level whose target comes after the image was made (the title fills
+ * them in turn, from the first sampling on) makes the image again with it:
+ * NBA's textures had their 128 or 64 texel levels alone, the next ones'
+ * targets drawn after the first sampling. */
+static uint32_t levels_drawn(uint32_t pa, uint32_t w, uint32_t h, uint32_t bytes, uint32_t levels,
+                             uint32_t *xfmt, uint32_t *end)
+{
+    uint32_t n = 0, off = 0;
+    for (; n < levels && n < 16; n++) {
+        const uint32_t lw = MAX(w >> n, 1u), lh = MAX(h >> n, 1u);
+        const PbObj *t = level_target_at(pa + off, lw, lh, bytes);
+        if (!t) {
+            break;
+        }
+        *xfmt = n ? *xfmt : t->d.xfmt;
+        off += lw * lh * bytes;
+    }
+    *end = pa + off;
+    return n;
+}
+
 static uint32_t mips_of_targets(uint32_t pa, uint32_t code, uint32_t w, uint32_t h, uint32_t levels)
 {
     const HleFmtInfo *fi = hle_fmt_info(code);
@@ -3444,19 +3491,29 @@ static uint32_t mips_of_targets(uint32_t pa, uint32_t code, uint32_t w, uint32_t
             c = o;
         }
     }
-    uint32_t n = c ? c->d.levels : 0;
-    if (!c) {
-        uint32_t off = 0, xfmt = 0;
-        for (; n < levels && n < 16; n++) {
-            const uint32_t lw = MAX(w >> n, 1u), lh = MAX(h >> n, 1u);
-            const PbObj *t = level_target_at(pa + off, lw, lh, bytes);
-            if (!t) {
-                break;
-            }
-            xfmt = n ? xfmt : t->d.xfmt;
-            off += lw * lh * bytes;
+    uint32_t n = c ? c->d.levels : 0, xfmt = 0, end = 0;
+    if (c && n < MIN(levels, 16u)) {
+        const uint32_t more = levels_drawn(pa, w, h, bytes, levels, &xfmt, &end);
+        if (more > n) {
+            HleCmdObjDestroy *x = begin(HLE_OP_OBJ_DESTROY, sizeof(*x));
+            x->after = 0;
+            x->id = c->id;
+            hle_fe_commit();
+            hle_log("xbased-hle-pb", "mipmaps %u: %u levels now, made again as %u", c->id, more, g_pd.next_id);
+            c->id = g_pd.next_id++;
+            c->d.id = c->id;
+            c->d.levels = (uint16_t)more;
+            memset(c->lvl_id, 0, sizeof(c->lvl_id));
+            memset(c->lvl_w, 0, sizeof(c->lvl_w));
+            HleCmdObj *oc = begin(HLE_OP_OBJ_CREATE, sizeof(*oc));
+            oc->s = c->d;
+            hle_fe_commit();
+            n = more;
         }
-        if (n < 2 || !(c = owner_slot(pa, pa + off))) {
+    }
+    if (!c) {
+        n = levels_drawn(pa, w, h, bytes, levels, &xfmt, &end);
+        if (n < 2 || !(c = owner_slot(pa, end))) {
             return 0;
         }
         memset(c, 0, sizeof(*c));
@@ -3475,11 +3532,15 @@ static uint32_t mips_of_targets(uint32_t pa, uint32_t code, uint32_t w, uint32_t
         const uint32_t lw = MAX(w >> l, 1u), lh = MAX(h >> l, 1u);
         const PbObj *t = level_target_at(pa + off, lw, lh, bytes);
         off += lw * lh * bytes;
-        if (!t || (c->lvl_id[l] == t->id && c->lvl_w[l] == t->written)) {
+        if (!t) {
+            continue;
+        }
+        const bool open = t == g_pd.rt_obj;     /* the draw that samples it renders into it */
+        if (!open && c->lvl_id[l] == t->id && c->lvl_w[l] == t->written) {
             continue;
         }
         c->lvl_id[l] = t->id;
-        c->lvl_w[l] = t->written;
+        c->lvl_w[l] = open ? 0 : t->written;
         HleCmdCopy *cp = begin(HLE_OP_COPY, sizeof(*cp));
         memset(cp, 0, sizeof(*cp));
         cp->src = t->id;

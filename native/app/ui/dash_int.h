@@ -19,6 +19,7 @@ typedef struct In {
     bool view;              /* the gamepad's View button (V) */
     bool find;              /* F3, Ctrl+F */
     float mx, my, wheel;    /* the mouse, in 720p units */
+    bool wheel_ctrl;        /* the wheel turned with Ctrl held (the covers' size, #772) */
     bool click, moved, rclick;
     int clicks;             /* the left click's count (2: a double click) */
     bool held;              /* the left button held down (a drag) */
@@ -216,6 +217,11 @@ bool dash_find_has_arcade(void);
 const char *dash_find_desc(void);
 int dash_find_view(void);   /* 0 large covers, 1 small covers, 2 icons and names */
 void dash_find_next_view(void);
+/* the small covers' rows (3 to 6, ui.rows); a step bigger (dir < 0) or
+ * smaller of the covers, from the big cards to six rows (Ctrl and the
+ * wheel, #772) */
+int dash_find_rows(void);
+void dash_find_zoom(int dir);
 /* The search screen pushed; typing: the keyboard up at once */
 void dash_find_open(bool typing);
 void dash_find_clear(void);    /* no search, no filters */

@@ -19,6 +19,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdbool.h>
 #include <sys/types.h>
 
 /* the CRT's own declarations first: the macros below rename some */
@@ -146,6 +147,25 @@ int nc_stat_ns(const char *path, uint64_t *mtime_ns, uint64_t *ctime_ns);
  * and for dates whose summer time differs from today's rules it is an hour
  * off. */
 int nc_file_times(const char *path, uint64_t ft[3]);
+/* What the file system tells of an entry with its name in one query: a
+ * folder or not, its size, its three times (FILETIMEs, UTC). From a network
+ * folder each query is a trip to the server, and stat with the times after
+ * it took two (#770). */
+typedef struct NcEntryInfo {
+    bool dir;
+    uint64_t size;
+    uint64_t ft[3];
+} NcEntryInfo;
+/* path's: 0, -1 not there */
+int nc_file_info(const char *path, NcEntryInfo *info);
+/* The entry of folder dir named name (no wildcards), as the file system
+ * matches names (its case ignored where it ignores case): its real name in
+ * real, its info; 1 found, 0 not in the folder, -1 the folder isn't there
+ * or no answer. */
+int nc_find_entry(const char *dir, const char *name, char *real, size_t cap, NcEntryInfo *info);
+/* Each entry of folder dir but . and .., its info with it, in one listing:
+ * -1 no such folder */
+int nc_dir_each(const char *dir, void (*fn)(void *ud, const char *name, const NcEntryInfo *info), void *ud);
 
 /* CLOCK_MONOTONIC from the invariant TSC, scaled (a read of a register, as
  * Linux's vDSO gives it); QueryPerformanceCounter otherwise. The kernel

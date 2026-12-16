@@ -44,7 +44,6 @@ static uint64_t g_dc_build_ns;          /* the render thread's pipeline builds s
 #define HLE_MAX_TEX      4096   /* the decoder's TEX_MAX (pb/pbdraw.c) and the ones made here */
 #define HLE_MAX_PIPES    8192   /* kept for the session: Halo 2 makes ~600 in one level; the
                                    prebuild fills at most half (hle_draw_prebuild) */
-#define HLE_MAX_PROGS    1024
 #define HLE_CONST_BYTES  ((HLE_VSH_CONSTANTS + HLE_VSH_CUR_REGS) * 16)  /* c[], vcur[] */
 
 /* 5659 render-state indices (D3DRENDERSTATETYPE) */
@@ -141,6 +140,14 @@ typedef struct HlePipe {
     VkPipeline upipe;           /* and their pipeline for it (g_ub's: not the entry's) */
 } HlePipe;
 
+/* A vertex program (HLE_OP_VSH): back, it writes oB0 / oB1 (hle_vsh_writes_back) */
+typedef struct DrawProg {
+    uint64_t hash;
+    uint32_t nslots;
+    uint32_t *tok;
+    bool back;
+} DrawProg;
+
 /* The state commands a draw may record, counted for the per-second log: what
  * the GPU does between draws. */
 enum { EM_PIPE, EM_SET1, EM_PC, EM_VI, EM_VB, EM_VP, EM_SC, EM_DYN, EM_FB, EM_N };
@@ -235,9 +242,13 @@ static struct {
     VkDescriptorPool fbpool[HLE_FRAMES];
     unsigned fbslot;
     struct { VkImageView rt; VkImageLayout rl; VkDescriptorSet set; } fblast;
-    /* back: the program writes oB0 / oB1 (hle_vsh_writes_back) */
-    struct { uint64_t hash; uint32_t nslots; uint32_t *tok; bool back; } prog[HLE_MAX_PROGS];
-    uint32_t nprog;
+    /* the vertex programs, every one kept: the decoder sends each once (vsh_put), so one
+     * let go is never drawn again. 1024 at most dropped Unreal Championship's draws a few
+     * minutes into a match (#766). prog_ix: their indices + 1 by hash (open addressing,
+     * 0 free, at most half full), prog_ixn slots, a power of 2 */
+    DrawProg *prog;
+    uint32_t nprog, prog_cap;
+    uint32_t *prog_ix, prog_ixn;
     int8_t vfmt[256];                   /* vertex-buffer support: 0 unknown, 1 yes, -1 no */
     uint64_t draws, pipe_fail, compiles, prog_draws, layout_skips;
     uint64_t verts;                     /* vertices (indices) drawn */
@@ -2396,45 +2407,82 @@ static VkShaderModule module(HleShaderStage stage, const char *src, bool cache_o
 
 /* ---- vertex programs -------------------------------------------------------------- */
 
-void hle_draw_cmd_vsh(const HleCmdVsh *c)
+static uint32_t prog_slot(uint64_t hash)
 {
-    for (uint32_t i = 0; i < g_dr.nprog; i++) {
-        if (g_dr.prog[i].hash == c->hash) {
-            return;
+    return (uint32_t)(hash ^ hash >> 29 ^ hash >> 47) & (g_dr.prog_ixn - 1);
+}
+
+/* program hash, NULL when it wasn't sent */
+static const DrawProg *prog_get(uint64_t hash)
+{
+    if (!g_dr.prog_ixn) {
+        return NULL;
+    }
+    for (uint32_t i = prog_slot(hash); g_dr.prog_ix[i]; i = (i + 1) & (g_dr.prog_ixn - 1)) {
+        const DrawProg *p = &g_dr.prog[g_dr.prog_ix[i] - 1];
+        if (p->hash == hash) {
+            return p;
         }
     }
-    if (g_dr.nprog >= HLE_MAX_PROGS || c->nslots > HLE_VSH_MAX_SLOTS) {
-        hle_log("xbased-hle-pipe", "vertex program %016llx dropped (%u programs, %u slots)",
-                (unsigned long long)c->hash, g_dr.nprog, c->nslots);
+    return NULL;
+}
+
+/* program k into the index */
+static void prog_index(uint32_t k)
+{
+    uint32_t i = prog_slot(g_dr.prog[k].hash);
+    while (g_dr.prog_ix[i]) {
+        i = (i + 1) & (g_dr.prog_ixn - 1);
+    }
+    g_dr.prog_ix[i] = k + 1;
+}
+
+void hle_draw_cmd_vsh(const HleCmdVsh *c)
+{
+    if (prog_get(c->hash)) {
         return;
     }
+    if (c->nslots > HLE_VSH_MAX_SLOTS) {
+        hle_log("xbased-hle-pipe", "vertex program %016llx dropped (%u slots)", (unsigned long long)c->hash,
+                c->nslots);
+        return;
+    }
+    if (g_dr.nprog == g_dr.prog_cap) {
+        g_dr.prog_cap = g_dr.prog_cap ? 2 * g_dr.prog_cap : 1024;
+        g_dr.prog = g_renew(DrawProg, g_dr.prog, g_dr.prog_cap);
+    }
+    if (2 * (g_dr.nprog + 1) > g_dr.prog_ixn) {
+        g_free(g_dr.prog_ix);
+        g_dr.prog_ixn = g_dr.prog_ixn ? 2 * g_dr.prog_ixn : 2048;
+        g_dr.prog_ix = g_new0(uint32_t, g_dr.prog_ixn);
+        for (uint32_t k = 0; k < g_dr.nprog; k++) {
+            prog_index(k);
+        }
+    }
     const uint32_t *tok = (const uint32_t *)(c + 1);
-    g_dr.prog[g_dr.nprog].hash = c->hash;
-    g_dr.prog[g_dr.nprog].nslots = c->nslots;
-    g_dr.prog[g_dr.nprog].back = !hle_ffhw_is(tok, c->nslots) && hle_vsh_writes_back(tok, c->nslots);
-    g_dr.prog[g_dr.nprog++].tok = g_memdup2(c + 1, 16 * c->nslots);
+    DrawProg *p = &g_dr.prog[g_dr.nprog];
+    p->hash = c->hash;
+    p->nslots = c->nslots;
+    p->back = !hle_ffhw_is(tok, c->nslots) && hle_vsh_writes_back(tok, c->nslots);
+    p->tok = g_memdup2(c + 1, 16 * c->nslots);
+    prog_index(g_dr.nprog++);
 }
 
 /* the program writes the faces' back colours (hle_vsh_writes_back) */
 static bool prog_back(uint64_t hash)
 {
-    for (uint32_t i = 0; i < g_dr.nprog; i++) {
-        if (g_dr.prog[i].hash == hash) {
-            return g_dr.prog[i].back;
-        }
-    }
-    return false;
+    const DrawProg *p = prog_get(hash);
+    return p && p->back;
 }
 
 static const uint32_t *prog_find(uint64_t hash, uint32_t *nslots)
 {
-    for (uint32_t i = 0; i < g_dr.nprog; i++) {
-        if (g_dr.prog[i].hash == hash) {
-            *nslots = g_dr.prog[i].nslots;
-            return g_dr.prog[i].tok;
-        }
+    const DrawProg *p = prog_get(hash);
+    if (!p) {
+        return NULL;
     }
-    return NULL;
+    *nslots = p->nslots;
+    return p->tok;
 }
 
 /* Without VK_EXT_vertex_input_dynamic_state (caps.vids off): the draw's

@@ -64,6 +64,28 @@ void dash_find_next_view(void)
     set_view(dash_find_view() + 1);
 }
 
+int dash_find_rows(void)
+{
+    const int r = cfg_int(&D.global, "ui.rows", 4);
+    return r < 3 ? 3 : r > 6 ? 6 : r;
+}
+
+void dash_find_zoom(int dir)
+{
+    const int view = dash_find_view();
+    if (view == 2) {
+        return;     /* (the names: a list, not covers) */
+    }
+    /* 0 the big cards, then three to six rows of small covers */
+    int z = view == 0 ? 0 : dash_find_rows() - 2;
+    z += dir < 0 ? -1 : 1;
+    z = z < 0 ? 0 : z > 4 ? 4 : z;
+    set_view(z ? 1 : 0);
+    if (z) {
+        cfg_set_int(&D.global, "ui.rows", z + 2);
+    }
+}
+
 /* 0 the last played (first), 1 a favorite, 2 the rest, 3 a Chihiro game
  * when they go last (#679); all of them in the user's own order: it puts
  * each where it goes */

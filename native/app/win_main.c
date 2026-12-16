@@ -210,6 +210,24 @@ static const char *opt_value(const char *name)
     return v;
 }
 
+/* An option is name=value, its name of letters, digits, dots and
+ * underscores. A path with an = in it (a folder named -=xbased=-) is the
+ * disc: taken for an option, the game started went back to the dashboard
+ * with nothing in the log (#769). */
+static bool is_option_arg(const char *a)
+{
+    const char *eq = strchr(a, '=');
+    if (!eq || eq == a) {
+        return false;
+    }
+    for (const char *p = a; p < eq; p++) {
+        if (!isalnum((unsigned char)*p) && *p != '.' && *p != '_') {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool opt_flag(const char *name)
 {
     for (int i = 0; i < g_nargs; i++) {
@@ -1285,7 +1303,19 @@ static void gun_update(int p, NcPadState *s, const bool *keys, SDL_Gamepad *pad,
     }
 #endif
     bool on;
-    if (g_gun.stick[p]) {
+    if (g_gun.stick[p] && g_map.gun_point) {
+        /* gun.aim=point (#771): the push is the spot, the frame's middle at
+         * rest and its corners pushed all the way, as a gun in the hand is
+         * wherever it's pointed (a short dead zone at the middle, past it
+         * the whole frame across the rest of the push) */
+        const float a = fmaxf(fabsf(vx), fabsf(vy));
+        const float r = m > 0.12f ? (m - 0.12f) / 0.88f : 0.0f;
+        g_gun.sx[p] = a > 0.0f ? fmaxf(-1.0f, fminf(1.0f, vx / a * r)) : 0.0f;
+        g_gun.sy[p] = a > 0.0f ? fmaxf(-1.0f, fminf(1.0f, vy / a * r)) : 0.0f;
+        x = g_gun.sx[p];
+        y = g_gun.sy[p];
+        on = true;
+    } else if (g_gun.stick[p]) {
         if (m > 0.1f) {
             const float k = 4.0f * m;
             g_gun.sx[p] = fmaxf(-1.0f, fminf(1.0f, g_gun.sx[p] + vx * k * dt));
@@ -2944,6 +2974,10 @@ static void close_xbased(SDL_Window *win)
  * Over a network game the game goes on under it, its controllers let go: a
  * console held still there was dropped from the match by the others, who
  * played on (#642). */
+/* the last input a controller's (the in-game menu's hints, #772): a
+ * controller there as the game started counts until a key or a click */
+static int g_pad_last = -1;
+
 static void ingame_menu(SDL_Window *win, bool *paused, bool minimized)
 {
     if (SDL_GetAtomicInt(&g_core_state) != 1) {
@@ -2966,6 +3000,7 @@ static void ingame_menu(SDL_Window *win, bool *paused, bool minimized)
     memset(g_gun.shot, 0, sizeof(g_gun.shot));
     int slot = 0;
     const char *title = strrchr(g_disc, '\\');
+    dash_pad_hint(g_pad_last < 0 ? SDL_HasGamepad() : g_pad_last == 1);
     if (ov_ok()) {
         ui_overlay_off();
         g_ov_up = false;
@@ -3600,7 +3635,7 @@ int main(int argc, char *argv[])
     g_ncfg_args = g_nargs;
     const char *disc = NULL;
     for (int i = 1; i < argc; i++) {
-        if (!disc && !strchr(argv[i], '=') && strcmp(argv[i], "uncap") && strcmp(argv[i], "relaunch") &&
+        if (!disc && !is_option_arg(argv[i]) && strcmp(argv[i], "uncap") && strcmp(argv[i], "relaunch") &&
             strcmp(argv[i], "fullscreen") && strcmp(argv[i], "console") && strcmp(argv[i], "dash")) {
             disc = argv[i];
         } else {
@@ -4196,6 +4231,7 @@ int main(int argc, char *argv[])
                 if (ev.key.repeat) {
                     break;
                 }
+                g_pad_last = false;
                 if (ev.key.key == SDLK_ESCAPE && g_mgrab) {
                     mouse_hold(false);
                     break;
@@ -4234,6 +4270,7 @@ int main(int argc, char *argv[])
                 }
                 break;
             case SDL_EVENT_GAMEPAD_BUTTON_DOWN: {
+                g_pad_last = true;
                 /* the controller's shortcuts: Guide with a button (Guide
                  * alone, a tap: on its release, nothing else pressed), the
                  * touchpad, Share, Back with a button; and the menu with
@@ -4339,6 +4376,7 @@ int main(int argc, char *argv[])
                 play_pointer(fabsf(ev.motion.xrel) + fabsf(ev.motion.yrel));
                 break;
             case SDL_EVENT_MOUSE_BUTTON_DOWN:
+                g_pad_last = false;
                 if (g_gun.mouse && !paused) {
                     g_gun.buttons |= SDL_BUTTON_MASK(ev.button.button);     /* a light gun's trigger */
                     if (ev.button.button >= 1 && ev.button.button <= 5) {

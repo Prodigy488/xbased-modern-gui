@@ -595,9 +595,18 @@ static bool menu_pad_shortcut(const SDL_GamepadButtonEvent *b, int button)
     return code != IM_HKP_NONE && code == g_ig_map.hk_pad[IM_HK_MENU];
 }
 
-#ifdef XBASED_UWP
 static bool g_pad_first;  /* (poll_input; each UI's start sets it) */
-#endif
+/* The keyboard or the mouse used since this UI started: a controller found
+ * after that leaves the hints as they are. Before it, the controller's
+ * buttons in the hints from the start, as on the Xbox (only a press on it
+ * showed them, the keyboard's until then, #772). */
+static bool g_kbm_used;
+static int g_pad_hint = -1;     /* dash_pad_hint's, -1 none */
+
+void dash_pad_hint(bool pad)
+{
+    g_pad_hint = pad ? 1 : 0;
+}
 
 /* the controllers another program's while this window is behind it, when
  * asked (pad.bgignore, #592; the Xbox has no such setting) */
@@ -666,15 +675,14 @@ static void poll_input(void)
     static bool s_held;     /* the left button down (its release not seen yet) */
     static bool s_shift;    /* Shift down as of the events read so far (a click's, in its order) */
     In *in = &D.in;
-#ifdef XBASED_UWP
-    /* the Xbox: its controller's buttons in the hints until a keyboard is
-     * used (no press yet showed Enter and Esc on a console), in each of
-     * the dashboard and the in-game menu (one process for both) */
+    /* the controller's buttons in the hints until the keyboard or the mouse
+     * is used: on the Xbox always (no press yet showed Enter and Esc on a
+     * console), on the PC with a controller there (#772); in each of the
+     * dashboard and the in-game menu */
     if (g_pad_first) {
         g_pad_first = false;
         in->pad = true;
     }
-#endif
     const bool pad = in->pad;
     memset(in, 0, sizeof(*in));
     in->pad = pad;
@@ -734,6 +742,7 @@ static void poll_input(void)
 #else
             in->pad = false;
 #endif
+            g_kbm_used = true;
             cursor(false);
             in->key = e.key.key;
             in->mod = e.key.mod;
@@ -836,12 +845,14 @@ static void poll_input(void)
                 g_ptr_gy = gy;
                 in->moved = true;
                 in->pad = false;
+                g_kbm_used = true;
                 cursor(true);
             }
             break;
         }
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
             in->pad = false;
+            g_kbm_used = true;
             cursor(true);
             in->any = true;
             in->mouse_button = e.button.button;
@@ -864,6 +875,11 @@ static void poll_input(void)
             break;
         case SDL_EVENT_MOUSE_WHEEL:
             in->wheel += e.wheel.y;
+#if defined(_WIN32) && !defined(XBASED_UWP)
+            in->wheel_ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+#else
+            in->wheel_ctrl = (SDL_GetModState() & SDL_KMOD_CTRL) != 0;
+#endif
             cursor(true);
             break;
         case SDL_EVENT_JOYSTICK_ADDED:
@@ -884,6 +900,9 @@ static void poll_input(void)
                 }
             }
             dash_toast_row_done("pad.dc");      /* a controller back: its notice goes */
+            if (!g_kbm_used) {
+                in->pad = true;     /* (one there as the UI started comes in so too) */
+            }
             break;
         case SDL_EVENT_GAMEPAD_REMOVED:
             for (int i = 0; i < 8; i++) {
@@ -3201,6 +3220,17 @@ static void scr_games(void)
     if (hi < 0) {
         R.held = NULL;
     }
+    if (D.in.wheel && D.in.wheel_ctrl) {
+        /* Ctrl and the wheel: the covers bigger or smaller (#772); a step
+         * a moment at most (a fine wheel's many small turns) */
+        static double s_zoom_at;
+        if (ui_time() - s_zoom_at > 0.12) {
+            s_zoom_at = ui_time();
+            dash_find_zoom(D.in.wheel > 0 ? -1 : 1);
+            dash_save_cfg();
+        }
+        D.in.wheel = 0;
+    }
     const int view = dash_find_view();
     const float top = 140, bottom = H - 150, gw = W - 120;
     float cw, ch, gx, gy;   /* a cell, the gaps between */
@@ -3228,10 +3258,10 @@ static void scr_games(void)
         }
         vrows = 2;
     } else if (view == 1) {
-        /* small covers: four rows */
+        /* small covers: four rows, three to six with Ctrl and the wheel */
         gx = 14;
         gy = 16;
-        vrows = 4;
+        vrows = dash_find_rows();
         ch = (bottom - top + 10 - gy * (vrows - 1)) / vrows;
         cw = ch * 0.70f;
         cols = (int)((gw + gx) / (cw + gx));
@@ -4466,7 +4496,10 @@ int dash_run(SDL_Window *win, const char *exe)
     memset(&D, 0, sizeof(D));
 #ifdef XBASED_UWP
     g_pad_first = true;
+#else
+    g_pad_first = SDL_HasGamepad();
 #endif
+    g_kbm_used = false;
     g_win = win;
     ptr_install(win);   /* xbased's pointer (pointer.h) */
 #ifdef XBASED_UWP
@@ -4988,7 +5021,10 @@ int dash_ingame(SDL_Window *win, const char *key, const char *title, const char 
     memset(&D, 0, sizeof(D));
 #ifdef XBASED_UWP
     g_pad_first = true;
+#else
+    g_pad_first = g_pad_hint >= 0 ? g_pad_hint == 1 : SDL_HasGamepad();
 #endif
+    g_kbm_used = g_pad_hint == 0;     /* (opened from the keyboard: its hints) */
     g_game_running = true;
     g_win = win;
     ptr_install(win);   /* xbased's pointer (pointer.h) */

@@ -9,7 +9,7 @@
  *   after that (their sizes at 8 and 12).
  *   Conker: [0, 12) at 12, then [0, end - 20) at the end.
  *   Neversoft (#646): the whole file signed at 0, that place zeros while
- *   it's signed.
+ *   it's signed. Buffy the Vampire Slayer (#320) the same at 16.
  *   Dead or Alive 2 Ultimate (#23): its profile encrypted under the MAC
  *   address of the console it was made on, signed at 0 over the rest and
  *   locked to that console; it comes out encrypted for this one's.
@@ -205,6 +205,36 @@ int main(void)
             hmac(k_zero, 16, o, n, want);
             CHECK(!memcmp(s, want, 20), "Tony Hawk: the signature over the file, its place zeros");
             CHECK(!memcmp(o + 20, d + 20, n - 20), "Tony Hawk: the data as it was");
+        }
+        SDL_free(o);
+        free(d);
+    }
+    /* Buffy the Vampire Slayer (#320): "buffy 1.ses", 131748 bytes, a 16-byte
+     * header, then the signature of the whole file with its place zeros,
+     * the data and zeros to the end */
+    {
+        SDL_CreateDirectory("resign_test/UDATA/45410012/1B7017A59925");
+        const uint32_t n = 131748;
+        uint8_t *d = calloc(1, n);
+        static const uint8_t head[16] = {0x13, 0, 1, 0, 0x40, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0};
+        memcpy(d, head, sizeof(head));
+        for (uint32_t i = 36; i < 9000; i++) {
+            d[i] = (uint8_t)(i * 11 + 7);
+        }
+        put_sig(d, 16, k_xemu, 0, n);
+        save("resign_test/UDATA/45410012/1B7017A59925/buffy 1.ses", d, n);
+        run_resign(dir, "UDATA/45410012/1B7017A59925/buffy 1.ses", 0x45410012);
+        size_t m = 0;
+        uint8_t *o = read_all("resign_test/UDATA/45410012/1B7017A59925/buffy 1.ses", &m);
+        CHECK(o && m == n, "Buffy: read back");
+        if (o) {
+            uint8_t s[20];
+            memcpy(s, o + 16, 20);
+            memset(o + 16, 0, 20);
+            uint8_t want[20];
+            hmac(k_zero, 16, o, n, want);
+            CHECK(!memcmp(s, want, 20), "Buffy: the signature at 16 over the file, its place zeros");
+            CHECK(!memcmp(o, d, 16) && !memcmp(o + 36, d + 36, n - 36), "Buffy: the data as it was");
         }
         SDL_free(o);
         free(d);

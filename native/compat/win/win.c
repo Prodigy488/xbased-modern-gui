@@ -575,6 +575,77 @@ int nc_file_times(const char *path, uint64_t ft[3])
     return 0;
 }
 
+static uint64_t ft64(FILETIME t)
+{
+    return (uint64_t)t.dwHighDateTime << 32 | t.dwLowDateTime;
+}
+
+static void entry_info(NcEntryInfo *info, DWORD attrs, DWORD hi, DWORD lo, FILETIME c, FILETIME a, FILETIME w)
+{
+    info->dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    info->size = info->dir ? 0 : (uint64_t)hi << 32 | lo;
+    info->ft[0] = ft64(c);
+    info->ft[1] = ft64(a);
+    info->ft[2] = ft64(w);
+}
+
+int nc_file_info(const char *path, NcEntryInfo *info)
+{
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &fa)) {
+        errno = ENOENT;
+        return -1;
+    }
+    entry_info(info, fa.dwFileAttributes, fa.nFileSizeHigh, fa.nFileSizeLow, fa.ftCreationTime, fa.ftLastAccessTime,
+               fa.ftLastWriteTime);
+    return 0;
+}
+
+int nc_find_entry(const char *dir, const char *name, char *real, size_t cap, NcEntryInfo *info)
+{
+    char p[1100];
+    if (!*name || !strcmp(name, ".") || !strcmp(name, "..") || strpbrk(name, "*?") ||
+        (size_t)snprintf(p, sizeof(p), "%s/%s", dir, name) >= sizeof(p)) {
+        return -1;
+    }
+    WIN32_FIND_DATAA fd;
+    /* (the basic info: no short names, its own name the long one) */
+    const HANDLE h = FindFirstFileExA(p, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, 0);
+    if (h == INVALID_HANDLE_VALUE) {
+        return GetLastError() == ERROR_FILE_NOT_FOUND ? 0 : -1;
+    }
+    FindClose(h);
+    snprintf(real, cap, "%s", fd.cFileName);
+    if (info) {
+        entry_info(info, fd.dwFileAttributes, fd.nFileSizeHigh, fd.nFileSizeLow, fd.ftCreationTime,
+                   fd.ftLastAccessTime, fd.ftLastWriteTime);
+    }
+    return 1;
+}
+
+int nc_dir_each(const char *dir, void (*fn)(void *ud, const char *name, const NcEntryInfo *info), void *ud)
+{
+    char p[1100];
+    if ((size_t)snprintf(p, sizeof(p), "%s/*", dir) >= sizeof(p)) {
+        return -1;
+    }
+    WIN32_FIND_DATAA fd;
+    const HANDLE h = FindFirstFileExA(p, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, FIND_FIRST_EX_LARGE_FETCH);
+    if (h == INVALID_HANDLE_VALUE) {
+        return GetLastError() == ERROR_FILE_NOT_FOUND ? 0 : -1;
+    }
+    do {
+        if (strcmp(fd.cFileName, ".") && strcmp(fd.cFileName, "..")) {
+            NcEntryInfo info;
+            entry_info(&info, fd.dwFileAttributes, fd.nFileSizeHigh, fd.nFileSizeLow, fd.ftCreationTime,
+                       fd.ftLastAccessTime, fd.ftLastWriteTime);
+            fn(ud, fd.cFileName, &info);
+        }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return 0;
+}
+
 int nc_stat_ns(const char *path, uint64_t *mtime_ns, uint64_t *ctime_ns)
 {
     WIN32_FILE_ATTRIBUTE_DATA fa;

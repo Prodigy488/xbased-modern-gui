@@ -1145,7 +1145,9 @@ static int find_block_sigs(int fi, const uint8_t *d, uint32_t n, const uint8_t a
 /* A signature over the whole file (or before its padding) with its own
  * place in it zeros while signed: Neversoft's Tony Hawk games, the place
  * the file's first 20 bytes (THUG, THUG 2, American Wasteland: "no
- * signature found", the saves left xemu's, #646). */
+ * signature found", the saves left xemu's, #646); Buffy the Vampire Slayer
+ * after a 16-byte header (its .ses saves, the same, #320). The place at
+ * each 4 bytes of the first 52, or at the end. */
 static bool find_sig_zeroed(int fi, const uint8_t *d, uint32_t n, const uint8_t auth[16], const uint8_t hd[16], Hit *hit)
 {
     uint8_t *z = malloc(n);
@@ -1160,9 +1162,12 @@ static bool find_sig_zeroed(int fi, const uint8_t *d, uint32_t n, const uint8_t 
         if (m <= 40 || (mi >= 1 && m == ms[0]) || (mi == 2 && m == ms[1])) {
             continue;
         }
-        const uint32_t ps[4] = {0, 4, m - 24, m - 20};
-        for (int pi = 0; pi < 4 && !found; pi++) {
+        const uint32_t ps[11] = {0, 4, 8, 12, 16, 20, 24, 28, 32, m - 24, m - 20};
+        for (int pi = 0; pi < 11 && !found; pi++) {
             const uint32_t p = ps[pi];
+            if (p + 20 > m) {
+                continue;       /* (a short file's end) */
+            }
             uint8_t sig[2][20];
             memset(z + p, 0, 20);
             hmac(auth, 16, z, m, sig[ROAM]);

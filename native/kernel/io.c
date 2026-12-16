@@ -107,6 +107,11 @@ typedef struct NcFile {
      * it takes no part (attributes only). */
     uint8_t share_granted, share_allowed;
     bool wrote;          /* written through this handle: synced when it closes */
+    /* its size as last read (file_size), good while g_size_gen is size_gen:
+     * a read asked the host each time, a trip to the server from a network
+     * folder (#770) */
+    uint64_t size_cache;
+    uint32_t size_gen;
     /* A directory's enumeration works on a snapshot taken when it starts:
      * XDeleteSaveGame deletes each file as the listing returns it, and a live
      * listing shifted under it and skipped every other file. */
@@ -191,6 +196,14 @@ static uint8_t share_granted(uint32_t access)
 #define FCB_FATX_CLUSTER 0x1Cu
 
 static NcFile g_files[MAX_FILES];
+/* Moved on by every write and size change of a hard disk file, on any
+ * thread: the sizes the handles keep (NcFile.size_cache) are read again */
+static uint32_t g_size_gen = 1;
+
+static void sizes_changed(void)
+{
+    __atomic_add_fetch(&g_size_gen, 1, __ATOMIC_RELEASE);
+}
 /* Console timing: each open file's pages in the file system's cache, those
  * its last read from the drive brought in ([lo, hi), FS_PAGE pages). A read
  * inside them takes no drive time; not kept in states. */
@@ -260,6 +273,7 @@ static void part_dir(int part, char *out, size_t cap)
 }
 
 static void part_prescan(void);
+static void part_forget(void);
 
 void nc_io_set_hdd_root(const char *path)
 {
@@ -267,6 +281,7 @@ void nc_io_set_hdd_root(const char *path)
     nc_io_raw_forget();
 #endif
     snprintf(g_hdd_root, sizeof(g_hdd_root), "%s", path);
+    part_forget();
     part_prescan();
 }
 
@@ -571,27 +586,95 @@ static void name_from_host(const char *h, char *g, size_t cap)
     g[o] = 0;
 }
 
+/* The partitions' folders as made, once for each hard disk root (each open
+ * made every folder of the path again, from a network folder a trip to the
+ * server each, #770), and whether names in them are found whatever their
+ * case: a query of a name then tells it's there or not without a listing. */
+static struct {
+    char made[PART_NUMBERS + 1][512];
+    bool ci[PART_NUMBERS + 1];
+} g_parts;
+
+static void part_forget(void)
+{
+    memset(&g_parts, 0, sizeof(g_parts));
+}
+
+static void part_made(int part, const char *dir)
+{
+    if (part < 0 || part > PART_NUMBERS) {
+        mkdirs(dir);
+        return;
+    }
+    if (!strcmp(g_parts.made[part], dir) || !mkdirs(dir)) {
+        return;
+    }
+    snprintf(g_parts.made[part], sizeof(g_parts.made[part]), "%s", dir);
+#if defined(_WIN32) && !defined(XBASED_UWP)
+    /* the folder's own name in the other case found: its file system
+     * ignores case (NTFS, a NAS's share as Windows shares are) */
+    char up[512], real[512];
+    snprintf(up, sizeof(up), "%s", dir);
+    char *base = strrchr(up, '/');
+    if (base && base[1]) {
+        *base++ = 0;
+        for (char *c = base; *c; c++) {
+            *c = (char)(isupper((unsigned char)*c) ? tolower((unsigned char)*c) : toupper((unsigned char)*c));
+        }
+        g_parts.ci[part] = nc_find_entry(up, base, real, sizeof(real), NULL) == 1;
+    }
+#endif
+}
+
 /* Host path for a path inside partition part, matching existing names
  * case-insensitively (as the guest names them: name_to_host). Returns 1 if
  * it exists, 0 if only the last component is missing, -1 if a parent is
- * missing. */
-static int host_path(int part, const char *rel, char *out, size_t cap)
+ * missing; *dir (if given) 1 for a folder, 0 a file, -1 not known. */
+static int host_path_dir(int part, const char *rel, char *out, size_t cap, int *dir)
 {
+    if (dir) {
+        *dir = -1;
+    }
     part_dir(part, out, cap);
     size_t len = strlen(out);
     if (len >= cap - 1) {
         return -1;
     }
-    mkdirs(out);
+    part_made(part, out);
+    const bool ci = part >= 0 && part <= PART_NUMBERS && g_parts.ci[part];
+    (void)ci;
     char tmp[512];
     snprintf(tmp, sizeof(tmp), "%s", rel);
     char *save = NULL;
     for (char *tok = strtok_r(tmp, "\\", &save); tok; tok = strtok_r(NULL, "\\", &save)) {
         const bool last = !save || !*save;
-        DIR *d = opendir(out);
         const char *match = NULL;
-        struct dirent *de;
         char guest[512], enc[512];
+        name_to_host(tok, enc, sizeof(enc));
+        bool scan = true;
+#if defined(_WIN32) && !defined(XBASED_UWP)
+        /* the name itself asked for, one query, where a listing of the
+         * whole folder took several and its every name (#770); a name found
+         * as another one (a short 8.3 name) or not found where case counts
+         * goes to the listing still */
+        char real[512];
+        NcEntryInfo ei;
+        const int r = nc_find_entry(out, enc, real, sizeof(real), &ei);
+        if (r == 1) {
+            name_from_host(real, guest, sizeof(guest));
+            if (strcasecmp(guest, tok) == 0) {
+                match = real;
+                scan = false;
+                if (last && dir) {
+                    *dir = ei.dir;
+                }
+            }
+        } else if (r == 0 && ci) {
+            scan = false;
+        }
+#endif
+        DIR *d = scan ? opendir(out) : NULL;
+        struct dirent *de;
         while (d && (de = readdir(d))) {
             name_from_host(de->d_name, guest, sizeof(guest));
             if (strcasecmp(guest, tok) == 0) {
@@ -599,7 +682,6 @@ static int host_path(int part, const char *rel, char *out, size_t cap)
                 break;
             }
         }
-        name_to_host(tok, enc, sizeof(enc));
         const size_t add = (size_t)snprintf(out + len, cap - len, "/%s", match ? match : enc);
         if (d) {
             closedir(d);
@@ -618,6 +700,11 @@ static int host_path(int part, const char *rel, char *out, size_t cap)
         }
     }
     return 1;
+}
+
+static int host_path(int part, const char *rel, char *out, size_t cap)
+{
+    return host_path_dir(part, rel, out, cap, NULL);
 }
 
 /* --------------------------------------------------------- file objects */
@@ -1312,6 +1399,7 @@ static void *reader_thread(void *arg)
             /* in one piece: a drive that writes each call through (a USB
              * disk) took one per page */
             j.ok = pwrite(j.fd, j.data, j.n, (off_t)o) == (ssize_t)j.n;
+            sizes_changed();
         }
         for (unsigned i = 0; !j.write && j.ok && i < j.nseg; i++) {
             const struct DmaSeg *g = &j.seg[i];
@@ -1802,6 +1890,7 @@ static bool regrow_whole(NcFile *nf, uint64_t to)
     if (nf->fd < 0 || ftruncate(nf->fd, (off_t)to) != 0) {
         nc_log("xbased-native-io", "%s grown back over its old contents: %s", nf->path, strerror(errno));
     }
+    sizes_changed();
     return true;
 }
 
@@ -1832,6 +1921,7 @@ static void regrow(NcFile *nf, uint64_t from, uint64_t to)
         }
         o += (uint64_t)r;
     }
+    sizes_changed();
     close(old);
 }
 
@@ -2004,7 +2094,8 @@ static uint32_t do_open(NcKernel *k, uint32_t access, uint32_t share, uint32_t a
         *info = 1;
     } else {
         char host[512];
-        int exists = host_path(dev, rel, host, sizeof(host));
+        int hdir;
+        int exists = host_path_dir(dev, rel, host, sizeof(host), &hdir);
         if (exists < 0) {
             if (g_trace_io) {
                 nc_log("xbased-native-io", "open %s: path not found", path);
@@ -2012,7 +2103,14 @@ static uint32_t do_open(NcKernel *k, uint32_t access, uint32_t share, uint32_t a
             return STATUS_OBJECT_PATH_NOT_FOUND;
         }
         struct stat st;
-        bool is_dir = exists && stat(host, &st) == 0 && S_ISDIR(st.st_mode);
+        bool have_st = false;
+        bool is_dir;
+        if (exists && hdir >= 0) {
+            is_dir = hdir == 1;     /* (as the lookup found it) */
+        } else {
+            have_st = exists && stat(host, &st) == 0;
+            is_dir = have_st && S_ISDIR(st.st_mode);
+        }
         if (!*rel) {
             is_dir = true; /* the partition root */
         }
@@ -2061,7 +2159,10 @@ static uint32_t do_open(NcKernel *k, uint32_t access, uint32_t share, uint32_t a
             } else if (disposition == FILE_OVERWRITE || disposition == FILE_OVERWRITE_IF ||
                        disposition == FILE_SUPERSEDE) {
                 /* Empty now; the old bytes wait in a side file (NcFile.old_path). */
-                old_size = (uint64_t)st.st_size;
+                if (!have_st) {
+                    have_st = stat(host, &st) == 0;
+                }
+                old_size = have_st ? (uint64_t)st.st_size : 0;
                 if (!set_aside(host, old_path, sizeof(old_path))) {
                     old_path[0] = '\0';
                 }
@@ -2071,6 +2172,9 @@ static uint32_t do_open(NcKernel *k, uint32_t access, uint32_t share, uint32_t a
                 *info = 1;
             }
             fd = open(host, flags, 0664);
+            if (flags & O_TRUNC) {
+                sizes_changed();        /* (another handle's file emptied) */
+            }
             if (fd < 0) {
                 nc_log("xbased-native-io", "open %s (%s): %s", path, host, strerror(errno));
                 if (old_path[0]) {
@@ -2157,13 +2261,23 @@ static uint64_t NtOpenFile(NcKernel *k, NcFrame *f, const uint32_t *a)
 
 /* --------------------------------------------------------- read, write */
 
-static uint64_t file_size(const NcFile *nf)
+static uint64_t file_size(const NcFile *cnf)
 {
-    if (nf->kind == F_DISC) {
-        return nf->disc.size;
+    if (cnf->kind == F_DISC) {
+        return cnf->disc.size;
+    }
+    NcFile *nf = (NcFile *)cnf;     /* (its size_cache only) */
+    const uint32_t gen = __atomic_load_n(&g_size_gen, __ATOMIC_ACQUIRE);
+    if (nf->fd >= 0 && nf->size_gen == gen) {
+        return nf->size_cache;
     }
     struct stat st;
-    return nf->fd >= 0 && fstat(nf->fd, &st) == 0 ? (uint64_t)st.st_size : 0;
+    const uint64_t size = nf->fd >= 0 && fstat(nf->fd, &st) == 0 ? (uint64_t)st.st_size : 0;
+    if (nf->fd >= 0) {
+        nf->size_cache = size;
+        nf->size_gen = gen;
+    }
+    return size;
 }
 
 /* NtReadFile(FileHandle, Event, ApcRoutine, ApcContext, IoStatusBlock, Buffer, Length, ByteOffset) */
@@ -2845,6 +2959,7 @@ static uint64_t write_data(NcKernel *k, const uint32_t *a, const uint8_t *src, u
         }
     }
     ssize_t n = pwrite(nf->fd, src, len, (off_t)off);
+    sizes_changed();
     uint32_t st = n == (ssize_t)len ? NC_STATUS_SUCCESS : 0xC000007Fu; /* STATUS_DISK_FULL */
     nf->wrote |= n > 0;
     if (g_trace_io) {
@@ -2947,6 +3062,20 @@ static void host_times(const char *path, const struct stat *st, uint64_t times[4
 
 static void file_facts(const NcFile *nf, uint64_t times[4], uint64_t *size, uint32_t *attrs)
 {
+#if defined(_WIN32) && !defined(XBASED_UWP)
+    /* one query for its times and kind (stat, then the times, took two: a
+     * trip to the server each from a network folder, #770); an open file's
+     * size its handle's, as the file system has it this moment */
+    NcEntryInfo ei;
+    if (nf->kind == F_HOST && nc_file_info(nf->host, &ei) == 0) {
+        times[0] = ei.ft[0];
+        times[1] = ei.ft[1];
+        times[2] = times[3] = ei.ft[2];
+        *size = ei.dir ? 0 : nf->fd >= 0 ? file_size(nf) : ei.size;
+        *attrs = ei.dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+        return;
+    }
+#endif
     if (nf->kind == F_HOST) {
         struct stat st;
         if (stat(nf->host, &st) == 0) {
@@ -3108,8 +3237,10 @@ static uint64_t NtSetInformationFile(NcKernel *k, NcFrame *f, const uint32_t *a)
     case 20: { /* FileEndOfFileInformation */
         memcpy(&v, in, 8);
         const uint64_t was = file_size(nf);
-        if (nf->kind != F_HOST || nf->fd < 0 || !handle_can_write(nf, "end of file of") ||
-            ftruncate(nf->fd, (off_t)v) != 0) {
+        const bool cut = nf->kind == F_HOST && nf->fd >= 0 && handle_can_write(nf, "end of file of") &&
+                         ftruncate(nf->fd, (off_t)v) == 0;
+        sizes_changed();
+        if (!cut) {
             st = STATUS_ACCESS_DENIED;
         } else {
             nf->wrote = true;
@@ -3621,6 +3752,34 @@ static void ov_entry(void *ctx, const char *name, uint32_t size, bool is_dir, bo
     }
 }
 
+#if defined(_WIN32) && !defined(XBASED_UWP)
+struct HostList {
+    DirList *l;
+    bool full;
+};
+
+static void list_host_entry(void *ud, const char *name, const NcEntryInfo *info)
+{
+    struct HostList *c = ud;
+    char guest[512];
+    name_from_host(name, guest, sizeof(guest));
+    if (c->full || strlen(guest) >= sizeof(c->l->e->name) || !wildcard(c->l->mask, guest)) {
+        return;
+    }
+    DirEntry *e = dir_add(c->l);
+    if (!e) {
+        c->full = true;
+        return;
+    }
+    snprintf(e->name, sizeof(e->name), "%s", guest);
+    e->dir = info->dir;
+    e->size = info->dir ? 0 : info->size;
+    e->times[0] = info->ft[0];
+    e->times[1] = info->ft[1];
+    e->times[2] = e->times[3] = info->ft[2];
+}
+#endif
+
 /* the folder's entries into l (l->e: the caller's to free) */
 static void list_dir(NcKernel *k, const NcFile *nf, DirList *l)
 {
@@ -3638,6 +3797,14 @@ static void list_dir(NcKernel *k, const NcFile *nf, DirList *l)
         }
         return;
     }
+#if defined(_WIN32) && !defined(XBASED_UWP)
+    /* one listing with each entry's kind, size and times (stat and the times
+     * for each name were two queries more each, #770) */
+    struct HostList c = {l, false};
+    if (nc_dir_each(nf->host, list_host_entry, &c) == 0) {
+        return;
+    }
+#endif
     DIR *d = opendir(nf->host);
     struct dirent *de;
     while (d && (de = readdir(d))) {

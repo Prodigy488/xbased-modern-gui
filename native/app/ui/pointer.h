@@ -9,6 +9,7 @@
 #define XBASED_POINTER_H
 
 #include <SDL3/SDL.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 /* The pointer's picture for a scale (1 at 96 dpi): *size by *size pixels,
@@ -16,6 +17,10 @@
  * pixels at least); its tip, the hot spot, at (*hot, *hot). */
 int ptr_art_size(float scale);
 void ptr_art(float scale, uint32_t *argb, int *size, int *hot);
+
+/* xbased.ini's pointer=system: the system's own pointer in place of
+ * xbased's, everywhere (#772). Only in the file, not in the settings. */
+bool ptr_system(void);
 
 /* The pointer set for SDL's windows in this process (made once, at the
  * window's display scale); shown or hidden as before. */

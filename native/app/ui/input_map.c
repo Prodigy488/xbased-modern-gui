@@ -1534,6 +1534,11 @@ void im_resolve(ImMap *m, const Config *global, const Config *game)
     const Config *gs = game && cfg_get(game, "gun.sight") ? game : global;
     const char *sight = cfg_get(gs, "gun.sight");
     m->gun_sight = !sight ? 2 : !strcmp(sight, "off") ? 0 : !strcmp(sight, "stick") ? 1 : 2;
+    /* a stick aiming a light gun: it moves the sight (move), or points at
+     * the spot, the frame's middle at rest (point, xbased.ini only, #771) */
+    const Config *ga = game && cfg_get(game, "gun.aim") ? game : global;
+    const char *aim = cfg_get(ga, "gun.aim");
+    m->gun_point = aim && !strcmp(aim, "point");
 }
 
 static bool g_face_swap;

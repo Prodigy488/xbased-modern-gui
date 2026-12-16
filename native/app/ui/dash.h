@@ -52,6 +52,9 @@ void dash_set_pump_hook(void (*pump)(void));
 void dash_set_front_hook(bool (*front)(void));
 /* A notice the in-game menu shows as it next opens (a controller gone). */
 void dash_ingame_notice(const char *msg);
+/* the in-game menu's hints for a controller (it was opened from one, or
+ * played with one last) or for the keyboard: the game's last input (#772) */
+void dash_pad_hint(bool pad);
 /* The game's disc is in a drive, read in place (#606): its disc speed is
  * the drive's (Game settings say so, greyed). */
 void dash_set_real_drive(bool on);

@@ -200,13 +200,17 @@ static void board_id(Board *b)
         memcpy(e + 0x10, "AAEE-01A21000416", 16);
     }
     /* its first byte the board's region and the next its complement: 1
-     * Japan, 2 USA, 4 Export, kept in the board and set by no game's test menu. The
-     * games take their language from it: Ghost Squad's texts in English on
-     * an Export board, Japanese on a Japanese one (#750) */
+     * Japan, 2 USA, 3 Export, kept in the board and set by no game's test menu.
+     * A disc's boot.id allows the regions by their bit (1 << region): Sega
+     * Golf 2006 and OutRun 2 SP, both only for Japan, 0x02. The games take
+     * their language from it: Ghost Squad's texts in English on an Export
+     * board, Japanese on a Japanese one (#750), and The House of the Dead 3
+     * offers its five languages in its game assignments only at 3; 4, as it
+     * was, it took for a USA board (#771) */
     const char *r = getenv("NC_ARC_REGION");
-    e[0] = r && !strcmp(r, "us") ? 0x02 : r && !strcmp(r, "export") ? 0x04 : 0x01;
+    e[0] = r && !strcmp(r, "us") ? 0x02 : r && !strcmp(r, "export") ? 0x03 : 0x01;
     e[1] = (uint8_t)~e[0];
-    nc_log("xbased-arcade", "board region: %s", e[0] == 4 ? "Export" : e[0] == 2 ? "USA" : "Japan");
+    nc_log("xbased-arcade", "board region: %s", e[0] == 3 ? "Export" : e[0] == 2 ? "USA" : "Japan");
 }
 
 /* The game's settings from its file, none (zeros) the first time */

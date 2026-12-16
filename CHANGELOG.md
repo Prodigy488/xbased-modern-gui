@@ -1,5 +1,40 @@
 # xbased changelog
 
+## 1.3.9 (2026-12)
+
+### New
+- Ctrl and the mouse wheel make the game list's covers bigger or smaller
+  (#772), from the big cards down to six rows of small covers.
+- With a controller connected as xbased starts, the dashboard and the
+  in-game menu show its buttons from the start (#772), until the keyboard
+  or the mouse is used.
+- Two options only in xbased.ini. pointer=system uses the system's own
+  pointer (#772), and gun.aim=point makes a stick point a light gun's
+  sight at the spot, the middle of the screen at rest (#771).
+
+### Fixes
+- An Export Chihiro board was stored with the wrong region (#771). The
+  House of the Dead 3 took it for a USA board and hid its language
+  setting, which is in its Game Assignments now.
+- Games in a folder with an = in its name, as -=xbased=-, went back to the
+  dashboard (#769).
+- Run from a network folder, a game crawled (#770). xbased asked the
+  server about its files about 318,000 times in a boot, most of it its
+  own log written a byte at a time. It's around 6,900 now.
+- Big's tail in Sonic Heroes cast a dark streak across the ground (#747).
+- The far crowd in NBA Inside Drive 2004 showed people sitting or facing
+  the other way for a few frames (#712).
+- Buffy the Vampire Slayer saves imported from xemu kept xemu's
+  signature, and the game said it was unable to load them (#320).
+- A few minutes into an Unreal Championship match, walls, floors and
+  other parts flickered or went missing (#766). xbased had room for 1024
+  of a game's vertex programs and dropped the rest.
+
+### Xbox Series X|S
+- On a TV set to 720p, the dashboard sat smaller in the middle of the
+  screen with black around it (#767). It fills the screen now, as at
+  1080p and 4K.
+
 ## 1.3.8 (2026-12)
 
 ### New
