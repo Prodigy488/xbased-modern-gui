@@ -1423,11 +1423,11 @@ static void scr_main(void)
     static const struct { enum UiStr label, desc; } k_items[] = {
         {S_GAMES, S_DESC_GAMES}, {S_HOMEBREW, S_DESC_HOMEBREW}, {S_MEMORY, S_DESC_MEMORY},
         {S_INSIGNIA, S_DESC_INSIGNIA}, {S_OGDASH, S_DESC_OGDASH}, {S_ONLINE, S_DESC_ONLINE},
-        {S_SETTINGS, S_DESC_SETTINGS}, {S_EXIT, S_DESC_EXIT},
+        {S_CHAT, S_DESC_CHAT}, {S_SETTINGS, S_DESC_SETTINGS}, {S_EXIT, S_DESC_EXIT},
     };
     /* each item's colour and the Games tab's recents go by its id, not its place */
-    static const int k_ids[] = {0, 7, 1, 2, 3, 4, 5, 6};
-    enum { N_ITEMS = 8 };
+    static const int k_ids[] = {0, 7, 1, 2, 3, 4, 8, 5, 6};
+    enum { N_ITEMS = 9 };
     SkinItem items[N_ITEMS];
     for (int i = 0; i < N_ITEMS; i++) {
         items[i].id = k_ids[i];
@@ -1443,8 +1443,9 @@ static void scr_main(void)
     case 3: dash_push(SCR_INSIGNIA); break;
     case 4: dash_push(SCR_OGDASH); break;
     case 5: dash_push(SCR_ONLINE); break;
-    case 6: dash_push(SCR_SETTINGS); break;
-    case 7: dash_ask(T(S_CONFIRM_EXIT), exit_yes); break;
+    case 6: chat_init(); dash_push(SCR_CHAT); break;
+    case 7: dash_push(SCR_SETTINGS); break;
+    case 8: dash_ask(T(S_CONFIRM_EXIT), exit_yes); break;
     default: break;
     }
     if (D.in.y) {
@@ -2479,6 +2480,7 @@ int dash_run(SDL_Window *win, const char *exe)
         case SCR_MEMORY_TITLE: scr_memory_title(); break;
         case SCR_ONLINE: scr_online(); break;
         case SCR_INSIGNIA: scr_insignia(); break;
+        case SCR_CHAT: scr_chat(); break;
         case SCR_OGDASH: scr_ogdash(); break;
         case SCR_HOMEBREW: scr_homebrew(); break;
         case SCR_STORE: scr_store(); break;
@@ -2564,6 +2566,7 @@ int dash_run(SDL_Window *win, const char *exe)
         last_sig = sig;
     }
     dash_save_cfg();
+    chat_shutdown();
     lib_shutdown();
     snd_shutdown();
     ui_shutdown();

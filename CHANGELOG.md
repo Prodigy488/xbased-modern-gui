@@ -1,3 +1,8 @@
+## 1.3.6.26 (Modern GUI fork)
+
+- New Chat item on the home screen (a tab in the Tabs style): a public IRC room inside the app. It talks to irc.libera.chat over TLS (Windows' own TLS, the server's certificate and name checked) and joins #xbased. Nothing connects until you press Enter on the Chat screen, which says first that connecting shows your IP address to the room and the server. Type to talk; /nick name, /join #room, /me action, /quit, /help. Enter on an empty line connects again; PgUp/PgDn or the wheel scroll back. Your name and room are kept in xbased.ini (chat.nick, chat.channel; chat.server to use another server on TLS port 6697). Text from the network is cleaned before it is drawn. Needs a keyboard. On systems without Windows' TLS the screen says chat is not available.
+- The home screen's item limit is raised from 8 to 9 for it.
+
 ## 1.3.6.25 (Modern GUI fork)
 
 - Fatal Frame II: the warm glow and heavy ghosting that covered the picture after walking into the house (and again in the cutscene after the next door) is gone. The game keeps two 320 x 240 bloom buffers stacked in one block of memory; an earlier scene had made a 320 x 480 image over both, and the upper buffer's draws were sent to that taller image, so the stale face in its lower half was blurred into the glow. A taller image no longer stands in for a shorter surface when another surface starts inside its extra rows.

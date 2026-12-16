@@ -343,6 +343,8 @@ XE(S_INS_NET_OFF_NOW, "Off (%s)")
 /* play time, pausing in the background */
 X(S_PLAYTIME, "Play time", "Tiempo de juego", "Temps de jeu", "Spielzeit", "Tempo di gioco", "Tempo de jogo", "Время игры", "Czas gry", "プレイ時間", "游戏时长", "플레이 시간")
 XE(S_HOMEBREW, "Homebrew")
+XE(S_CHAT, "Chat")
+XE(S_DESC_CHAT, "Talk with other players in a public IRC room")
 XE(S_DESC_HOMEBREW, "Play homebrew apps, games and emulators, and install more from the store")
 XE(S_HB_STORE, "Homebrew store")
 XE(S_HB_HELP, "Homebrew on your Xbox hard disk (E:\\Games, E:\\Apps, E:\\Emulators). Choose one to play it.")

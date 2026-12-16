@@ -33,6 +33,8 @@ set(NC_APP_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/app/ui/steam.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/app/ui/skin.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/app/ui/insignia.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/app/ui/chat.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/app/ui/chat_tls.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/app/ui/ogdash.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/app/ui/homebrew.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/app/ui/homebrew_ui.c"
@@ -46,7 +48,7 @@ if(WIN32)
   add_executable(xbased WIN32 ${NC_APP_SOURCES} "${CMAKE_CURRENT_SOURCE_DIR}/app/win/xbased.rc")
   # the linker's map: the profile's offsets resolved where there is no debug info (XBASED_PROF)
   target_link_options(xbased PRIVATE "-Wl,-Map=$<TARGET_FILE_DIR:xbased>/xbased.map")
-  target_link_libraries(xbased PRIVATE ole32 uuid shell32 mpr ws2_32 advapi32)   # the desktop shortcuts (app/ui/shortcut.c); mpr: a network drive's share (dash_browse.c)
+  target_link_libraries(xbased PRIVATE ole32 uuid shell32 mpr ws2_32 advapi32 secur32)   # the desktop shortcuts (app/ui/shortcut.c); mpr: a network drive's share (dash_browse.c)
 else()
   add_executable(xbased ${NC_APP_SOURCES})
 endif()

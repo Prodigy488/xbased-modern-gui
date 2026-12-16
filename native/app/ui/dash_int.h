@@ -31,7 +31,7 @@ typedef struct In {
 enum Screen {
     SCR_MAIN, SCR_GAMES, SCR_GAME, SCR_GAME_SETTINGS, SCR_MODS, SCR_STATES, SCR_SETTINGS, SCR_CONTROLS,
     SCR_REMAP, SCR_MEMORY, SCR_MEMORY_TITLE, SCR_ONLINE, SCR_ABOUT, SCR_INGAME, SCR_INGAME_SLOTS, SCR_STICKS,
-    SCR_TRIGGERS, SCR_BROWSE, SCR_FIND, SCR_INSIGNIA, SCR_OGDASH, SCR_HOMEBREW, SCR_STORE, SCR_STORE_APP, SCR_COUNT
+    SCR_TRIGGERS, SCR_BROWSE, SCR_FIND, SCR_INSIGNIA, SCR_OGDASH, SCR_HOMEBREW, SCR_STORE, SCR_STORE_APP, SCR_CHAT, SCR_COUNT
 };
 
 typedef struct Dash {
@@ -127,6 +127,10 @@ void scr_memory(void);
 void scr_memory_title(void);
 void scr_online(void);
 void scr_insignia(void);
+/* The public IRC chat (chat.c): chat_init reads its settings, chat_shutdown closes the connection. */
+void scr_chat(void);
+void chat_init(void);
+void chat_shutdown(void);
 /* The theme and dashboard style from the settings, applied. */
 void dash_apply_skin(void);
 /* The game's page opened (as choosing it in the Games screen). */
