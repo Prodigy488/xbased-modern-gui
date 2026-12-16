@@ -88,7 +88,7 @@ What this build adds on top of upstream xbased, the big items first.
 - **Halo and Halo 2 at 60 fps** by default, and Project Gotham Racing 1 and 2 at 60 fps.
 - **Skip a cutscene** by holding F4 (or Back on a controller).
 - **Autofix** no longer restarts a game that is installing itself to the hard disk.
-- **Compatibility list.** 739 games were boot-tested in all three formats: see [Compatibility](#compatibility).
+- **Compatibility list.** 716 games were boot-tested in all three formats: see [Compatibility](#compatibility).
 
 **Day to day**
 - **Fast start-up.** The dashboard appears at once even with a big library and many texture dumps.
@@ -268,7 +268,7 @@ xbased doesn't include any copyrighted Xbox software.
 
 ![xbased compatibility](docs/media/compat-summary.svg)
 
-739 games were tested in all three formats xbased reads: **CCI**, **XISO** and **XBE** (extracted game folders). Each was booted for about 30 seconds with a few button presses, so this is a smoke test, not a playthrough. **[Search the full compatibility list](https://prodigy488.github.io/xbased-modern-gui/compatibility.html)**, or read it as a [plain page](COMPATIBILITY.md).
+716 games were tested in all three formats xbased reads: **CCI**, **XISO** and **XBE** (extracted game folders). Each was booted with a few button presses, and any that did not show a picture were run again for longer; this is a boot test, not a playthrough. 697 of them (97%) boot and run. **[Search the full compatibility list](https://prodigy488.github.io/xbased-modern-gui/compatibility.html)**, or read it as a [plain page](COMPATIBILITY.md).
 
 ## Reporting a problem
 

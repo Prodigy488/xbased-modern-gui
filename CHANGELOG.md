@@ -1,3 +1,9 @@
+## 1.3.6.20 (Modern GUI fork)
+
+- The library no longer lists a folder that holds only a default.xbe and its art. Those are launcher stubs (an ISO
+  loader that looks for a disc image somewhere else, then quits to the dashboard), not games: starting one did
+  nothing. Folders with the game's files beside the default.xbe are listed as before. A game's _resources art folder is no longer scanned as a game of its own.
+
 ## 1.3.6.19 (Modern GUI fork)
 
 - Autofix no longer restarts a game that is installing itself to the hard disk (Rollercoaster Tycoon's first

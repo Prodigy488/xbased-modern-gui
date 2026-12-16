@@ -677,15 +677,32 @@ static void scan_dir(const char *dir, int depth)
     {
         const char *xbe = NULL;
         bool image = false;
+        int other = 0;  /* entries that are not the game's own default.xbe or its art */
         for (int i = 0; names && i < n; i++) {
             if (!SDL_strcasecmp(names[i], "default.xbe")) {
                 xbe = names[i];
-            } else if (is_image_name(names[i])) {
-                char ip[1200];
-                SDL_PathInfo ii;
-                snprintf(ip, sizeof(ip), "%s/%s", dir, names[i]);
-                image = image || (SDL_GetPathInfo(ip, &ii) && ii.type == SDL_PATHTYPE_FILE && ii.size > 1 << 20);
+            } else if (!SDL_strcasecmp(names[i], "default.tbn") || !SDL_strcasecmp(names[i], "_resources") ||
+                       !SDL_strcasecmp(names[i], "Override_TitleID.bin") || !SDL_strcasecmp(names[i], "fanart.jpg") ||
+                       !SDL_strcasecmp(names[i], "icon.png") || !SDL_strcasecmp(names[i], "details.txt")) {
+                /* art and notes */
+            } else {
+                other++;
+                if (is_image_name(names[i])) {
+                    char ip[1200];
+                    SDL_PathInfo ii;
+                    snprintf(ip, sizeof(ip), "%s/%s", dir, names[i]);
+                    image = image || (SDL_GetPathInfo(ip, &ii) && ii.type == SDL_PATHTYPE_FILE && ii.size > 1 << 20);
+                }
             }
+        }
+        /* a default.xbe with nothing else beside it is a launcher stub (an ISO loader), not a game: it only looks
+         * for an image elsewhere and quits. Leave it out. */
+        if (xbe && !image && !other) {
+            for (int i = 0; i < n; i++) {
+                SDL_free(names[i]);
+            }
+            free(names);
+            return;
         }
         if (xbe && !image) {
             char xp[1200];
@@ -711,6 +728,9 @@ static void scan_dir(const char *dir, int depth)
             continue;
         }
         if (pi.type == SDL_PATHTYPE_DIRECTORY) {
+            if (!SDL_strcasecmp(names[i], "_resources")) {
+                continue;   /* a game's art folder (it can hold a copy of its default.xbe), not a game */
+            }
             scan_dir(p, depth + 1);
         } else if (pi.type == SDL_PATHTYPE_FILE && is_image_name(names[i]) && pi.size > 1 << 20 &&
                    strlen(p) < sizeof(((XdGame *)0)->path) - 1) {
