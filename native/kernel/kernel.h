@@ -13,6 +13,7 @@
 #ifndef NATIVE_KERNEL_KERNEL_H
 #define NATIVE_KERNEL_KERNEL_H
 
+#include <stdio.h>
 #include "native/core/irq.h"
 #include "native/core/vm.h"
 #include "native/cpu/cpu.h"
