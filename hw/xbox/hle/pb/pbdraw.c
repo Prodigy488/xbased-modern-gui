@@ -182,6 +182,8 @@ static struct {
     uint32_t frame_rt, frame_aa_x, frame_aa_y;  /* the last colour target bound that
                                                    covers the display, its antialiasing
                                                    (swap) */
+    uint32_t drawn_cover;               /* the last display-sized colour target drawn to since the
+                                           swap before (Area 51's post pass: swap_target) */
     uint32_t shown_ax, shown_ay;        /* the antialiasing of the frame shown (shown_id) */
     PbObj objs[MAX_OBJS];
     unsigned nobjs;
@@ -1513,6 +1515,18 @@ static void swap(void)
             ay = g_pd.frame_aa_y;
         }
     }
+    /* Area 51 draws its frame into the back buffer, copies that into a
+     * second display-sized target and finishes there (the post pass, the
+     * weapon and the HUD), flips the second one, and binds the back buffer
+     * again before the swap: the bound target is the frame without them. */
+    if (g_hle.title.xbe.title_id == 0x4D570005u && g_pd.drawn_cover && g_pd.drawn_cover != id) {
+        PbObj *f = obj_of(g_pd.drawn_cover);
+        if (covers_display(f)) {
+            id = g_pd.drawn_cover;
+            fo = f;
+        }
+    }
+    g_pd.drawn_cover = 0;
     coh_shown(fo);                          /* the front buffer's path keeps its memory */
     /* memory the CPU wrote is the image now: nothing older to fill */
     front_stale(rt_cpu_sync(id) ? NULL : fo);
@@ -4558,6 +4572,9 @@ static void draw(void)
         return;
     }
     rt_first_land(false);
+    if (g_pd.rt && covers_display(g_pd.rt_obj)) {
+        g_pd.drawn_cover = g_pd.rt;
+    }
     if (g_pd.nimm) {
         draw_imm();
     } else if (g_pd.ninl) {

@@ -1,3 +1,7 @@
+## 1.3.6.36 (Modern GUI fork)
+
+- Area 51: the HUD (health, radar, ammo, crosshair, lock-on reticle), on-screen prompts and the pause menu were drawn but never shown. The game finishes each frame in a second full-size buffer and flips that one; xbased showed the plain scene buffer instead. For this game the frame shown is now the last full-size buffer drawn to. Other games are unchanged. The game still runs at 30 fps; Settings > Frame interpolation presents 60.
+
 ## 1.3.6.35 (Modern GUI fork)
 
 - The Lord of the Rings: The Return of the King: the automatic texture upscaler's pictures are no longer used in this game. They smeared the big wall, rock and tower faces into streaks (at the siege ladder and the climb). The game's own textures, and any texture pack you add yourself, are used as before.
