@@ -25,7 +25,7 @@ jobs:
       - name: Build
         run: |
           cmake -S src/native -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld
           cmake --build build/linux --target xbased
       - name: AppImage
         run: bash src/tools/release/package_linux.sh build/linux dist "${{ inputs.version }}"
