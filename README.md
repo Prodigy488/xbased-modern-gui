@@ -100,7 +100,7 @@ What this build adds on top of upstream xbased, the big items first.
 | Platform | File | |
 |---|---|---|
 | **Windows** 10/11 (x64) | `xbased-modern-gui-1.3.6.19-windows-x64.zip` | Unzip anywhere and run `xbased.exe`. Portable: everything stays in its folder. |
-| **Linux** (x86-64) | `xbased-1.0.76.46-x86_64.AppImage` (older release, [v1.0.76.46](https://github.com/Prodigy488/xbased-modern-gui/releases/tag/v1.0.76.46)) | `chmod +x` it and run it. Needs a Vulkan driver and glibc 2.38 or newer (Ubuntu 24.04, Fedora 39, Debian 13). |
+| **Linux** (x86-64) | `xbased-modern-gui-1.3.6.37-x86_64.AppImage` | `chmod +x` it and run it (or update from an older AppImage inside xbased). Needs a Vulkan driver and glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36). |
 
 Get it from **[Releases](https://github.com/Prodigy488/xbased-modern-gui/releases/latest)**.
 The Linux AppImage starts, but it has not been run with a GPU or sound on Linux (it was

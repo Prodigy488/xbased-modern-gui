@@ -4,6 +4,7 @@
 - Crash Tag Team Racing: boots into the game and plays. A 16-bit-address `jcxz` in its loader had no translation and stopped the title.
 - Trivial Pursuit Unhinged: gets past "problem with the disc" to its menus. A directory listing with the mask `*.` (names with no extension) matched nothing; it now matches as on the Xbox, so the game finds its language folders.
 - Scooby-Doo! Mystery Mayhem: xbased itself no longer closes silently a few seconds in. The MMIO hook read the instruction at an address whose code page was not mapped, and now skips it. The game then runs on, still stalled at a black screen.
+- Linux: the AppImage is back (`xbased-modern-gui-1.3.6.37-x86_64.AppImage`). The Linux build had stopped compiling since 1.3.6.29 (missing includes, a Windows-only pipe call in the soundtrack import); it builds again, and older Linux AppImages that check for updates will find this one. Built on Ubuntu 22.04 by the new GitHub workflow; it has not been run on a Linux machine.
 - Debug aids: an unhandled guest fault now logs the code around it and the registers; `NC_DUMP_IMAGE=<file>` (with `NC_DUMP_IMAGE_DELAY=<s>`) writes the title's memory for offline reading; a host crash writes `xbased-crash.txt`.
 
 ## 1.3.6.36 (Modern GUI fork)
