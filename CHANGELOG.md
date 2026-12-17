@@ -1,3 +1,11 @@
+## 1.3.6.37 (Modern GUI fork)
+
+- New Settings > Soundtracks tab: add any folder of songs (it stays where it is; nothing is copied) or drop folders into the soundtracks folder. The soundtracks folder, with a short README, is created at first start and ships in the zip.
+- Crash Tag Team Racing: boots into the game and plays. A 16-bit-address `jcxz` in its loader had no translation and stopped the title.
+- Trivial Pursuit Unhinged: gets past "problem with the disc" to its menus. A directory listing with the mask `*.` (names with no extension) matched nothing; it now matches as on the Xbox, so the game finds its language folders.
+- Scooby-Doo! Mystery Mayhem: xbased itself no longer closes silently a few seconds in. The MMIO hook read the instruction at an address whose code page was not mapped, and now skips it. The game then runs on, still stalled at a black screen.
+- Debug aids: an unhandled guest fault now logs the code around it and the registers; `NC_DUMP_IMAGE=<file>` (with `NC_DUMP_IMAGE_DELAY=<s>`) writes the title's memory for offline reading; a host crash writes `xbased-crash.txt`.
+
 ## 1.3.6.36 (Modern GUI fork)
 
 - Area 51: the HUD (health, radar, ammo, crosshair, lock-on reticle), on-screen prompts and the pause menu were drawn but never shown. The game finishes each frame in a second full-size buffer and flips that one; xbased showed the plain scene buffer instead. For this game the frame shown is now the last full-size buffer drawn to. Other games are unchanged. The game still runs at 30 fps; Settings > Frame interpolation presents 60.

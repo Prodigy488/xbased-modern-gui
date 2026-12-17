@@ -897,6 +897,13 @@ struct Translator {
         }
         case ZYDIS_MNEMONIC_JECXZ: case ZYDIS_MNEMONIC_JCXZ:
         case ZYDIS_MNEMONIC_LOOP: case ZYDIS_MNEMONIC_LOOPE: case ZYDIS_MNEMONIC_LOOPNE: {
+            if (in.address_width == 16 && (in.mnemonic == ZYDIS_MNEMONIC_JECXZ || in.mnemonic == ZYDIS_MNEMONIC_JCXZ)) {
+                /* 67 E3 in 32-bit code: jumps on CX (Crash Tag Team Racing's loader). test cx,cx; jz +2; jmp +5 */
+                a.bytes({0x66, 0x85, 0xC9, 0x74, 0x02, 0xEB, 0x05});
+                exit_to(next + (uint32_t)o0.imm.value.s);
+                exit_to(next);
+                return END;
+            }
             if (in.address_width != 32) {
                 return FAIL;
             }

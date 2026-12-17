@@ -16,6 +16,8 @@
  * A C++ catch leaves by jumping to its continuation and never returns to
  * the dispatch: a level whose frame lies below the stack pointer is gone.
  */
+#include <ctype.h>
+#include <stdlib.h>
 #include "native/kernel/kernel.h"
 
 #include <stdio.h>
@@ -323,6 +325,37 @@ bool nc_seh_fault(NcKernel *k, NcFrame *f, uint32_t va, bool write)
     static unsigned s_logged;
     if (s_logged++ < 16) {
         nc_log("xbased-native", "seh: t%u access violation at %08x (%s %08x)", t->id, eip, write ? "write" : "read", va);
+        char hex[1500];
+        int n = 0;
+        for (uint32_t x = eip - 480; x < eip + 64 && n < (int)sizeof(hex) - 4; x++) {
+            if (nc_vm_phys(k->vm, x) == UINT32_MAX) {
+                break;
+            }
+            n += snprintf(hex + n, sizeof(hex) - (size_t)n, "%s%02x", x == eip ? "|" : "", *(const uint8_t *)nc_vm_host(k->vm, x));
+        }
+        nc_log("xbased-native", "seh: code from %08x (| marks eip): %s", eip - 480, hex);
+        {   /* debug: NC_DUMP_CODE="addr:len,..." (hex address, decimal length, up to 480) at the first fault */
+            const char *spec = getenv("NC_DUMP_CODE");
+            while (spec && *spec) {
+                char *end;
+                const uint32_t da = (uint32_t)strtoul(spec, &end, 16);
+                uint32_t dl = *end == ':' ? (uint32_t)strtoul(end + 1, &end, 0) : 256;
+                dl = dl > 480 ? 480 : dl;
+                char dh[1000];
+                int dn = 0;
+                for (uint32_t i = 0; i < dl && nc_vm_phys(k->vm, da + i) != UINT32_MAX; i++) {
+                    dn += snprintf(dh + dn, sizeof(dh) - (size_t)dn, "%02x", *(const uint8_t *)nc_vm_host(k->vm, da + i));
+                }
+                nc_log("xbased-native-code", "%08x %s", da, dh);
+                spec = *end == ',' ? end + 1 : end;
+                if (*spec && !isxdigit((unsigned char)*spec)) {
+                    break;
+                }
+            }
+        }
+        nc_log("xbased-native", "seh: eax %08x ebx %08x ecx %08x edx %08x esi %08x edi %08x ebp %08x esp %08x",
+               nc_frame_gpr(f, NC_EAX), nc_frame_gpr(f, NC_EBX), nc_frame_gpr(f, NC_ECX), nc_frame_gpr(f, NC_EDX),
+               nc_frame_gpr(f, NC_ESI), nc_frame_gpr(f, NC_EDI), nc_frame_gpr(f, NC_EBP), esp);
     }
     step(k, f, t);
     return true;

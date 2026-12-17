@@ -96,6 +96,11 @@ static bool title_update(const NcDisc *disc, const char *path, char *out, size_t
 }
 
 /* The title can't start: why, for the activity's dialog (NC_FATAL_BOOT). */
+void nc_debug_dump_image(NcCore *c);
+#ifndef _WIN32
+void nc_debug_dump_image(NcCore *c) { (void)c; }
+#endif
+
 static bool boot_failed(const char *why)
 {
     nc_hle_set_fatal(NC_FATAL_BOOT, why);
@@ -273,6 +278,7 @@ bool nc_core_boot(NcCore *c, int disc_fd)
     if (!g_boot) {
         return boot_failed("The emulated CPU couldn't start.");
     }
+    nc_debug_dump_image(c); /* NC_DUMP_IMAGE: a debug dump of the title's memory, see fault_win.c */
     nc_log("xbased-native-frontier", "stage S1 entry %08x, stack %08x-%08x, fs %08x",
            c->xbe.info.entry, g_boot->stack_limit, g_boot->stack_base, c->kernel.kpcr_va);
 

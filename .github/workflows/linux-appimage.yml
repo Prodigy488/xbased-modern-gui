@@ -1,0 +1,35 @@
+name: Linux AppImage
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version for the file name (e.g. 1.3.6.37)"
+        required: true
+jobs:
+  appimage:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: src
+      - name: Packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld cmake ninja-build pkg-config python3 zlib1g-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxss-dev libxtst-dev libxfixes-dev \
+            libxkbcommon-dev libwayland-dev wayland-protocols libegl-dev libgl-dev libdecor-0-dev \
+            libdrm-dev libgbm-dev libasound2-dev libpulse-dev libpipewire-0.3-dev libudev-dev \
+            libdbus-1-dev libibus-1.0-dev
+      - name: Dependencies
+        run: src/tools/fetch_deps.sh
+      - name: Build
+        run: |
+          cmake -S src/native -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          cmake --build build/linux --target xbased
+      - name: AppImage
+        run: src/tools/release/package_linux.sh build/linux dist "${{ inputs.version }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: appimage
+          path: dist/xbased-*-x86_64.AppImage

@@ -333,6 +333,9 @@ bool nc_x86mmio_hook(NcKernel *k, NcFrame *f, uint32_t eip)
         return false;
     }
     Op op;
+    if (nc_vm_phys(k->vm, eip) == UINT32_MAX || nc_vm_phys(k->vm, eip + 15) == UINT32_MAX) {
+        return false; /* the code isn't mapped (a section freed under the site): nothing to decode */
+    }
     if (!decode(k, f, nc_vm_host(k->vm, eip), &op)) {
         drop_site(k, eip);
         nc_frame_bypass_hook(f);

@@ -5,6 +5,7 @@
  */
 #include "native/app/ui/dash.h"
 #include "native/app/version.h"
+#include "native/app/soundtrack.h"
 #include "native/app/ui/autofix.h"
 #include "native/app/ui/console_cfg.h"
 #include "native/app/ui/dash_int.h"
@@ -2306,6 +2307,7 @@ int dash_run(SDL_Window *win, const char *exe)
     SDL_HideCursor();   /* it shows when the mouse moves (poll_input) */
     g_cursor_at = 0;
     snprintf(D.exe, sizeof(D.exe), "%s", exe);
+    st_ensure_dir(cfg_data_dir());      /* the soundtracks folder is there from the first start */
     char p[1200];
     snprintf(p, sizeof(p), "%sxbased.ini", cfg_data_dir());
     cfg_load(&D.global, p);

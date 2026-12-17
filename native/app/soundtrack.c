@@ -168,18 +168,208 @@ static void copy_wma_name(char *dst, const char *file)
     dst[31] = 0; /* the menu shows 32 characters */
 }
 
+/* the folders listed by hand in soundtracks/folders.txt (one path a line): music kept where it is */
+#define LINKS "folders.txt"
+
+static const char *base_of(const char *p)
+{
+    const char *b = p;
+    for (; *p; p++) {
+        if (*p == '/' || *p == '\\') {
+            b = p + 1;
+        }
+    }
+    return b;
+}
+
+static int is_dir_path(const char *p)
+{
+    struct stat st;
+    return !stat(p, &st) && S_ISDIR(st.st_mode);
+}
+
+static int read_links(const char *data_dir, char (*out)[1024], int cap)
+{
+    char f[1100];
+    snprintf(f, sizeof(f), "%ssoundtracks/" LINKS, data_dir);
+    FILE *fp = fopen(f, "r");
+    int n = 0;
+    char line[1100];
+    while (fp && n < cap && fgets(line, sizeof(line), fp)) {
+        size_t l = strlen(line);
+        while (l && (line[l - 1] == '\n' || line[l - 1] == '\r' || line[l - 1] == ' ')) {
+            line[--l] = 0;
+        }
+        if (l && l < 1024) {
+            snprintf(out[n++], 1024, "%s", line);
+        }
+    }
+    if (fp) {
+        fclose(fp);
+    }
+    return n;
+}
+
+static void write_links(const char *data_dir, char (*in)[1024], int n)
+{
+    char f[1100];
+    snprintf(f, sizeof(f), "%ssoundtracks/" LINKS, data_dir);
+    FILE *fp = fopen(f, "w");
+    for (int i = 0; fp && i < n; i++) {
+        fprintf(fp, "%s\n", in[i]);
+    }
+    if (fp) {
+        fclose(fp);
+    }
+}
+
+void st_ensure_dir(const char *data_dir)
+{
+    char d[1100];
+    snprintf(d, sizeof(d), "%ssoundtracks", data_dir);
+    mkdir(d, 0775);
+    char r[1200];
+    snprintf(r, sizeof(r), "%s/README.txt", d);
+    struct stat st;
+    if (stat(r, &st)) {
+        FILE *f = fopen(r, "w");
+        if (f) {
+            fputs("Custom soundtracks\r\n"
+                  "\r\n"
+                  "Each folder here is one soundtrack for the games' own soundtrack menus. Put the songs\r\n"
+                  "(mp3, flac, ogg, wav, m4a, aac, opus, wma) in a folder of their own, or add a folder\r\n"
+                  "from anywhere in Settings > Soundtracks. They are turned into what the Xbox's ripper makes\r\n"
+                  "(WMA) the next time a game starts. Songs that are not WMA need ffmpeg.exe beside xbased.\r\n",
+                  f);
+            fclose(f);
+        }
+    }
+}
+
+int st_list(const char *data_dir, StEntry *out, int cap)
+{
+    char src[1100];
+    snprintf(src, sizeof(src), "%ssoundtracks", data_dir);
+    int n = 0;
+    char *dirs[MAXST];
+    int nd = list_dir(src, dirs, MAXST, 1);
+    for (int i = 0; i < nd; i++) {
+        if (n < cap) {
+            memset(&out[n], 0, sizeof(out[n]));
+            snprintf(out[n].name, sizeof(out[n].name), "%s", dirs[i]);
+            snprintf(out[n].path, sizeof(out[n].path), "%s/%s", src, dirs[i]);
+            n++;
+        }
+        free(dirs[i]);
+    }
+    static char links[64][1024];
+    int nl = read_links(data_dir, links, 64);
+    for (int i = 0; i < nl && n < cap; i++) {
+        if (!is_dir_path(links[i])) {
+            continue;
+        }
+        int dup = 0;
+        for (int k = 0; k < n; k++) {
+            dup |= !strcasecmp(out[k].name, base_of(links[i]));
+        }
+        if (dup) {
+            continue;
+        }
+        memset(&out[n], 0, sizeof(out[n]));
+        snprintf(out[n].name, sizeof(out[n].name), "%s", base_of(links[i])[0] ? base_of(links[i]) : links[i]);
+        snprintf(out[n].path, sizeof(out[n].path), "%s", links[i]);
+        out[n].linked = 1;
+        n++;
+    }
+    for (int i = 0; i < n; i++) {
+        char *fl[MAXSONGS];
+        int c = list_dir(out[i].path, fl, MAXSONGS, 0);
+        out[i].songs = c;
+        for (int k = 0; k < c; k++) {
+            free(fl[k]);
+        }
+    }
+    return n;
+}
+
+int st_link_add(const char *data_dir, const char *path)
+{
+    static char links[64][1024];
+    st_ensure_dir(data_dir);
+    int n = read_links(data_dir, links, 63);
+    for (int i = 0; i < n; i++) {
+        if (!strcasecmp(links[i], path)) {
+            return 0;
+        }
+    }
+    if (strlen(path) >= 1024 || !is_dir_path(path)) {
+        return 0;
+    }
+    snprintf(links[n++], 1024, "%s", path);
+    write_links(data_dir, links, n);
+    return 1;
+}
+
+int st_link_remove(const char *data_dir, const char *path)
+{
+    static char links[64][1024];
+    int n = read_links(data_dir, links, 64), k = 0, hit = 0;
+    for (int i = 0; i < n; i++) {
+        if (!strcasecmp(links[i], path)) {
+            hit = 1;
+        } else if (k++ != i) {
+            memcpy(links[k - 1], links[i], 1024);
+        }
+    }
+    if (hit) {
+        write_links(data_dir, links, k);
+    }
+    return hit;
+}
+
+int st_have_ffmpeg(const char *data_dir)
+{
+    static const char *cand[] = {"%sffmpeg.exe", "%stools/ffmpeg.exe", NULL};
+    for (int i = 0; cand[i]; i++) {
+        char p[1100];
+        struct stat st;
+        snprintf(p, sizeof(p), cand[i], data_dir);
+        if (!stat(p, &st)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 void st_import(const char *data_dir, const char *hdd)
 {
     char src[1024], root[1024], music[1024], stamp[1100];
+    st_ensure_dir(data_dir);
     snprintf(src, sizeof(src), "%ssoundtracks", data_dir);
-    char *albums[MAXST];
-    int na = list_dir(src, albums, MAXST, 1);
-    if (!na) {
-        return;
+    static StEntry ents[MAXST];
+    char *albums[MAXST], *apath[MAXST];
+    int na = st_list(data_dir, ents, MAXST);
+    for (int a = 0; a < na; a++) {
+        albums[a] = strdup(ents[a].name);
+        apath[a] = strdup(ents[a].path);
     }
     snprintf(root, sizeof(root), "%s/Partition1/TDATA/fffe0000", hdd);
     snprintf(music, sizeof(music), "%s/music", root);
     snprintf(stamp, sizeof(stamp), "%s/.xbased-stamp", root);
+    if (!na) {
+        struct stat sst;
+        if (!stat(stamp, &sst)) {     /* the last one taken out: the import goes too */
+            char cmd[1200];
+            snprintf(cmd, sizeof(cmd), "rmdir /s /q \"%s\"", root);
+            for (char *c = cmd; *c; c++) {
+                if (*c == '/') {
+                    *c = '\\';
+                }
+            }
+            free(run(cmd, 0));
+        }
+        return;
+    }
 
     /* what's there now */
     uint32_t sig = 2166136261u;
@@ -187,7 +377,7 @@ void st_import(const char *data_dir, const char *hdd)
     int nf[MAXST];
     for (int a = 0; a < na; a++) {
         char d[1024];
-        snprintf(d, sizeof(d), "%s/%s", src, albums[a]);
+        snprintf(d, sizeof(d), "%s", apath[a]);
         nf[a] = list_dir(d, fl[a], MAXSONGS, 0);
         sig = sig_add(sig, albums[a], 0);
         for (int i = 0; i < nf[a]; i++) {
@@ -260,7 +450,7 @@ void st_import(const char *data_dir, const char *hdd)
         for (int i = 0; i < nf[a] && n < MAXSONGS; i++) {
             Song *s = &songs[a][n];
             char in[1024], out[1100];
-            snprintf(in, sizeof(in), "%s/%s/%s", src, albums[a], fl[a][i]);
+            snprintf(in, sizeof(in), "%s/%s", apath[a], fl[a][i]);
             int ms = 0, wma2 = 0, known = ff[0] ? probe(ff, in, &ms, &wma2) : 0;
             const char *dot = strrchr(fl[a][i], '.');
             int is_wma = dot && !strcasecmp(dot, ".wma");
@@ -351,5 +541,6 @@ done:
             free(fl[a][i]);
         }
         free(albums[a]);
+        free(apath[a]);
     }
 }

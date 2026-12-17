@@ -11,6 +11,7 @@
 #include "native/app/ui/input_map.h"
 #include "native/app/mod_fit.h"
 #include "native/app/win_mods.h"
+#include "native/app/soundtrack.h"
 #include "native/core/xcheat.h"
 
 #include <ctype.h>
@@ -29,6 +30,27 @@ int nc_io_title_device_mode(uint32_t title_id, const char *name); /* native/kern
 /* a game folder (or file) to take out of the library, once the user says so */
 static char g_unlist[1024], g_unlist_q[1200];
 static bool g_unlist_file;
+
+/* the Soundtracks tab: folders of music, kept where they are (soundtrack.c lists and imports them) */
+static char g_st_drop[1024], g_st_q[1300];
+static double g_st_seen = -100;
+
+static void st_drop_yes(Dash *d)
+{
+    (void)d;
+    st_link_remove(cfg_data_dir(), g_st_drop);
+    g_st_seen = -100;
+}
+
+static void SDLCALL st_pick_cb(void *ud, const char *const *files, int filter)
+{
+    (void)ud;
+    (void)filter;
+    if (files && files[0] && st_link_add(cfg_data_dir(), files[0])) {
+        g_st_seen = -100;
+        dash_toast(T(S_ST_ADDED));
+    }
+}
 
 static void unlist_yes(Dash *d)
 {
@@ -263,9 +285,9 @@ void scr_settings(void)
 {
     const float W = ui_w(), H = ui_h();
     draw_header(T(S_SETTINGS), NULL);
-    static const enum UiStr tabs[] = {S_VIDEO, S_AUDIO, S_SYSTEM, S_INTERFACE, S_CONTROLS, S_HOTKEYS};
+    static const enum UiStr tabs[] = {S_VIDEO, S_AUDIO, S_SYSTEM, S_INTERFACE, S_CONTROLS, S_HOTKEYS, S_SOUNDTRACKS};
     D.editing_game = false;
-    tab_bar(tabs, 6);
+    tab_bar(tabs, 7);
     List l;
     list_begin(&l, 74, 196, W - 148, H - 290, 58);
     (void)video_mode_name;
@@ -527,13 +549,54 @@ void scr_settings(void)
             SDL_OpenURL(url);
         }
         break;
+    case 6: {
+        static StEntry ents[48];
+        static int nents;
+        const char *dd = cfg_data_dir();
+        if (ui_time() - g_st_seen > 1.5) {
+            st_ensure_dir(dd);
+            nents = st_list(dd, ents, 48);
+            g_st_seen = ui_time();
+        }
+        list_row(&l, T(S_ST_NOTE), NULL, NULL);
+        for (int i = 0; i < nents; i++) {
+            char val[96];
+            snprintf(val, sizeof(val), T(S_ST_SONGS), ents[i].songs);
+            if (list_row(&l, ents[i].name, val, NULL) || (list_selected(&l) && D.in.x)) {
+                if (ents[i].linked) {
+                    snprintf(g_st_drop, sizeof(g_st_drop), "%s", ents[i].path);
+                    snprintf(g_st_q, sizeof(g_st_q), T(S_ST_REMOVE_Q), ents[i].name);
+                    dash_ask(g_st_q, st_drop_yes);
+                } else {
+                    dash_toast(T(S_ST_DELETE_HAND));
+                }
+                break;
+            }
+        }
+        if (list_row(&l, T(S_ST_ADD), "+", NULL)) {
+            dash_browse_dir(T(S_ST_ADD), st_pick_cb, NULL);
+        }
+        if (list_row(&l, T(S_ST_OPEN), NULL, NULL)) {
+            char dir[600], url[640];
+            snprintf(dir, sizeof(dir), "%ssoundtracks", dd);
+            snprintf(url, sizeof(url), "file:///%s", dir);
+            for (char *c = url; *c; c++) {
+                if (*c == '\\') {
+                    *c = '/';
+                }
+            }
+            SDL_OpenURL(url);
+        }
+        list_row(&l, T(S_ST_FFMPEG), st_have_ffmpeg(dd) ? T(S_ST_FOUND) : T(S_ST_MISSING), NULL);
+        break;
+    }
     }
     list_end(&l);
     if (D.in.back) {
         dash_save_cfg();
         dash_pop();
     }
-    draw_hints(T(S_CHANGE), T(S_BACK), D.tab == 3 ? T(S_REMOVE) : NULL, NULL);
+    draw_hints(T(S_CHANGE), T(S_BACK), D.tab == 3 || D.tab == 6 ? T(S_REMOVE) : NULL, NULL);
 }
 
 /* ------------------------------------------------------------ a game's */

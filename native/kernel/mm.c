@@ -1209,6 +1209,9 @@ static uint64_t MmQueryStatistics(NcKernel *k, NcFrame *f, const uint32_t *a)
                    (total - used) * 4, avail * 4);
         }
     }
+    if (getenv("NC_MM_MAP")) { /* debug: the physical map at each query */
+        log_phys_map(k);
+    }
     const uint32_t s[9] = {0x24, total, avail, committed, reserved, 0, k->pool_len / NC_PAGE, 0, image};
     memcpy(nc_vm_host(k->vm, a[0]), s, sizeof(s));
     return NC_STATUS_SUCCESS;

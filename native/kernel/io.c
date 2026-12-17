@@ -290,6 +290,9 @@ static bool wildcard(const char *pat, const char *s)
     if (!*pat) {
         return !*s;
     }
+    if (pat[0] == '.' && !pat[1] && !*s) {
+        return true; /* a trailing dot matches a name with no extension: "*." (Trivial Pursuit's language folders) */
+    }
     if (*pat == '*') {
         for (;; s++) {
             if (wildcard(pat + 1, s)) {

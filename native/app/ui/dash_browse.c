@@ -55,6 +55,7 @@ typedef struct Listing {
 
 static struct {
     bool games;                     /* adding to the library (else one file picked) */
+    bool dirpick;                   /* one folder picked (the one open), handed to cb */
     char title[160];
     char exts[96];                  /* ";iso;chd;" (lower case), "" any */
     SDL_DialogFileCallback cb;
@@ -722,6 +723,7 @@ static void start(const char *title, const char *exts, bool games, SDL_DialogFil
         }
     }
     B.games = games;
+    B.dirpick = false;
     B.cb = cb;
     B.ud = ud;
     B.all = false;
@@ -745,6 +747,12 @@ void dash_browse_games(void)
 void dash_browse_file(const char *title, const char *exts, SDL_DialogFileCallback cb, void *ud)
 {
     start(title, exts, false, cb, ud);
+}
+
+void dash_browse_dir(const char *title, SDL_DialogFileCallback cb, void *ud)
+{
+    start(title, "xbnone", false, cb, ud);      /* an extension no file has: only the folders */
+    B.dirpick = true;
 }
 
 /* ------------------------------------------------------------ drawing */
@@ -922,8 +930,8 @@ void scr_browse(void)
     const float prow = 58, frow = 54;
 
     /* the bar over the folder: its name, and adding it */
-    const bool can_add_dir = B.games && B.cwd[0];
-    const bool dir_in = can_add_dir && in_library(B.cwd, true);
+    const bool can_add_dir = (B.games || B.dirpick) && B.cwd[0];
+    const bool dir_in = B.games && can_add_dir && in_library(B.cwd, true);
     float bx = 0, bw = 0;
     {
         const char *name = B.cwd[0] ? base_name(B.cwd) : T(S_BR_PLACES);
@@ -1112,6 +1120,18 @@ void scr_browse(void)
         B.focus = 1;
     }
     if (in.x && can_add_dir && !B.loading) {
+        if (B.dirpick) {
+            SDL_DialogFileCallback cb = B.cb;
+            void *ud = B.ud;
+            char chosen[PATH_MAX_B];
+            snprintf(chosen, sizeof(chosen), "%s", B.cwd);
+            dash_pop();
+            if (cb) {
+                const char *list[2] = {chosen, NULL};
+                cb(ud, list, 0);
+            }
+            return;
+        }
         add_folder(B.cwd);
     }
     if (in.y && B.exts[0]) {
