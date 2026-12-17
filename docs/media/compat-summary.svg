@@ -3,17 +3,17 @@
 <text x="24" y="38" fill="#e6edf3" font-size="20" font-weight="700">xbased compatibility: 716 games tested</text>
 <text x="24" y="60" fill="#8b949e" font-size="12">Each game was booted and left running with a few button presses (a smoke test, not a playthrough)</text>
 <clipPath id="c"><rect x="24" y="76" width="712" height="26" rx="6"/></clipPath><g clip-path="url(#c)">
-<rect x="24.0" y="76" width="693.1" height="26" fill="#3fb950"/>
-<rect x="717.1" y="76" width="2.0" height="26" fill="#d29922"/>
-<rect x="719.1" y="76" width="7.0" height="26" fill="#db6d28"/>
-<rect x="726.1" y="76" width="9.9" height="26" fill="#f85149"/>
+<rect x="24.0" y="76" width="698.1" height="26" fill="#3fb950"/>
+<rect x="722.1" y="76" width="1.0" height="26" fill="#d29922"/>
+<rect x="723.1" y="76" width="6.0" height="26" fill="#db6d28"/>
+<rect x="729.1" y="76" width="7.0" height="26" fill="#f85149"/>
 </g>
-<rect x="24" y="122" width="12" height="12" rx="3" fill="#3fb950"/><text x="42" y="133" fill="#e6edf3" font-size="13">Boots and runs: <tspan font-weight="700">697</tspan> (97.3%)</text>
-<rect x="210" y="122" width="12" height="12" rx="3" fill="#d29922"/><text x="228" y="133" fill="#e6edf3" font-size="13">Black screen in the test: <tspan font-weight="700">2</tspan> (0.3%)</text>
-<rect x="466" y="122" width="12" height="12" rx="3" fill="#db6d28"/><text x="484" y="133" fill="#e6edf3" font-size="13">Exited in the test: <tspan font-weight="700">7</tspan> (1.0%)</text>
-<rect x="680" y="122" width="12" height="12" rx="3" fill="#f85149"/><text x="698" y="133" fill="#e6edf3" font-size="13">Crashed in the test: <tspan font-weight="700">10</tspan> (1.4%)</text>
+<rect x="24" y="122" width="12" height="12" rx="3" fill="#3fb950"/><text x="42" y="133" fill="#e6edf3" font-size="13">Boots and runs: <tspan font-weight="700">702</tspan> (98.0%)</text>
+<rect x="210" y="122" width="12" height="12" rx="3" fill="#d29922"/><text x="228" y="133" fill="#e6edf3" font-size="13">Black screen in the test: <tspan font-weight="700">1</tspan> (0.1%)</text>
+<rect x="466" y="122" width="12" height="12" rx="3" fill="#db6d28"/><text x="484" y="133" fill="#e6edf3" font-size="13">Exited in the test: <tspan font-weight="700">6</tspan> (0.8%)</text>
+<rect x="680" y="122" width="12" height="12" rx="3" fill="#f85149"/><text x="698" y="133" fill="#e6edf3" font-size="13">Crashed in the test: <tspan font-weight="700">7</tspan> (1.0%)</text>
 <text x="24" y="165" fill="#8b949e" font-size="13">Formats tested:</text>
-<text x="140" y="165" fill="#e6edf3" font-size="13"><tspan font-weight="700">CCI</tspan> 532 (523 run)</text>
+<text x="140" y="165" fill="#e6edf3" font-size="13"><tspan font-weight="700">CCI</tspan> 532 (528 run)</text>
 <text x="310" y="165" fill="#e6edf3" font-size="13"><tspan font-weight="700">XISO</tspan> 11 (11 run)</text>
 <text x="480" y="165" fill="#e6edf3" font-size="13"><tspan font-weight="700">XBE</tspan> 173 (163 run)</text>
 </svg>

@@ -9,17 +9,17 @@
 - **716 games**, in the three forms xbased reads from a games folder: **CCI** (compressed XISO, 532), **XISO** (`.iso`, 11), and **XBE** (an extracted game folder with a `default.xbe`, 173; xbased builds an XISO image of the folder first, and the test boots that).
 - Every game was started from cold, left for about 30 seconds, and given a few Enter / Space presses to get past title screens. Every game that did not show a picture in that time (a black screen, or the program ending) was then run again for up to 80 seconds, with the test following a game that restarts itself (an installer or launcher starting the real game). The second result is the one listed.
 - A game that exists in more than one form (for example as a CCI and as a folder) is listed once, with its best result. Folders that hold only a launcher (an ISO loader that looks for a disc image somewhere else) are not games and are left out.
-- Versions: CCI and XISO first run on xbased 1.3.6.17, XBE folders on 1.3.6.19; the retest of the games that did not pass was on 1.3.6.19.
+- Versions: CCI and XISO first run on xbased 1.3.6.17, XBE folders on 1.3.6.19; the retest of the games that did not pass was on 1.3.6.19. Five of those (Crash Tag Team Racing, Hitman 2, Land of the Dead, Midway Arcade Treasures 3, Pulse Racer) were fixed since and re-checked by hand on 1.3.6.38; they are listed as booting. Rainbow Six: Lockdown no longer crashes the emulator but still stalls at its first screen, so it stays on the list.
 - **This is a smoke test, not a playthrough.** "Boots and runs" means the game started, drew frames and was still running. It does not mean the game is bug-free or that it plays well from start to finish. A game listed as not working may only need input the test did not give it.
 
 ## Key
 
 | | Status | Meaning |
 |---|---|---|
-| 🟢 | Boots and runs | Running, with a picture (697) |
-| 🟡 | Black screen in the test | Running, but the picture was still black after 80 seconds (2) |
-| 🟠 | Exited in the test | The game ended on its own, or returned to the dashboard (7) |
-| 🔴 | Crashed in the test | The emulator stopped with an access violation (10) |
+| 🟢 | Boots and runs | Running, with a picture (702) |
+| 🟡 | Black screen in the test | Running, but the picture was still black after 80 seconds (1) |
+| 🟠 | Exited in the test | The game ended on its own, or returned to the dashboard (6) |
+| 🔴 | Crashed in the test | The emulator stopped with an access violation (7) |
 
 FPS is the average of the last readings; 60 is NTSC games, 50 is PAL games, 30 is a game that runs at 30 on a real Xbox.
 
@@ -29,16 +29,11 @@ These did not pass the test. **Some of them are reported to work fine when playe
 
 | Game | Format | Status | FPS |
 |---|---|---|---|
-| Crash Tag Team Racing | CCI | 🟡 Black screen in the test | 50 |
 | DiabloX | XBE folder | 🟠 Exited in the test | 60 |
 | Doom Legacy | XBE folder | 🔴 Crashed in the test | 60 |
 | Ed, Edd n Eddy: The MIS-EDventures | CCI | 🟠 Exited in the test | 60 |
 | Finding Nemo | CCI | 🔴 Crashed in the test | 60 |
-| Hitman2: Silent Assassin | CCI | 🟠 Exited in the test | 60 |
-| Land of the Dead | CCI | 🔴 Crashed in the test | 50 |
-| Midway Arcade Treasures 3 | CCI | 🔴 Crashed in the test | 50 |
 | Out of This World X | XBE folder | 🟠 Exited in the test | 12 |
-| Pulse Racer | CCI | 🔴 Crashed in the test | 60 |
 | Quake III Arena | XBE folder | 🔴 Crashed in the test | 55 |
 | Rainbow Six - Critical Hour | XBE folder | 🔴 Crashed in the test | 30 |
 | Rainbow Six - Lockdown | XBE folder | 🔴 Crashed in the test | 30 |
@@ -195,7 +190,7 @@ These did not pass the test. **Some of them are reported to work fine when playe
 | Crash &#x27;n&#x27; Burn | CCI | 🟢 Boots and runs | 60 |
 | Crash Bandicoot: tWoC | CCI | 🟢 Boots and runs | 50 |
 | Crash Nitro Kart | CCI | 🟢 Boots and runs | 50 |
-| Crash Tag Team Racing | CCI | 🟡 Black screen in the test | 50 |
+| Crash Tag Team Racing | CCI | 🟢 Boots and runs | 50 |
 | Crash Twinsanity | CCI | 🟢 Boots and runs | 60 |
 | CRAZY TAXI 3 High Roller | CCI | 🟢 Boots and runs | 60 |
 | CrimeLife | CCI | 🟢 Boots and runs | 33 |
@@ -344,7 +339,7 @@ These did not pass the test. **Some of them are reported to work fine when playe
 | High Rollers Casino | CCI | 🟢 Boots and runs | 60 |
 | Hitman Blood Money | CCI | 🟢 Boots and runs | 60 |
 | Hitman Contracts | CCI | 🟢 Boots and runs | 52 |
-| Hitman2: Silent Assassin | CCI | 🟠 Exited in the test | 60 |
+| Hitman2: Silent Assassin | CCI | 🟢 Boots and runs | 60 |
 | Hoops 2K6 | CCI | 🟢 Boots and runs | 60 |
 | Hoops 2K7 | CCI | 🟢 Boots and runs | 50 |
 | Hot Wheels Stunt Track Challenge | CCI | 🟢 Boots and runs | 40 |
@@ -386,7 +381,7 @@ These did not pass the test. **Some of them are reported to work fine when playe
 | KOTT2 | CCI | 🟢 Boots and runs | 50 |
 | Kung Fu Chaos | CCI | 🟢 Boots and runs | 50 |
 | LA Rush | CCI | 🟢 Boots and runs | 50 |
-| Land of the Dead | CCI | 🔴 Crashed in the test | 50 |
+| Land of the Dead | CCI | 🟢 Boots and runs | 50 |
 | Legends of Wrestling | CCI | 🟢 Boots and runs | 50 |
 | Legends of Wrestling 2 | CCI | 🟢 Boots and runs | 60 |
 | Lego Star Wars | CCI | 🟢 Boots and runs | 50 |
@@ -428,7 +423,7 @@ These did not pass the test. **Some of them are reported to work fine when playe
 | Midnight Club 2 | CCI | 🟢 Boots and runs | 50 |
 | Midnight Club 3: DUB edition | CCI | 🟢 Boots and runs | 60 |
 | Midtown Madness 3 | CCI | 🟢 Boots and runs | 60 |
-| Midway Arcade Treasures 3 | CCI | 🔴 Crashed in the test | 50 |
+| Midway Arcade Treasures 3 | CCI | 🟢 Boots and runs | 50 |
 | Mike Tyson Heavyweight Boxing | CCI | 🟢 Boots and runs | 60 |
 | Minority Report | CCI | 🟢 Boots and runs | 60 |
 | MK Deadly Alliance | CCI | 🟢 Boots and runs | 49 |
@@ -525,7 +520,7 @@ These did not pass the test. **Some of them are reported to work fine when playe
 | PsiOps | CCI | 🟢 Boots and runs | 50 |
 | PSO | CCI | 🟢 Boots and runs | 60 |
 | Psychonauts | CCI | 🟢 Boots and runs | 50 |
-| Pulse Racer | CCI | 🔴 Crashed in the test | 60 |
+| Pulse Racer | CCI | 🟢 Boots and runs | 60 |
 | PUMP IT UP: EXCEED | CCI | 🟢 Boots and runs | 60 |
 | Pure Pinball | CCI | 🟢 Boots and runs | 50 |
 | Quake II | XBE folder | 🟢 Boots and runs | 60 |
