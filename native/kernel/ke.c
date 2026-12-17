@@ -1194,6 +1194,9 @@ static uint64_t NtYieldExecution(NcKernel *k, NcFrame *f, const uint32_t *a)
 /* RtlInitializeCriticalSection(CriticalSection) */
 static uint64_t RtlInitializeCriticalSection(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
+    if (!nc_kernel_resident(k, a[0], 28, true)) {
+        return 0; /* the title's handler commits the page, then this runs again */
+    }
     init_header(k, a[0], OBJ_SYNCHRONIZATION_EVENT, 4, 0);
     nc_vm_wr32(k->vm, a[0] + CS_LOCK_COUNT, 0xFFFFFFFFu);
     nc_vm_wr32(k->vm, a[0] + CS_RECURSION, 0);

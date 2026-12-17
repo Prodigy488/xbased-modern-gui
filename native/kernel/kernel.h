@@ -639,6 +639,8 @@ bool nc_xc_security_sector(NcKernel *k, uint8_t *d, uint32_t n);
 /* Where the hard disk's partitions live on the host (PartitionN under it). */
 void nc_io_set_hdd_root(const char *path);
 const char *nc_io_hdd_root(void);
+/* A file a title needs that a fresh console would lack (see io.c). */
+void nc_io_seed_title_files(uint32_t title_id);
 /* A file on a hard disk partition ("\Device\Harddisk0\Partition2\xboxdash.xbe",
  * names matched as FATX does): its host path in out; false when the path
  * isn't on a partition or names no file. */

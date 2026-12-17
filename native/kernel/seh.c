@@ -353,9 +353,18 @@ bool nc_seh_fault(NcKernel *k, NcFrame *f, uint32_t va, bool write)
                 }
             }
         }
+        {
+            char calls[96];
+            nc_kernel_frame_chain(k, f, calls, sizeof(calls));
+            nc_log("xbased-native", "seh: frames%s", calls);
+        }
         nc_log("xbased-native", "seh: eax %08x ebx %08x ecx %08x edx %08x esi %08x edi %08x ebp %08x esp %08x",
                nc_frame_gpr(f, NC_EAX), nc_frame_gpr(f, NC_EBX), nc_frame_gpr(f, NC_ECX), nc_frame_gpr(f, NC_EDX),
                nc_frame_gpr(f, NC_ESI), nc_frame_gpr(f, NC_EDI), nc_frame_gpr(f, NC_EBP), esp);
+    }
+    else if (s_logged < 600) {
+        s_logged++;
+        nc_log("xbased-native", "seh: t%u AV at %08x (%s %08x) esp %08x", t->id, eip, write ? "write" : "read", va, esp);
     }
     step(k, f, t);
     return true;

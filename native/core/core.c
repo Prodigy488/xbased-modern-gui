@@ -249,6 +249,7 @@ bool nc_core_boot(NcCore *c, int disc_fd)
         }
         nc_io_title_device_time(c->xbe.info.title_id, name);
     }
+    nc_io_seed_title_files(c->xbe.info.title_id);
 
     NcCpuConfig cfg = {
         .membase = c->vm.base,

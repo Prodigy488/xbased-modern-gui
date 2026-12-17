@@ -1607,6 +1607,12 @@ bool nc_kernel_resident(NcKernel *k, uint32_t va, uint32_t len, bool write)
             k->redirected = true;
             return false;
         }
+        /* No pager: the kernel's access violation goes to the thread's exception handlers (Rainbow Six:
+         * Lockdown commits its heap from one, and a critical section sits in a page not committed yet) */
+        if (k->in_call && k->frame && nc_seh_fault(k, k->frame, p, write)) {
+            k->redirected = true;
+            return false;
+        }
         break; /* nothing maps it: the access fails */
     }
     return true;

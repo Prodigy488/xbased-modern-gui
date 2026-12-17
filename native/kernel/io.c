@@ -570,6 +570,31 @@ static bool mkdirs(const char *path)
     return mkdir(tmp, 0775) == 0 || errno == EEXIST;
 }
 
+/* Files a title expects to find on the cache partition that a fresh console
+ * would also lack, where the title then reads from address 0 (valid on the
+ * console, zeros): Midway Arcade Treasures 3 loads "Z:\\mat3savesoft.dat" and,
+ * when there is none, copies its 252 settings bytes from a null pointer, which
+ * here is an access violation. An empty (all-zero) settings file stands in. */
+void nc_io_seed_title_files(uint32_t title_id)
+{
+    if (title_id != 0x4d57002du) {
+        return;
+    }
+    char path[600];
+    snprintf(path, sizeof(path), "%s/Partition5", g_hdd_root);
+    mkdirs(path);
+    snprintf(path, sizeof(path), "%s/Partition5/mat3savesoft.dat", g_hdd_root);
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        FILE *fp = fopen(path, "wb");
+        if (fp) {
+            uint8_t zero[252] = {0};
+            fwrite(zero, 1, sizeof(zero), fp);
+            fclose(fp);
+        }
+    }
+}
+
 /* Names the console's FATX takes that a Windows host can't hold: one
  * ending in spaces or dots (Windows drops them, and the name becomes
  * another) and the device names (CON, NUL, COM1 and the like, with or
@@ -2660,6 +2685,9 @@ static uint64_t NtSetInformationFile(NcKernel *k, NcFrame *f, const uint32_t *a)
     case 20: { /* FileEndOfFileInformation */
         memcpy(&v, in, 8);
         const uint64_t was = file_size(nf);
+        if (g_trace_io) {
+            nc_log("xbased-native-io", "end of file of %s: %llu -> %llu", nf->path, (unsigned long long)was, (unsigned long long)v);
+        }
         if (nf->kind != F_HOST || nf->fd < 0 || !handle_can_write(nf, "end of file of") ||
             ftruncate(nf->fd, (off_t)v) != 0) {
             st = STATUS_ACCESS_DENIED;

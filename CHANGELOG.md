@@ -1,3 +1,10 @@
+## 1.3.6.38 (Modern GUI fork)
+
+- Midway Arcade Treasures 3: boots to its game-select menu and plays Hydro Thunder. The game copies its settings from a file that is missing on a fresh disk (it read a null pointer, which only works on the console), so xbased now creates that file; and the GPU address range is wider, since Hydro Thunder probes it past the end of RAM.
+- Hitman 2: Silent Assassin: no longer crashes 40-50 seconds after the main menu. Contiguous memory blocks could be moved when a later allocation needed room, which pulled the ground from under the game's Direct3D bookkeeping; they now stay put.
+- Rainbow Six: Lockdown: xbased itself no longer closes with a host crash (a kernel call wrote to a page the game commits from its own fault handler); such faults now go to the game's handler. The game reaches its ESRB screen but still stalls there.
+- Debug aids: NC_WATCH_POOL=<addr> logs pool blocks covering an address; NC_WATCH_PHYS=<page> logs physical page moves.
+
 ## 1.3.6.37 (Modern GUI fork)
 
 - New Settings > Soundtracks tab: add any folder of songs (it stays where it is; nothing is copied) or drop folders into the soundtracks folder. The soundtracks folder, with a short README, is created at first start and ships in the zip.

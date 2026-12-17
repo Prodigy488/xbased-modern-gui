@@ -8,6 +8,8 @@
  */
 #include "native/kernel/kernel.h"
 
+#include <stdlib.h>
+
 #define POOL_ALIGN 16u
 #define POOL_CHUNK 0x10000u
 
@@ -49,7 +51,13 @@ uint32_t nc_pool_alloc(NcKernel *k, uint32_t size)
             memmove(r, r + 1, (k->pool_nfree - i - 1) * sizeof(*r));
             k->pool_nfree--;
         }
-        memset(nc_vm_host(k->vm, va), 0, size);
+        static int nozero = -1;
+        if (nozero < 0) {
+            nozero = getenv("NC_POOL_NOZERO") != NULL;
+        }
+        if (!nozero) {
+            memset(nc_vm_host(k->vm, va), 0, size);
+        }
         return va;
     }
     if (pool_grow(k, size)) {

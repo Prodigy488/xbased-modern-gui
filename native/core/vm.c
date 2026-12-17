@@ -2,6 +2,7 @@
  * xbased native core — guest memory.
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include "native/core/vm.h"
 #include "hw/xbox/hle/uma/uma.h"
 
@@ -132,6 +133,12 @@ bool nc_vm_init(NcVm *vm, uint32_t ram_size)
     if (!nc_vm_map(vm, NC_CONTIG_WINDOW, 0, ram_size) || !nc_vm_map(vm, NC_GPU_WINDOW, 0, ram_size)) {
         return false;
     }
+    /* The aperture is wider than a retail console's 64 MiB: what lies past the
+     * RAM reads as RAM again (Hydro Thunder in Midway Arcade Treasures 3 probes
+     * the aperture at doubling offsets and faulted past the end). */
+    if (ram_size <= (64u << 20)) {
+        nc_vm_map(vm, NC_GPU_WINDOW + ram_size, 0, ram_size);
+    }
     vm->ram = vm->base + NC_CONTIG_WINDOW;
 
     /* Physical memory below the kernel image (0x10000) is never handed out,
@@ -162,7 +169,7 @@ bool nc_vm_map(NcVm *vm, uint32_t va, uint32_t pa, uint32_t len)
         return false;
     }
 #endif
-    const bool window = va == NC_CONTIG_WINDOW || va == NC_GPU_WINDOW;
+    const bool window = va == NC_CONTIG_WINDOW || va == NC_GPU_WINDOW || va == NC_GPU_WINDOW + vm->ram_size;
     for (uint32_t off = 0; off < len; off += NC_PAGE) {
         const uint32_t page = (pa + off) / NC_PAGE;
         vm->pte[(va + off) / NC_PAGE] = (pa + off) | NC_PTE_VALID;
@@ -559,6 +566,7 @@ uint32_t nc_vm_alloc_phys_compact(NcVm *vm, uint32_t len, uint32_t lo, uint32_t 
         (*moved)++;
     }
     memset(vm->page_used + best, 1, pages);
+    memset(vm->pin + best, NC_PIN_KNOWN, pages); /* a contiguous block never moves (see nc_vm_alloc_phys_top) */
     return best * NC_PAGE;
 }
 
@@ -641,6 +649,11 @@ uint32_t nc_vm_alloc_phys_top(NcVm *vm, uint32_t len, uint32_t lo, uint32_t hi, 
     }
     check_unmapped(vm, p, pages, __builtin_return_address(0));
     memset(vm->page_used + p, 1, pages);
+    /* What this hands out (contiguous blocks, the kernel's pool) is reached through the window and never
+     * moves. A title that builds its own page tables maps all of RAM at an alias of its own, which names a
+     * VA for every page (the reverse map): without the pin the next window took a block's pages as
+     * movable ones and moved them from under it (Hitman 2's Direct3D page tracker read zeros). */
+    memset(vm->pin + p, NC_PIN_KNOWN, pages);
     return p * NC_PAGE;
 }
 

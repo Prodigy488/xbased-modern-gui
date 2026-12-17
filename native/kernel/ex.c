@@ -51,16 +51,37 @@ static uint32_t pool_alloc(NcKernel *k, uint32_t size)
     return p + POOL_HDR;
 }
 
+/* debug: NC_WATCH_POOL=<hex address> logs each pool block allocated or freed over it, with the caller */
+static void pool_watch(NcKernel *k, NcFrame *f, const char *what, uint32_t p, uint32_t size)
+{
+    static uint32_t at;
+    static bool read;
+    if (!read) {
+        read = true;
+        const char *w = getenv("NC_WATCH_POOL");
+        at = w ? (uint32_t)strtoul(w, NULL, 16) : 0;
+    }
+    if (at && at >= p && at < p + size) {
+        char calls[96];
+        nc_kernel_frame_chain(k, f, calls, sizeof(calls));
+        nc_log("xbased-native-mm", "pool %s %08x+%x over %08x | frames%s", what, p, size, at, calls);
+    }
+}
+
 /* ExAllocatePool(NumberOfBytes) */
 static uint64_t ExAllocatePool(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
-    return pool_alloc(k, a[0]);
+    const uint32_t p = pool_alloc(k, a[0]);
+    pool_watch(k, f, "alloc", p, a[0]);
+    return p;
 }
 
 /* ExAllocatePoolWithTag(NumberOfBytes, Tag) */
 static uint64_t ExAllocatePoolWithTag(NcKernel *k, NcFrame *f, const uint32_t *a)
 {
-    return pool_alloc(k, a[0]);
+    const uint32_t p = pool_alloc(k, a[0]);
+    pool_watch(k, f, "alloc", p, a[0]);
+    return p;
 }
 
 /* ExFreePool(P) */
@@ -69,6 +90,7 @@ static uint64_t ExFreePool(NcKernel *k, NcFrame *f, const uint32_t *a)
     if (a[0]) {
         const uint32_t hdr = a[0] - POOL_HDR;
         const uint32_t size = nc_vm_rd32(k->vm, hdr) + POOL_HDR;
+        pool_watch(k, f, "free", a[0], size);
         if (nc_vm_rd32(k->vm, hdr + 4) == POOL_PAGES) {
             const uint32_t len = nc_align_up(size, NC_PAGE);
             nc_vm_wr32(k->vm, hdr + 4, 0);
