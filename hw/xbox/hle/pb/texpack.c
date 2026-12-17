@@ -138,6 +138,13 @@ static bool file_there(const char *path)
     return f != NULL;
 }
 
+/* The Return of the King (4541003E): the upscaler's pictures there smear the big wall, rock and tower faces into
+ * streaks (seen at the siege ladder; the pictures themselves are right), so only a pack of your own is used. */
+static bool auto_ok(void)
+{
+    return g_hle.title.xbe.title_id != 0x4541003Eu;
+}
+
 bool hle_texpack_has(uint64_t hash)
 {
     if (set_has(&g_refused, hash) || (!live() && set_has(&g_absent, hash))) {
@@ -150,7 +157,7 @@ bool hle_texpack_has(uint64_t hash)
     g_autofree char *aut = g_strdup_printf("%sauto/%016llx.png", pack_dir(), (unsigned long long)hash);
     g_autofree char *bad = g_strdup_printf("%sauto/%016llx.bad", pack_dir(), (unsigned long long)hash);
     /* the upscaler's: once it is whole (two seconds since it was written to) */
-    const bool there = file_there(own) || (file_age(aut) >= 2.0 && !file_there(bad));
+    const bool there = file_there(own) || (auto_ok() && file_age(aut) >= 2.0 && !file_there(bad));
     if (there) {
         set_add(&g_present, hash);
     } else if (!live()) {
@@ -223,6 +230,9 @@ uint8_t *hle_texpack_load(uint64_t hash, uint32_t *w, uint32_t *h, bool *from_au
     bool made = false;
     if (!g_file_get_contents(path, &file, &len, NULL) || !file) {
         g_free(path);
+        if (!auto_ok()) {
+            return NULL;
+        }
         path = g_strdup_printf("%sauto/%016llx.png", pack_dir(), (unsigned long long)hash);
         made = true;
         if (!g_file_get_contents(path, &file, &len, NULL) || !file) {

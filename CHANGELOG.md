@@ -1,3 +1,9 @@
+## 1.3.6.35 (Modern GUI fork)
+
+- The Lord of the Rings: The Return of the King: the automatic texture upscaler's pictures are no longer used in this game. They smeared the big wall, rock and tower faces into streaks (at the siege ladder and the climb). The game's own textures, and any texture pack you add yourself, are used as before.
+
+- Area 51: ran at about 7 fps in the first level and now runs at 30. The main thread runs at the lowest priority and waits in a loop for threads above it, which only got the CPU at the end of its 20 ms slice. A thread below normal priority now has a 0.3 ms slice, so those threads run at once. Threads at normal priority and above are unchanged.
+
 ## 1.3.6.34 (Modern GUI fork)
 
 - Custom soundtracks: put one folder of music per soundtrack in a `soundtracks` folder beside xbased (mp3, flac, ogg, wav, m4a, aac, opus, wma). At launch xbased builds the dashboard's soundtrack store (`TDATA/fffe0000/music` with an `ST.DB`) for the games, and again only when the folders change. Songs become WMA v2 at 128 kbit/s as the Xbox's own ripper makes them (needs `ffmpeg.exe` beside xbased or on the PATH); a .wma that is already WMA v2 is copied as it is. `tools/soundtrack.py` does the same by hand. Not yet checked in a game's soundtrack menu.

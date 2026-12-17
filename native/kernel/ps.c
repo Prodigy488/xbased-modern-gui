@@ -316,7 +316,7 @@ NcThread *nc_ps_kernel_thread(NcKernel *k, uint32_t stack_size, int priority)
 
 /* The process quantum: KPROCESS ThreadQuantum, in thirds of a millisecond
  * (60: 20 ms; XSetProcessQuantumLength writes it). */
-static uint64_t quantum_ns(NcKernel *k)
+static uint64_t quantum_ns(NcKernel *k, const NcThread *t)
 {
     static int over = -1;   /* debug: NC_QUANTUM_US=<us> for every thread */
     if (over < 0) {
@@ -327,7 +327,15 @@ static uint64_t quantum_ns(NcKernel *k)
         return (uint64_t)over * 1000u;
     }
     const uint32_t q = k->kprocess ? nc_vm_rd32(k->vm, k->kprocess + KP_QUANTUM) : 0;
-    return (uint64_t)(q ? q : 60) * 1000000u / 3;
+    const uint64_t ns = (uint64_t)(q ? q : 60) * 1000000u / 3;
+    /* A thread below the normal priority (8) that runs without a kernel call is a spinner waiting for the threads
+     * above it: Area 51's main thread (priority 1) spins on a flag its worker threads set, and those run only as
+     * the spinner's slice ends and the scheduler looks: at 20 ms the game ran at 7 fps, at 0.3 ms 30. A thread
+     * above it takes the CPU whatever the quantum is, so this changes nothing but how soon one is looked for. */
+    if (t && nc_thread_prio(t) < 8 && ns > 300000u) {
+        return 300000u;
+    }
+    return ns;
 }
 
 /* Threads of one priority share the CPU in slices. Without them a thread
@@ -356,7 +364,7 @@ void nc_ps_slice_end(NcKernel *k, uint64_t now)
     }
     cur->slice_used_ns = 0;
     cur->slice_start_ns = now;
-    k->slice_due_ns = now + quantum_ns(k);
+    k->slice_due_ns = now + quantum_ns(k, cur);
 }
 
 void nc_ps_yield(NcKernel *k)
@@ -557,7 +565,7 @@ void nc_ps_schedule(NcKernel *k, NcFrame *f)
     next->ready_seq = 0;
     if (next != k->isr_thread && next != k->dpc_thread) {
         /* the rest of its quantum (an ISR or a DPC neither ends nor restarts it) */
-        const uint64_t q = quantum_ns(k), t0 = nc_ke_now_ns();
+        const uint64_t q = quantum_ns(k, next), t0 = nc_ke_now_ns();
         k->slice_thread = next;
         next->slice_start_ns = t0;
         k->slice_due_ns = t0 + (next->slice_used_ns < q ? q - next->slice_used_ns : 1);

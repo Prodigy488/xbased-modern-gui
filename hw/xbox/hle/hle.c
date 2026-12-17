@@ -330,7 +330,7 @@ static void smp_stop(void)
 
 static void prof_poll(void)
 {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(_WIN32) || defined(NC_DESKTOP)
     static HleProp prop;
     static int64_t until;
     static int env_on = -1;             /* XBASED_HLE_PROF at boot */
