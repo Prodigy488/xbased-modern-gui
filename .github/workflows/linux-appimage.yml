@@ -21,14 +21,14 @@ jobs:
             libdrm-dev libgbm-dev libasound2-dev libpulse-dev libpipewire-0.3-dev libudev-dev \
             libdbus-1-dev libibus-1.0-dev
       - name: Dependencies
-        run: src/tools/fetch_deps.sh
+        run: bash src/tools/fetch_deps.sh
       - name: Build
         run: |
           cmake -S src/native -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
           cmake --build build/linux --target xbased
       - name: AppImage
-        run: src/tools/release/package_linux.sh build/linux dist "${{ inputs.version }}"
+        run: bash src/tools/release/package_linux.sh build/linux dist "${{ inputs.version }}"
       - uses: actions/upload-artifact@v4
         with:
           name: appimage
