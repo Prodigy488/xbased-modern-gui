@@ -97,9 +97,6 @@ static bool title_update(const NcDisc *disc, const char *path, char *out, size_t
 
 /* The title can't start: why, for the activity's dialog (NC_FATAL_BOOT). */
 void nc_debug_dump_image(NcCore *c);
-#ifndef _WIN32
-void nc_debug_dump_image(NcCore *c) { (void)c; }
-#endif
 
 static bool boot_failed(const char *why)
 {

@@ -14,6 +14,8 @@
 #else
 #include "nc_winapi.h"  /* compat/linux: the vectored handlers over SIGSEGV */
 #include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
 #endif
 
 #include "native/core/core.h"
