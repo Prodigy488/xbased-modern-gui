@@ -11,6 +11,14 @@
 #include "native/app/soundtrack.h"
 #include "native/core/nc.h"
 
+#ifdef _WIN32
+#define ST_FFMPEG "ffmpeg.exe"
+#else
+#define _popen popen
+#define _pclose pclose
+#define ST_FFMPEG "ffmpeg"
+#endif
+
 #define MAXST 100
 #define MAXSONGS 500
 
@@ -77,7 +85,11 @@ static uint32_t sig_add(uint32_t h, const char *s, long long v)
 static char *run(const char *cmd, int keep)
 {
     char full[2400];
+    #ifdef _WIN32
     snprintf(full, sizeof(full), "\"%s 2>&1\"", cmd);
+#else
+    snprintf(full, sizeof(full), "%s 2>&1", cmd);
+#endif
     FILE *p = _popen(full, "r");
     if (!p) {
         return NULL;
@@ -329,7 +341,7 @@ int st_link_remove(const char *data_dir, const char *path)
 
 int st_have_ffmpeg(const char *data_dir)
 {
-    static const char *cand[] = {"%sffmpeg.exe", "%stools/ffmpeg.exe", NULL};
+    static const char *cand[] = {"%s" ST_FFMPEG, "%stools/" ST_FFMPEG, NULL};
     for (int i = 0; cand[i]; i++) {
         char p[1100];
         struct stat st;
@@ -402,7 +414,7 @@ void st_import(const char *data_dir, const char *hdd)
 
     /* the encoder: beside xbased, in its data folder, or on the path */
     char ff[1100] = "ffmpeg";
-    static const char *cand[] = {"%sffmpeg.exe", "%stools/ffmpeg.exe", NULL};
+    static const char *cand[] = {"%s" ST_FFMPEG, "%stools/" ST_FFMPEG, NULL};
     for (int i = 0; cand[i]; i++) {
         char p[1100];
         snprintf(p, sizeof(p), cand[i], data_dir);
