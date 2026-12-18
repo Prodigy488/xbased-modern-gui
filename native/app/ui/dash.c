@@ -392,6 +392,21 @@ void dash_choose(const char *q, const char *const *choices, int n, void (*on_cho
 }
 
 
+/* A game's settings with something of its own: the shaders' one-time
+ * reset mark (config.c cfg_shaders_migrate) is set on every one read, a
+ * game's without a file too, and alone it's no setting: such a game's file
+ * goes (#787: it came back after the game's reset, each time its settings
+ * closed) */
+static bool game_cfg_set(const Config *c)
+{
+    for (int i = 0; i < c->n; i++) {
+        if (strcmp(c->key[i], "shaders.reset")) {
+            return true;
+        }
+    }
+    return false;
+}
+
 #ifdef XBASED_UWP
 /* The Xbox: the settings written on a thread of their own, from copies, in
  * the order saved (a file on the USB drive is the broker's quarter second a
@@ -459,7 +474,7 @@ static bool save_behind(void)
     }
     SaveJob *j = calloc(1, sizeof(*j));
     Config *g = j ? malloc(sizeof(*g)) : NULL;
-    const bool game = D.cur && D.game.path[0] && D.game.n;
+    const bool game = D.cur && D.game.path[0] && game_cfg_set(&D.game);
     Config *gm = game && g ? malloc(sizeof(*gm)) : NULL;
     if (!j || !g || (game && !gm)) {
         free(j);
@@ -473,7 +488,7 @@ static bool save_behind(void)
     }
     j->global = g;
     j->game = gm;
-    if (D.cur && D.game.path[0] && !D.game.n) {
+    if (D.cur && D.game.path[0] && !game) {
         snprintf(j->gone, sizeof(j->gone), "%s", D.game.path);
     }
     j->sync = !g_game_running;
@@ -515,7 +530,7 @@ void dash_save_cfg(void)
         cc_sync(&D.global); /* the console's language and video flags: the EEPROM's too */
     }
     if (D.cur && D.game.path[0]) {
-        if (D.game.n) {
+        if (game_cfg_set(&D.game)) {
             cfg_save(&D.game);
         } else {
             remove(D.game.path);   /* nothing set: the global settings */
@@ -946,6 +961,24 @@ static void poll_input(void)
             }
             break;
         }
+        case SDL_EVENT_JOYSTICK_BUTTON_DOWN:
+        case SDL_EVENT_JOYSTICK_BUTTON_UP: {
+            /* an original Xbox pad's white and black, outside SDL's
+             * mapping on Linux: LB and RB here as in the games (#793) */
+            const int button = im_duke_bw_shoulder(e.jbutton.which, e.jbutton.button);
+            const bool down = e.type == SDL_EVENT_JOYSTICK_BUTTON_DOWN;
+            if (button < 0 || (down && pads_away())) {
+                break;
+            }
+            g_last_pad = e.jbutton.which;
+            in->pad = true;
+            cursor(false);
+            if (down) {
+                in->any = true;
+            }
+            *(button == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER ? &in->lb : &in->rb) |= down;
+            break;
+        }
         case SDL_EVENT_GAMEPAD_AXIS_MOTION: {
             if (pads_away()) {
                 g_rep_dir = 0;      /* (a stick let go meanwhile) */
@@ -1275,7 +1308,8 @@ float draw_hints(const char *a, const char *b, const char *x, const char *y)
 
 /* The day as the console's corner says it, under the time, in the
  * interface's language: the weekday, the day and the month (the month's
- * genitive in Russian and Polish) */
+ * genitive in Russian and Polish; in English the day first where the
+ * system's region puts it first) */
 static void date_text(const struct tm *t, char *out, size_t n)
 {
     static const char *const k_wd[L_COUNT][7] = {
@@ -1315,7 +1349,13 @@ static void date_text(const struct tm *t, char *out, size_t n)
     const int l = (int)i18n_lang(), wd = t->tm_wday % 7, mo = t->tm_mon % 12, d = t->tm_mday;
     const char *w = k_wd[l][wd], *m = k_mon[l][mo];
     switch (l) {
-    case L_EN: snprintf(out, n, "%s, %s %d", w, m, d); break;
+    case L_EN:
+        if (i18n_day_first()) {
+            snprintf(out, n, "%s, %d %s", w, d, m);     /* the region's order (#795) */
+        } else {
+            snprintf(out, n, "%s, %s %d", w, m, d);
+        }
+        break;
     case L_ES: case L_PT: snprintf(out, n, "%s, %d de %s", w, d, m); break;
     case L_FR: case L_IT: snprintf(out, n, "%s %d %s", w, d, m); break;
     case L_DE: snprintf(out, n, "%s, %d. %s", w, d, m); break;
@@ -1806,6 +1846,7 @@ static const struct {
     {S_P720, S_H_VMODE, HELP_NEXT_START}, {S_I1080, S_H_VMODE, HELP_NEXT_START},
     {S_PAL_GAMES, S_H_PAL, HELP_NEXT_START}, {S_RAM_SIZE, S_H_RAM, HELP_NEXT_START},
     {S_AVPACK, S_H_AVPACK, HELP_NEXT_START}, {S_DISC_SPEED, S_H_DISC, HELP_ON_RESUME},
+    {S_HDD_E, S_H_HDD_E, HELP_NEXT_START},
     {S_LOAD_RAM, S_H_LOAD_RAM, HELP_NEXT_START},
     {S_SHADERS_MODE, S_H_SHADERS, HELP_ON_RESUME}, {S_PREBUILD, S_H_PREBUILD, HELP_NEXT_START},
     {S_UI_LANG, S_H_UI_LANG, HELP_NOW}, {S_COVERS_ONLINE, S_H_COVERS, HELP_NOW},
@@ -3318,8 +3359,9 @@ static void scr_games(void)
         vis_move(vis, hi, R.pos);
     }
     /* the triggers: the next (or this, then the last) group's first game,
-     * by the order (a letter, a publisher, a year; the favorites); in the
-     * user's own order the order changed or left */
+     * by the order (a letter, a publisher, a year; the favorites), round
+     * from the last group to the first and back (#795); in the user's own
+     * order the order changed or left */
     static double s_jump_at;
     static char s_jump[80];
     if (custom && (D.in.lt || D.in.rt) && !filtered) {
@@ -3333,16 +3375,17 @@ static void scr_games(void)
             while (i < n && dash_find_group(vis[i]) == gcur) {
                 i++;
             }
-            i = i < n ? i : *sel < n ? *sel : n - 1;    /* the last group: stays */
+            i = i < n ? i : 0;      /* past the last group: the first */
         } else {
             if ((*sel >= n || i > 0) && (*sel >= n || dash_find_group(vis[i - 1]) == gcur)) {
                 /* within a group (or on the add card, after the last): this group's first */
                 while (i > 0 && dash_find_group(vis[i - 1]) == gcur) {
                     i--;    /* this group's first */
                 }
-            } else if (i > 0) {
-                const int gprev = dash_find_group(vis[i - 1]);
-                i--;
+            } else {
+                /* the group before (before the first: the last) */
+                i = i > 0 ? i - 1 : n - 1;
+                const int gprev = dash_find_group(vis[i]);
                 while (i > 0 && dash_find_group(vis[i - 1]) == gprev) {
                     i--;
                 }

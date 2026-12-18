@@ -11,9 +11,11 @@
 
 #include "native/kernel/kernel.h"
 
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 
@@ -34,15 +36,15 @@
 
 /* The newer media board (port 0x40F0's high byte 1), the one the games that
  * check its network part's firmware need (11.01 or later: OutRun 2 SP, Sega
- * Golf 2006). Its CPU's memory and its network part are behind a window on
- * the ports, 0x4004 an address and 0x4000 the data (0x4008 bit 7: the
- * address steps a word each access); the CPU's memory behind a second window
- * in it (0xA0000020 an address, 0xA0000000 the data, 0xA0000040 bit 31 the
- * steps). Commands as the communication area's, 32 bytes: the board's at
- * 0x84000020, answered at 0x84000000, rung by a 1 at 0x84000040; the network
- * part's at 0x91000200, answered at 0x91000000, rung by a read of
- * 0x90000000. Port 0x40E0 says which answered (bit 0 the board, bit 2 the
- * network part); a bit written there clears it. */
+ * Golf 2006; 12.09 G-B.O.S.). Its CPU's memory and its network part are
+ * behind a window on the ports, 0x4004 an address and 0x4000 the data
+ * (0x4008 bit 7: the address steps a word each access); the CPU's memory
+ * behind a second window in it (0xA0000020 an address, 0xA0000000 the
+ * data, 0xA0000040 bit 31 the steps). Commands as the communication area's,
+ * 32 bytes: the board's at 0x84000020, answered at 0x84000000, rung by a 1
+ * at 0x84000040; the network part's at 0x91000200, answered at 0x91000000,
+ * rung by a read of 0x90000000. Port 0x40E0 says which answered (bit 0 the
+ * board, bit 2 the network part); a bit written there clears it. */
 #define NB_WIN_STEP      0x80
 #define NB_IND_DATA      0xA0000000u
 #define NB_IND_ADDR      0xA0000020u
@@ -62,15 +64,23 @@
 #define NB_CAUSE_NET     4
 #define NB_AREA          NC_MB_AREA
 
-/* the games that need the newer board, by boot.id */
-static const char *const k_newer_board[] = {
-    "SBJE", /* OutRun2 Special Tours */
-    "SBLF", /* SEGA GOLFCLUB Next Tours (Sega Golf 2006) */
-    "SBHQ", /* Maximum Tune ver.B */
-    "SBKD", /* Maximum Tune 2, both */
+/* the games that need the newer board, by boot.id, and the network part's
+ * firmware they want */
+static const struct {
+    const char *id;
+    uint16_t net_firmware;
+} k_newer_board[] = {
+    {"SBJE", NB_NET_FIRMWARE},  /* OutRun2 Special Tours */
+    {"SBLF", NB_NET_FIRMWARE},  /* SEGA GOLFCLUB Next Tours (Sega Golf 2006) */
+    {"SBHQ", NB_NET_FIRMWARE},  /* Maximum Tune ver.B */
+    {"SBKD", NB_NET_FIRMWARE},  /* Maximum Tune 2, both */
+    /* G-B.O.S.: its test program waits for the network part's version, the
+     * game wants 12.09 or later (its error 14) (#783) */
+    {"SBJK", 0x1209},
 };
 
 static NcMbState g_mb;
+static uint16_t g_net_firmware = NB_NET_FIRMWARE;
 
 static void field(char *out, size_t cap, const uint8_t *b, size_t n)
 {
@@ -122,12 +132,66 @@ bool nc_chihiro_bootid(const uint8_t *b, size_t n, NcChihiroBootId *out)
     return out->exe[0] != 0;
 }
 
+bool nc_arc_path(const char *dir, const char *rel, char *out, size_t cap)
+{
+    const size_t n = strlen(dir);
+    const bool sep = n && (dir[n - 1] == '/' || dir[n - 1] == '\\');
+    while (*rel == '\\' || *rel == '/') {
+        rel++;
+    }
+    const int len = snprintf(out, cap, "%s%s%s", dir, sep ? "" : "/", rel);
+    if (len < 0 || (size_t)len >= cap) {
+        return false;
+    }
+    for (char *c = out + n; *c; c++) {
+        *c = *c == '\\' ? '/' : *c;
+    }
+    struct stat st;
+    if (!stat(out, &st)) {
+        return true;
+    }
+#ifdef _WIN32
+    return false;
+#else
+    /* each name of rel in the folder before it, its spelling there */
+    size_t at = n + (sep ? 0 : 1);      /* (after a '/': at >= 1) */
+    while (out[at]) {
+        char *end = strchr(out + at, '/');
+        const size_t k = end ? (size_t)(end - (out + at)) : strlen(out + at);
+        const char keep = out[at + k];
+        out[at + k] = 0;
+        const bool there = !stat(out, &st);
+        out[at + k] = keep;
+        if (!there) {
+            out[at - 1] = 0;
+            DIR *d = opendir(out[0] ? out : "/");
+            out[at - 1] = '/';
+            bool found = false;
+            for (struct dirent *de; d && !found && (de = readdir(d));) {
+                if (strlen(de->d_name) == k && !strncasecmp(de->d_name, out + at, k)) {
+                    memcpy(out + at, de->d_name, k);
+                    found = true;
+                }
+            }
+            if (d) {
+                closedir(d);
+            }
+            if (!found) {
+                return false;
+            }
+        }
+        at += k + (end ? 1 : 0);
+    }
+    return !stat(out, &st);
+#endif
+}
+
 bool nc_chihiro_bootid_file(const char *dir, NcChihiroBootId *out)
 {
     char p[1024];
-    const size_t n = strlen(dir);
-    const bool sep = n && (dir[n - 1] == '/' || dir[n - 1] == '\\');
-    snprintf(p, sizeof(p), "%s%sboot.id", dir, sep ? "" : "/");
+    if (!nc_arc_path(dir, "boot.id", p, sizeof(p))) {
+        return false;
+    }
     FILE *f = fopen(p, "rb");
     if (!f) {
         return false;
@@ -161,8 +225,12 @@ void nc_chihiro_start(const NcChihiroBootId *id)
     memset(&g_mb, 0, sizeof(g_mb));
     g_mb.on = true;
     g_mb.id = *id;
+    g_net_firmware = NB_NET_FIRMWARE;
     for (size_t i = 0; i < sizeof(k_newer_board) / sizeof(k_newer_board[0]); i++) {
-        g_mb.newer |= !strcmp(id->game_id, k_newer_board[i]);
+        if (!strcmp(id->game_id, k_newer_board[i].id)) {
+            g_mb.newer = true;
+            g_net_firmware = k_newer_board[i].net_firmware;
+        }
     }
     /* its network part running, its firmware loaded at power on: the games
      * that bring their own (OutRun 2 SP, Golf) load it again only if not */
@@ -601,7 +669,7 @@ static bool command(const uint8_t *in, uint32_t len, uint8_t *o, bool part, uint
     switch (cmd) {
     case MB_CMD_DIMM_SIZE: wr32(o + 4, 1024u << 20); break;
     case MB_CMD_STATUS: wr32(o + 4, MB_STATUS_READY), wr32(o + 8, 100); break;
-    case MB_CMD_FIRMWARE_VERSION: wr32(o + 4, part ? NB_NET_FIRMWARE : MB_FIRMWARE); break;
+    case MB_CMD_FIRMWARE_VERSION: wr32(o + 4, part ? g_net_firmware : MB_FIRMWARE); break;
     case MB_CMD_SYSTEM_TYPE: wr32(o + 4, MB_SYSTEM_DEVELOPER | MB_SYSTEM_GDROM); break;
     case MB_CMD_SERIAL_NUMBER: memcpy(o + 4, "A89E-25A47354512", 16); break;
     case MB_CMD_HARDWARE_TEST: {

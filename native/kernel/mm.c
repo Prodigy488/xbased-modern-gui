@@ -1187,7 +1187,8 @@ static uint64_t MmNothing(NcKernel *k, NcFrame *f, const uint32_t *a)
  * screen over it (Splinter Cell Chaos Theory's missions). The core boots
  * afresh for the next XBE: at the reboot the kept ranges go to a file (the
  * HLE GPU's images over them written back first), and the next boot puts
- * them back where they were, allocated, before the title loads. */
+ * them back, allocated, before the title loads: where they were, but for
+ * the saved display (kept_low). */
 #define MAX_KEPT   8
 #define KEPT_MAGIC 0x5045454Bu /* "KEEP" */
 
@@ -1281,6 +1282,32 @@ void nc_mm_keep_save(NcKernel *k, uint32_t saved)
            ok ? " for the next title" : ": not written");
 }
 
+/* The saved display goes back in the lowest free pages, not where the last
+ * title had it: the next title finds it by AvGetSavedDataAddress and frees
+ * it once its own frame is up. On the console it sits at the bottom of
+ * RAM, the new title's image above it, the hole each title's frees and
+ * the next one's PersistDisplay takes again (xemu, retail kernel: 1204 KiB
+ * at 0x3D000, Call of Duty 2: Big Red One's two programs both ways). Where
+ * the last title had it, in the middle, it split the free RAM the next
+ * one sizes its memory by: Big Red One's multiplayer program, entered from
+ * the single player menu, took a 51 MiB block above it, left 2.8 MiB for a
+ * heap where the console leaves too little for one (it then keeps all in
+ * its block, as when started alone), and its first disc read into that
+ * heap wrote through a null buffer (#779). The pa of the first free run
+ * of size from the bottom, UINT32_MAX for none. */
+static uint32_t kept_low(NcKernel *k, uint32_t size)
+{
+    const NcVm *vm = k->vm;
+    const uint32_t pages = size / NC_PAGE, all = vm->ram_size / NC_PAGE;
+    for (uint32_t p = 0, run = 0; p < all; p++) {
+        run = vm->page_used[p] ? 0 : run + 1;
+        if (run == pages) {
+            return (p + 1 - pages) * NC_PAGE;
+        }
+    }
+    return UINT32_MAX;
+}
+
 uint32_t nc_mm_keep_restore(NcKernel *k)
 {
     stale_restore(k);
@@ -1299,14 +1326,29 @@ uint32_t nc_mm_keep_restore(NcKernel *k)
         if (fread(rec, sizeof(rec), 1, fp) != 1) {
             break;
         }
-        const uint32_t va = rec[0], len = rec[1], pa = va & ~NC_CONTIG_WINDOW;
-        const uint32_t size = nc_align_up(len ? len : 1, NC_PAGE);
+        const uint32_t len = rec[1], size = nc_align_up(len ? len : 1, NC_PAGE);
+        uint32_t va = rec[0], pa = va & ~NC_CONTIG_WINDOW;
+        bool moved = false;
+        if (hdr[1] && (hdr[1] & ~(NC_PAGE - 1)) == va && (va & NC_CONTIG_WINDOW) && len <= k->vm->ram_size) {
+            const uint32_t low = kept_low(k, size);
+            if (low != UINT32_MAX && low < pa) {
+                nc_log("xbased-native-mm", "kept memory %08x+%u: the saved display, to %08x (the bottom of RAM)", va,
+                       len, NC_CONTIG_WINDOW | low);
+                hdr[1] = (hdr[1] - va) + (NC_CONTIG_WINDOW | low);
+                pa = low;
+                va = NC_CONTIG_WINDOW | low;
+                moved = true;
+            }
+        }
         const bool fits = (va & NC_CONTIG_WINDOW) && pa < k->vm->ram_size && len <= k->vm->ram_size &&
                           size <= k->vm->ram_size - pa && g_ncontig < MAX_CONTIG;
         if (!fits || !nc_vm_claim_phys(k->vm, pa, size) || fread(k->vm->ram + pa, 1, len, fp) != len) {
             nc_log("xbased-native-mm", "kept memory %08x+%u: not restored", va, len);
             if (fits) {
                 fseek(fp, len, SEEK_CUR);
+            }
+            if (moved) {
+                hdr[1] = 0;     /* (nothing there to show) */
             }
             continue;
         }

@@ -738,6 +738,8 @@ void nc_io_set_launch_dir(const char *dir);
 /* Console timing: reads take the console's drives' time, their thread waiting
  * (io.c): mode 0 off, 1 a quarter of it, 2 all of it (devtime=). */
 void nc_io_set_device_time(int mode);
+/* E:'s size in GiB, the console's when smaller (hdde=, #777) */
+void nc_io_set_e_size(unsigned gib);
 /* ... the drives' own time for the titles that need it, the options not
  * having chosen (at boot, the XBE's title id and its certificate's name) */
 void nc_io_title_device_time(uint32_t title_id, const char *name);

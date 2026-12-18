@@ -93,6 +93,8 @@ bool lib_locked(const LibGame *g);
 /* A game with this key ("%08X.%u", any case) is in the library (its file
  * found by the scan): its icon and cover are the library's. */
 bool lib_has_key(const char *key);
+/* Any version of this title ID in the library (none gone) */
+bool lib_has_title(uint32_t title_id);
 void lib_shutdown(void);
 /* A PNG (or JPEG) file as a texture, NULL if it can't be read. */
 UiTex *lib_load_png(const char *path);

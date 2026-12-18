@@ -1,5 +1,82 @@
 # xbased changelog
 
+## 1.3.10 (2026-12)
+
+### New
+- A size for the E: drive in Settings, System: 16, 64 or 256 GB besides
+  the console's 4.5 GB, for lots of downloaded content and Xbox Live
+  Arcade games (#777). Its free space stays within what the drive it's
+  kept on has free.
+- Settings: Video is split into Display and Graphics, and the tabs go
+  from what's changed most to what's set once, Display first and
+  Shortcuts last (#787).
+- Y, or Tab on the keyboard, in a game's settings puts all of them back
+  to the global ones after asking, on the same tab (#787). It takes the
+  place of the reset in System. The game's mods and cheats stay.
+- The frame rate shortcut goes through each of the counter's modes and
+  then off, instead of only on and off (#787).
+- In the game list, RT on the last group goes back to the first and LT
+  on the first game goes to the last (#795). The date under the clock in
+  English follows the system's region now, with the day first where it
+  writes it that way (Friday, 18 December).
+- Settings files have a note above each line on what it does and the
+  values it takes, and a game's own file says at the top that its lines
+  win over xbased.ini (#794).
+
+### Fixes
+- Screenshots taken one after another had the last one's "Screenshot
+  saved" notice in them, and the frame rate counter (#787). They're the
+  game's picture alone now.
+- Deleting everything of a game in Memory left its settings behind when
+  the game had been opened in the library (#787).
+- Capcom Fighting Jam had thin lines through the fighters facing left and
+  their effects (#784). Flipped sprites read the pixel next to their edge.
+- Area 51 lost its HUD and pause menu with a monitor in view, and the
+  monitor's transmission showed in the top left corner instead (#765).
+- Gundam Battle Operating Simulator hung on the Test button (#783). It
+  gets the newer media board and the network firmware it asks for now.
+- The save import's message said any BIOS that boots in xemu gives the
+  key, and EvoX M8 doesn't (#776). It names the ones that do now.
+- With xemu installed, importing saves from a folder used the BIOS and
+  boot ROM in xemu's settings and ignored the ones put in the folder
+  (#487). If xemu's were moved or gone, the saves were copied without
+  being signed again. The folder's come first now, and if they can't give
+  the key the message says which file and why.
+- Wallace & Gromit: The Curse of the Were-Rabbit drew spiky geometry,
+  a white sheet over the lawn and flickering frames with a washed out
+  glow or a black band over the sky (#768). The game moves its vertices
+  and its blur pictures around the same memory, and old pictures went
+  over the new data.
+- Call of Duty 2: Big Red One crashed going from the single player menu
+  to multiplayer (#779). The picture the game keeps between its two
+  programs went back in the middle of the memory, and the multiplayer
+  side ran out of room around it.
+- Maximum Tune and Maximum Tune 2 stopped at "Please clean the card R/W"
+  about a week after their first boot, and only a cleaning from the test
+  mode let them start again. xbased cleans the card reader every time
+  they start now, so the message no longer shows up.
+- Rolling's skater and other things in the park were invisible (#791).
+  The game sets values the console's graphics chip refuses, and xbased
+  took them as written instead of keeping the last good ones.
+- Chihiro games weren't found on Linux and a picked one wasn't an Xbox
+  game (#792). Their files are found whatever their upper and lower case
+  now, as on Windows.
+- Far Cry Instincts had dark specks and streaks on its water (#786).
+- Shrek's picture jumped back for a moment now and then while running
+  (#790). A frame flipped while xbased was still copying it could reach
+  the window first, which then showed the picture from two frames before.
+- Carve started in English with the console in French (#788). It offers
+  its other languages only outside North America, and discs for both
+  North America and Europe always ran with North America's region. With
+  a European language they get Europe's now, still at 60 Hz.
+- On Linux, an original Xbox controller's white and black buttons now work
+  as LB and RB in the menus too, to switch tabs (#793).
+- The command line takes pick and online as switches wherever they go
+  (before, they were read as the disc), and --help is up to date.
+- After the first friendly ghost in Fatal Frame II, an old blurred picture
+  stayed over the screen for good (#144). The game draws its glow into two
+  buffers stacked in memory, and the lower one took old rows of the upper.
+
 ## 1.3.9 (2026-12)
 
 ### New

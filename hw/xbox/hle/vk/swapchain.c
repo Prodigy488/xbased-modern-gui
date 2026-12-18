@@ -3641,12 +3641,14 @@ static void ov_draw(VkCommandBuffer cb, PsFrame *f, uint32_t iw, uint32_t ih, bo
 /* The pass done into a shared image: handed over to the frame (its queue
  * family the external's), our timeline and the frame's drawn one signalled,
  * the frame told. */
-static void remote_end(VkCommandBuffer cb, PsFrame *f, VkImage dst, bool shot, uint32_t iw, uint32_t ih, uint64_t key)
+/* (shot_copied: the picture's copy made already, before the overlay) */
+static void remote_end(VkCommandBuffer cb, PsFrame *f, VkImage dst, bool shot, bool shot_copied, uint32_t iw, uint32_t ih,
+                       uint64_t key)
 {
     VkImageLayout at = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     VkPipelineStageFlags2 st = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
     VkAccessFlags2 ac = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
-    if (shot) {
+    if (shot && !shot_copied) {
         barrier(cb, dst, at, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, st, ac, VK_PIPELINE_STAGE_2_COPY_BIT,
                 VK_ACCESS_2_TRANSFER_READ_BIT);
         shot_copy(cb, dst);
@@ -4088,12 +4090,43 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, i
         const HleSlangImg out = { dst, g_ps.fmt, iw, ih };
         tube_drawn = hle_slang_frame(tube, cb, g_sl.frames, &sl_src, &out, tvp, g_sl.sub, g_sl.cur_nsub, 60.0f);
     }
+    bool shot = false;
+    if (g_ps.shot_want && !__atomic_load_n(&g_sj.busy, __ATOMIC_ACQUIRE)) {
+        if (!g_ps.shot_can) {
+            shot_ended(false, "the window's pictures can't be copied (its swapchain has no transfer source)");
+            g_ps.shot_want = false;
+        } else {
+            g_ps.shot_rect = shot_rect(sx, sy, iw, ih);
+            if (!shot_buf((VkDeviceSize)g_ps.shot_rect.extent.width * g_ps.shot_rect.extent.height * 4)) {
+                shot_ended(false, "no memory for its copy");
+                g_ps.shot_want = false;
+            } else {
+                shot = true;
+            }
+        }
+    }
+    bool shot_early = false;    /* copied before the frame rate's counter and the overlay */
     rendering_op(cb, g_ps.view[g_ps.idx], iw, ih, tube_drawn ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR);
     if (g_ps.have && !cover && !black) {
         if (!tube_drawn) {
             g_smp_near = p == P_BILINEAR && (upscale == HLE_UPSCALE_NEAREST || upscale == HLE_UPSCALE_INTEGER);
             quad_clipped(cb, f, SET_WINDOW, g_ps.pipe[p], from, pc, iw, ih);
             g_smp_near = false;
+        }
+        if (shot && g_ps.shot_game) {
+            /* a screenshot is the game's picture alone: copied here, before
+             * the frame rate's counter and the overlay's notices go over it
+             * (#787: the last one's "Screenshot saved" was in the next) */
+            T.vkCmdEndRendering(cb);
+            barrier(cb, dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+            shot_copy(cb, dst);
+            barrier(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+            rendering_op(cb, g_ps.view[g_ps.idx], iw, ih, VK_ATTACHMENT_LOAD_OP_LOAD);
+            shot_early = true;
         }
         if (g_osd > 0 && g_ps.pipe[P_OSD]) {
             /* top left, as many digits as the number has (two at least, four
@@ -4129,28 +4162,13 @@ void hle_present_end(float sx, float sy, bool fxaa, int upscale, bool average, i
         ov_draw(cb, f, iw, ih, scene_ok);
     }
     T.vkCmdEndRendering(cb);
-    bool shot = false;
-    if (g_ps.shot_want && !__atomic_load_n(&g_sj.busy, __ATOMIC_ACQUIRE)) {
-        if (!g_ps.shot_can) {
-            shot_ended(false, "the window's pictures can't be copied (its swapchain has no transfer source)");
-            g_ps.shot_want = false;
-        } else {
-            g_ps.shot_rect = shot_rect(sx, sy, iw, ih);
-            if (!shot_buf((VkDeviceSize)g_ps.shot_rect.extent.width * g_ps.shot_rect.extent.height * 4)) {
-                shot_ended(false, "no memory for its copy");
-                g_ps.shot_want = false;
-            } else {
-                shot = true;
-            }
-        }
-    }
 #ifdef _WIN32
     if (g_rm.on) {
-        remote_end(cb, f, dst, shot, iw, ih, key);
+        remote_end(cb, f, dst, shot, shot_early, iw, ih, key);
         return;
     }
 #endif
-    if (shot) {
+    if (shot && !shot_early) {
         barrier(cb, dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
                 VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);

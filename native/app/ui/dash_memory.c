@@ -369,7 +369,8 @@ void dash_import_poll(void)
                          r.resigned);
         if (r.no_cert && k > 0 && k < (int)sizeof(msg) - 1) {
             msg[k++] = ' ';
-            k += snprintf(msg + k, sizeof(msg) - (size_t)k, T(S_IMPORT_XEMU_NOBIOS), r.key_why);
+            k += snprintf(msg + k, sizeof(msg) - (size_t)k, T(r.folder ? S_IMPORT_FOLDER_NOBIOS : S_IMPORT_XEMU_NOBIOS),
+                          r.key_why);
         } else if (r.no_key && k > 0 && k < (int)sizeof(msg)) {
             msg[k++] = ' ';
             k += snprintf(msg + k, sizeof(msg) - (size_t)k, T(S_IMPORT_XEMU_NOKEY), r.no_key);
@@ -686,6 +687,11 @@ static void del_title(Dash *d)
             snprintf(dir, sizeof(dir), "%s%s", cfg_data_dir(), k_dirs[i]);
             remove_named(dir, e->id, i == 2);
         }
+        /* the game's settings still read since it was last opened go too:
+         * kept, the next save of any setting wrote them back (#787) */
+        if (D.cur && D.game.path[0] && D.cur->g.title_id == (uint32_t)strtoul(e->id, NULL, 16)) {
+            cfg_load(&D.game, D.game.path);
+        }
     }
     load_titles();
 }
@@ -734,7 +740,10 @@ void scr_memory(void)
             static const char *choices[2];
             choices[0] = T(S_DELETE_SAVES_ONLY);
             choices[1] = T(S_DELETE_ALL_OF_GAME);
-            dash_choose(T(S_DELETE_WHAT_Q), choices, 2, del_title_choice);
+            /* a game in the library keeps its cover (remove_named): the
+             * question says so (#787) */
+            const bool in_lib = lib_has_title((uint32_t)strtoul(e->id, NULL, 16));
+            dash_choose(T(in_lib ? S_DELETE_WHAT_LIB_Q : S_DELETE_WHAT_Q), choices, 2, del_title_choice);
         }
     }
     list_end(&l);

@@ -2936,6 +2936,20 @@ bool lib_has_key(const char *key)
     return have;
 }
 
+bool lib_has_title(uint32_t title_id)
+{
+    if (!L.mu) {
+        return false;
+    }
+    bool have = false;
+    SDL_LockMutex(L.mu);
+    for (int i = 0; i < L.n && !have; i++) {
+        have = !L.games[i]->gone && L.games[i]->g.title_id == title_id;
+    }
+    SDL_UnlockMutex(L.mu);
+    return have;
+}
+
 void lib_fetch_all_covers(void)
 {
 #ifdef XBASED_UWP

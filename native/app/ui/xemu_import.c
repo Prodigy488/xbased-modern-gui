@@ -184,10 +184,12 @@ static bool is_mcpx10(const uint8_t *mcpx)
 
 /* The certificate key from xemu's boot ROM and BIOS (paths from its
  * xemu.toml, "" not named); none: why, for the log and the message. The
- * key is the same on every retail Xbox, so any BIOS that boots in xemu
- * gives it; an Xbox v1.1 or later's own BIOS (kernels 4817 to 5838) has
- * its 2BL opened by a flash loader under the MCPX 1.1's key instead, and
- * can't be read with the MCPX 1.0's. */
+ * key is the same on every retail Xbox, in the 2BL of an Xbox v1.0's own
+ * BIOS and of most modified ones (Complex 4627); an Xbox v1.1 or later's
+ * own BIOS (kernels 4817 to 5838) has its 2BL opened by a flash loader
+ * under the MCPX 1.1's key instead, and can't be read with the MCPX 1.0's,
+ * and some modified ones that boot in xemu keep no key there (EvoX M8,
+ * #776). */
 static bool cert_from_files(const char *mcpxp, const char *flashp, uint8_t key[16], char *why, size_t wn)
 {
     why[0] = 0;
@@ -221,8 +223,9 @@ static bool cert_from_files(const char *mcpxp, const char *flashp, uint8_t key[1
             snprintf(why, wn, "the BIOS %s is %zu bytes, less than a BIOS's 256 KiB", fname, fn);
         } else if (!(ok = bios_cert_key(mcpx, mn, flash, fn, key))) {
             snprintf(why, wn,
-                     "the BIOS %s doesn't open with the MCPX 1.0 boot ROM (an Xbox v1.1 or later's own BIOS, kernels "
-                     "4817 to 5838, doesn't; any BIOS that boots in xemu does, the key is the same on every Xbox)",
+                     "the BIOS %s has no key where the MCPX 1.0 boot ROM opens it (an Xbox v1.1 or later's own BIOS, "
+                     "kernels 4817 to 5838, and some modified ones such as EvoX M8 have none there; an Xbox v1.0's own "
+                     "BIOS or Complex 4627 has, the key is the same on every Xbox)",
                      fname);
         }
     }
@@ -232,18 +235,23 @@ static bool cert_from_files(const char *mcpxp, const char *flashp, uint8_t key[1
 }
 
 /* The certificate key from a BIOS and the MCPX 1.0 boot ROM put in the
- * folder of a folder import without xemu (#487): an Xbox's saves, or an
- * Xbox 360's of its original Xbox games (they sign as an Xbox does), are
- * signed with it, not with xbased's zero key. Found by their contents, not
- * their names: the boot ROM a 512-byte file holding the MCPX 1.0's RC4 key,
- * the BIOS a file of 256 KiB to 1 MiB whose 2BL opens with it. Their paths
- * into mcpxp and flashp. */
-static bool cert_from_folder(const char *dir, char *mcpxp, size_t mpn, char *flashp, size_t fpn, uint8_t key[16])
+ * folder of a folder import (#487): an Xbox's saves, or an Xbox 360's of
+ * its original Xbox games (they sign as an Xbox does), are signed with it,
+ * not with xbased's zero key. Found by their contents, not their names: the
+ * boot ROM a 512-byte file holding the MCPX 1.0's RC4 key, the BIOS a file
+ * of 256 KiB to 1 MiB whose 2BL opens with it. Their paths into mcpxp and
+ * flashp; none: why, if the folder has a boot ROM that isn't one (a .bin or
+ * .rom of 512 bytes) or a BIOS that doesn't open, "" if it has neither. */
+static bool cert_from_folder(const char *dir, char *mcpxp, size_t mpn, char *flashp, size_t fpn, uint8_t key[16],
+                             char *why, size_t wn)
 {
     int n = 0;
     char **names = SDL_GlobDirectory(dir, NULL, 0, &n);
     uint8_t *mcpx = NULL;
     bool ok = false;
+    why[0] = 0;
+    char other[300] = "", bios[300] = "", boot[300] = "";  /* a 512-byte .bin / .rom not the MCPX 1.0's;
+                                                              a BIOS tried; the boot ROM's name */
     for (int pass = 0; pass < 2 && !ok; pass++) {
         for (int i = 0; names && i < n && !ok && (pass == 0 ? !mcpx : mcpx != NULL); i++) {
             char p[1300];
@@ -258,14 +266,32 @@ static bool cert_from_folder(const char *dir, char *mcpxp, size_t mpn, char *fla
             if (d && pass == 0 && len == 512 && is_mcpx10(d)) {
                 mcpx = d;
                 snprintf(mcpxp, mpn, "%s", p);
+                snprintf(boot, sizeof(boot), "%s", names[i]);
                 continue;
+            }
+            const char *ext = strrchr(names[i], '.');
+            if (d && pass == 0 && ext && (!SDL_strcasecmp(ext, ".bin") || !SDL_strcasecmp(ext, ".rom"))) {
+                snprintf(other, sizeof(other), "%s", names[i]);
             }
             if (d && pass == 1 && bios_cert_key(mcpx, 512, d, len, key)) {
                 snprintf(flashp, fpn, "%s", p);
                 ok = true;
+            } else if (d && pass == 1) {
+                snprintf(bios, sizeof(bios), "%s", names[i]);
             }
             SDL_free(d);
         }
+    }
+    if (!ok && mcpx && bios[0]) {
+        snprintf(why, wn,
+                 "the BIOS %s in the folder has no key where the MCPX 1.0 boot ROM opens it (an Xbox v1.1 or later's "
+                 "own BIOS, kernels 4817 to 5838, and some modified ones such as EvoX M8 have none there; an Xbox "
+                 "v1.0's own BIOS or Complex 4627 has, the key is the same on every Xbox)", bios);
+    } else if (!ok && mcpx) {
+        snprintf(why, wn, "no BIOS of 256 KiB to 1 MiB in the folder beside the boot ROM %s", boot);
+    } else if (!ok && other[0]) {
+        snprintf(why, wn, "the boot ROM %s in the folder isn't the MCPX 1.0 one (an MCPX 1.1 or a damaged dump)",
+                 other);
     }
     SDL_free(mcpx);
     SDL_free(names);
@@ -1677,15 +1703,15 @@ out:
 
 /* ---- saves from a folder (#283): a copy of an Xbox's or xemu's E:\UDATA /
  * E:\TDATA (that folder, one holding them, the title folders or one title's
- * folder), re-signed with the keys of xemu's files (its BIOS and boot ROM
- * for the roaming signatures, its EEPROM for the console's) or, for saves
- * locked to another console, the eeprom.bin put in the folder (that
- * console's). xbased itself needs none of them; only this import does.
- * Without xemu's files (the Xbox never has them) the saves are an Xbox's
- * when a BIOS and the MCPX 1.0 boot ROM are in the folder (cert_from_folder),
- * else another xbased's, as its Export saves wrote them: signed as xbased
- * signs (the zero roaming key, the HD key every xbased console has, or the
- * one of the eeprom.bin put in the folder). */
+ * folder), re-signed with the keys of a BIOS and the MCPX 1.0 boot ROM put in
+ * the folder (cert_from_folder), else of xemu's (#487: the folder's first,
+ * xemu's moved or gone files stopped an import that had its own), for the
+ * roaming signatures, and of the eeprom.bin put in the folder, else xemu's
+ * EEPROM, for saves locked to a console. xbased itself needs none of them;
+ * only this import does. With no BIOS in the folder and no xemu (the Xbox
+ * never has it) the saves are another xbased's, as its Export saves wrote
+ * them: signed as xbased signs (the zero roaming key, the HD key every xbased
+ * console has, or the one of the eeprom.bin put in the folder). */
 
 /* The HD key every xbased console has (ex.c's k_legacy_hd_key) */
 static const uint8_t k_xbased_hd_key[16] = {'0', '0', '0', '0', '0', '0', '0', '0', '0', '1', 0x00, 0x50, 0xF2, 0x00,
@@ -1801,8 +1827,8 @@ static int folder_thread(void *arg)
     Keys *k = calloc(1, sizeof(Keys));
     size_t tn = 0;
     char *toml = g_toml[0] ? SDL_LoadFile(g_toml, &tn) : NULL;
-    char eep[1100] = "", mcpxp[1100] = "", flashp[1100] = "", own[1300];
-    bool own_eeprom = false;
+    char eep[1100] = "", mcpxp[1100] = "", flashp[1100] = "", own[1300], fwhy[400] = "";
+    bool own_eeprom = false, xemu_eeprom = false;
     if (!r || !k) {
         snprintf(rep.error, sizeof(rep.error), "out of memory");
         goto out;
@@ -1822,29 +1848,41 @@ static int folder_thread(void *arg)
     own_eeprom = ee != NULL;
     if (!ee && toml) {
         ee = SDL_LoadFile(eep, &en);
+        xemu_eeprom = ee != NULL;
     }
-    if (!ee && !toml) {
+    if (!ee) {
+        /* none, or xemu's settings name one that's gone: xbased's (#487) */
         memcpy(k->src_hd, k_xbased_hd_key, 16);
-    } else if (!ee || en < 0x30 || (!eeprom_hd_key(ee, k->src_hd) && (toml || en < 0x46))) {
+    } else if (en < 0x30 || (!eeprom_hd_key(ee, k->src_hd) && (xemu_eeprom || en < 0x46))) {
         SDL_free(ee);
         snprintf(rep.error, sizeof(rep.error), "the EEPROM (%s) can't be read", own_eeprom ? own : eep);
         goto out;
-    } else if (!toml && !eeprom_hd_key(ee, k->src_hd)) {
+    } else if (!xemu_eeprom && !eeprom_hd_key(ee, k->src_hd)) {
         memcpy(k->src_hd, ee + 0x36, 16);      /* an xbased image kept in the clear (ex.c) */
     }
     if (ee) {
         k->have_mac = eeprom_mac(ee, en, k->src_mac);
     }
     SDL_free(ee);
-    if (toml) {
-        toml_value(toml, "bootrom_path", mcpxp, sizeof(mcpxp));
-        toml_value(toml, "flashrom_path", flashp, sizeof(flashp));
-        k->have_cert = cert_from_files(mcpxp, flashp, k->cert, k->why, sizeof(k->why));
-        rep.no_cert = !k->have_cert;
-        snprintf(rep.key_why, sizeof(rep.key_why), "%s", k->why);
-    } else {
-        k->have_cert = cert_from_folder(g_folder, mcpxp, sizeof(mcpxp), flashp, sizeof(flashp), k->cert);
+    /* the BIOS key: the folder's BIOS and boot ROM, else xemu's (the key is
+     * the same on every Xbox); none: why, the folder's if it has them */
+    const bool folder_cert =
+        cert_from_folder(g_folder, mcpxp, sizeof(mcpxp), flashp, sizeof(flashp), k->cert, fwhy, sizeof(fwhy));
+    k->have_cert = folder_cert;
+    if (!k->have_cert && toml) {
+        char xm[1100] = "", xf[1100] = "";
+        toml_value(toml, "bootrom_path", xm, sizeof(xm));
+        toml_value(toml, "flashrom_path", xf, sizeof(xf));
+        k->have_cert = cert_from_files(xm, xf, k->cert, k->why, sizeof(k->why));
+        if (k->have_cert) {
+            snprintf(mcpxp, sizeof(mcpxp), "%s", xm);
+            snprintf(flashp, sizeof(flashp), "%s", xf);
+        } else if (!fwhy[0]) {
+            snprintf(fwhy, sizeof(fwhy), "no BIOS and boot ROM in the folder, and from xemu's settings %s", k->why);
+        }
     }
+    rep.no_cert = !k->have_cert && fwhy[0];
+    snprintf(rep.key_why, sizeof(rep.key_why), "%s", fwhy);
     native_hd_key(g_hdd, k->dst_hd);
     native_mac(g_hdd, k->dst_mac);
     char p1[1200];
@@ -1886,15 +1924,20 @@ static int folder_thread(void *arg)
     char lp[1200];
     snprintf(lp, sizeof(lp), "%ssave_import.log", cfg_data_dir());
     r->log = fopen(lp, "w");
-    if (!toml && k->have_cert) {
+    const char *eep_used = own_eeprom ? own : xemu_eeprom ? eep : "xbased's own";
+    if (folder_cert) {
         LOG("folder: %s\nkeys: an Xbox's, from the BIOS %s with the boot ROM %s in the folder, the console's EEPROM "
-            "%s\n", g_folder, base_name(flashp), base_name(mcpxp), own_eeprom ? own : "xbased's own");
+            "%s\n", g_folder, base_name(flashp), base_name(mcpxp), eep_used);
+    } else if (k->have_cert) {
+        LOG("folder: %s\nkeys: an Xbox's, from the BIOS %s with the boot ROM %s of xemu's settings %s, the console's "
+            "EEPROM %s\n%s%s%s", g_folder, base_name(flashp), base_name(mcpxp), g_toml, eep_used,
+            fwhy[0] ? "not the folder's: " : "", fwhy, fwhy[0] ? "\n" : "");
     } else if (!toml) {
         LOG("folder: %s\nkeys: another xbased's, the console's EEPROM %s (no BIOS with the MCPX 1.0 boot ROM in "
-            "the folder)\n", g_folder, own_eeprom ? own : "xbased's own");
+            "the folder%s%s)\n", g_folder, eep_used, fwhy[0] ? ": " : "", fwhy);
     } else {
-        LOG("folder: %s\nkeys: xemu's settings %s, the console's EEPROM %s, BIOS key %s%s\n", g_folder, g_toml,
-            own_eeprom ? own : eep, k->have_cert ? "found" : "not found: ", k->why);
+        LOG("folder: %s\nkeys: xemu's settings %s, the console's EEPROM %s, BIOS key not found: %s\n", g_folder,
+            g_toml, eep_used, fwhy);
     }
     if (!toml && !k->have_cert) {
         /* xbased's roaming key: zero for every title (k->auth calloc'd) */

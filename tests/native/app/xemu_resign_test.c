@@ -452,7 +452,8 @@ int main(void)
         CHECK(rep.no_cert && strstr(rep.key_why, "isn't the MCPX 1.0"), "folder import's reason: %s", rep.key_why);
         size_t m = 0;
         char *log = SDL_LoadFile("save_import.log", &m);
-        CHECK(log && strstr(log, "BIOS key not found: the boot ROM rom_512.bin isn't the MCPX 1.0"),
+        CHECK(log && strstr(log, "BIOS key not found: no BIOS and boot ROM in the folder, and from xemu's settings "
+                                 "the boot ROM rom_512.bin isn't the MCPX 1.0"),
               "the reason in save_import.log");
         SDL_free(log);
         size_t n2 = 0;
@@ -505,6 +506,33 @@ int main(void)
         }
         CHECK(rep.ok && rep.foreign == 0 && rep.resigned == 1, "xbased's save: %d foreign, %d re-signed", rep.foreign,
               rep.resigned);
+        /* the folder's boot ROM that isn't one: said so, not taken for no files at all */
+        put_sig(sv, 0x3EC, k_xemu, 0, 0x3EC);
+        save("resign_test/x360/UDATA/4d530053/000000000001/progress.xsv", sv, sizeof(sv));
+        xi_start_folder("resign_test/x360/UDATA", NULL, "resign_test/hdd2");
+        memset(&rep, 0, sizeof(rep));
+        for (int i = 0; i < 1000 && !xi_take_report(&rep); i++) {
+            SDL_Delay(10);
+        }
+        CHECK(rep.ok && rep.no_cert && strstr(rep.key_why, "boot.bin in the folder isn't the MCPX 1.0"),
+              "the folder's boot ROM named: %s", rep.key_why);
+        /* xemu's settings naming files that are gone (#487): the import goes on
+         * with xbased's EEPROM, and the message names xemu's boot ROM */
+        remove("resign_test/x360/UDATA/boot.bin");
+        remove("resign_test/x360/UDATA/flash.bin");
+        FILE *t = fopen("resign_test/gone.toml", "w");
+        fputs("[sys.files]\nbootrom_path = 'resign_test/gone/mcpx_1.0.bin'\nflashrom_path = "
+              "'resign_test/gone/bios.bin'\neeprom_path = 'resign_test/gone/eeprom.bin'\n", t);
+        fclose(t);
+        xi_start_folder("resign_test/x360/UDATA", "resign_test/gone.toml", "resign_test/hdd2");
+        memset(&rep, 0, sizeof(rep));
+        for (int i = 0; i < 1000 && !xi_take_report(&rep); i++) {
+            SDL_Delay(10);
+        }
+        CHECK(rep.ok && rep.files == 1, "xemu's EEPROM gone: %s", rep.error);
+        CHECK(rep.no_cert && strstr(rep.key_why, "no BIOS and boot ROM in the folder, and from xemu's settings the "
+                                                 "boot ROM mcpx_1.0.bin can't be read"),
+              "xemu's boot ROM gone: %s", rep.key_why);
     }
     printf("%s\n", g_fail ? "xemu_resign_test: FAILED" : "xemu_resign_test: ok");
     return g_fail != 0;

@@ -2087,6 +2087,7 @@ static void cmd_swap_present(const HleCmdSwap *c)
             hle_gamma_pass(cb, g_back.cur, g_gamma.rgb, src, sw, sh, dst, dw, dh)) {
             overlay_blit(cb, src, sw, sh, dst, dw, dh);
             submit(c->value);           /* through the ramp instead of the blit */
+            hle_disp_end_write(slot);
             g_back.st.swaps++;
             return;
         }
@@ -2111,6 +2112,9 @@ static void cmd_swap_present(const HleCmdSwap *c)
         overlay_blit(cb, src, sw, sh, dst, dw, dh);
     }
     submit(c->value);
+    if (slot >= 0) {
+        hle_disp_end_write(slot);
+    }
     g_back.st.swaps++;
 }
 

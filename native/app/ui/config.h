@@ -28,6 +28,9 @@ void cfg_load(Config *c, const char *path);
  * over the user's settings later, #601). */
 FILE *cfg_open(const char *path);
 bool cfg_save(const Config *c);
+/* What an option does, as cfg_save notes it above its line (config_doc.c,
+ * #794): its name in the settings and its values. NULL: none known. */
+const char *cfg_doc(const char *key);
 /* The file written by something else (a text editor, a game) since this
  * process last read or wrote it. */
 bool cfg_changed_outside(const Config *c);

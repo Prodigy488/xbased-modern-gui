@@ -43,6 +43,15 @@ bool nc_chihiro_bootid_file(const char *dir, NcChihiroBootId *out)
     return false;
 }
 
+bool nc_arc_path(const char *dir, const char *rel, char *out, size_t cap)
+{
+    (void)dir;
+    (void)rel;
+    (void)out;
+    (void)cap;
+    return false;
+}
+
 void nc_chihiro_com_read(uint32_t off, uint8_t *buf, uint32_t len)
 {
     (void)off;

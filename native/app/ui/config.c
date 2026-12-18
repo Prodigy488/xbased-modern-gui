@@ -96,7 +96,11 @@ void cfg_load(Config *c, const char *path)
     while (fgets(line, sizeof(line), f)) {
         trim(line);
         if (!line[0] || line[0] == '#') {
-            if (head && line[0] == '#' && strlen(c->comments) + strlen(line) + 2 < sizeof(c->comments)) {
+            /* the file's own comments: those before its first empty line
+             * or option (the notes cfg_save puts above each option come
+             * after an empty line, and are written again each time) */
+            head = head && line[0];
+            if (head && strlen(c->comments) + strlen(line) + 2 < sizeof(c->comments)) {
                 strcat(c->comments, line);
                 strcat(c->comments, "\n");
             }
@@ -137,10 +141,24 @@ bool cfg_save(const Config *c)
     if (!f) {
         return false;
     }
-    /* the header: the file's own comments, or xbased's */
-    const char *head = "# xbased options, one a line (the command line's come after and win)\n";
-    fputs(c->comments[0] ? c->comments : head, f);
+    /* the header: the file's own comments, or xbased's (a game's file
+     * saying what it is over the global one's), an empty line after it */
+    static const char k_head[] = "# xbased options, one a line (the command line's come after and win)\n";
+    static const char k_game_head[] = "# This game's own options, over xbased.ini's (the command line's come after "
+                                      "and win).\n# Take a line out and the game uses the global setting again.\n";
+    const bool game = strcmp(c->path, cfg_global_path()) != 0;
+    const bool own = c->comments[0] && strcmp(c->comments, k_head) && strcmp(c->comments, k_game_head);
+    fputs(own ? c->comments : game ? k_game_head : k_head, f);
+    fputs("\n", f);
+    /* each option with a note on what it does above it, once for a run of
+     * them that share one (a player's buttons, the game folders) (#794) */
+    const char *last = NULL;
     for (int i = 0; i < c->n; i++) {
+        const char *doc = cfg_doc(c->key[i]);
+        if (doc && doc != last) {
+            fprintf(f, "# %s\n", doc);
+        }
+        last = doc;
         if (c->flag[i]) {
             fprintf(f, "%s\n", c->key[i]);
         } else {

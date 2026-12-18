@@ -33,9 +33,9 @@ enum { IM_MODE_NORMAL, IM_MODE_TOGGLE, IM_MODE_HOLD, IM_MODE_COUNT };
 #define IM_MODES (IM_DRIGHT + 1)
 
 /* (IM_HK_TURBO_TOGGLE: fast forward on until pressed again, #404; IM_HK_FPS:
- * the frame rate's counter on or off, #468; IM_HK_TEST, IM_HK_SERVICE: an
- * arcade cabinet's Test and Service buttons, held while held, for the test
- * menus' long runs of presses) */
+ * the frame rate's counter's next level, then off, #468 #787; IM_HK_TEST,
+ * IM_HK_SERVICE: an arcade cabinet's Test and Service buttons, held while
+ * held, for the test menus' long runs of presses) */
 enum { IM_HK_MENU, IM_HK_SAVE, IM_HK_LOAD, IM_HK_TURBO, IM_HK_TURBO_TOGGLE, IM_HK_PAUSE, IM_HK_SHOT, IM_HK_FULL,
        IM_HK_FPS, IM_HK_TEST, IM_HK_SERVICE, IM_HOTKEYS };
 
@@ -194,6 +194,10 @@ const char *im_hkpad_default(int h);
  * reports by position into the one it stands for, and back. */
 void im_set_face(const Config *global);
 int im_face(int button);
+/* An original Xbox pad's white or black on Linux's xpad driver (raw
+ * joystick buttons SDL's gamepad mapping leaves out): the shoulder button
+ * it stands for in the menus, white LB and black RB (#793). -1: not one. */
+int im_duke_bw_shoulder(SDL_JoystickID id, int raw);
 
 /* the game: the mapping resolved (the game's file over the global one) */
 typedef struct ImMap {

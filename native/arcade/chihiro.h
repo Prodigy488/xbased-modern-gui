@@ -32,6 +32,12 @@ typedef struct NcChihiroBootId {
 
 /* A boot.id's bytes (n of them): false if they aren't one. */
 bool nc_chihiro_bootid(const uint8_t *b, size_t n, NcChihiroBootId *out);
+/* rel (a boot.id's "\A\V307.xbe", a .gdi's track) in the host folder dir,
+ * into out: false if it isn't there. Where file names tell upper case from
+ * lower, each name is matched without case: dumps name their files one way
+ * and their boot.id or track list another (OutRun 2's \OUTRUN2.XBE is
+ * outrun2.xbe, #792), which only Windows took as the same file. */
+bool nc_arc_path(const char *dir, const char *rel, char *out, size_t cap);
 /* The boot.id file in dir (a host folder): false if there's none. */
 bool nc_chihiro_bootid_file(const char *dir, NcChihiroBootId *out);
 /* The boot.id of the Chihiro game a host path belongs to: its folder, a

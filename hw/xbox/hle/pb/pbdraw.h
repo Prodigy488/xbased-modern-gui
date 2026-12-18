@@ -107,9 +107,11 @@ uint64_t hle_pbd_copy_begin(uint32_t slo, uint32_t sp, uint32_t dlo, uint32_t dp
 void hle_pbd_copy_done(uint32_t dlo, uint32_t dp, uint32_t row, uint32_t rows, uint64_t dep);
 /* Counters: targets' images landed, copies queued, decoder waits for them */
 void hle_pbd_coh_counts(uint64_t *lands, uint64_t *copies, uint64_t *waits);
-/* After a blit's copy in memory (dep: queued, hle_pbd_copy_begin): the
- * linear render target at dbase takes the rows into its image. */
-void hle_pbd_blit(uint32_t dbase, uint32_t dp, uint32_t ox, uint32_t oy, uint32_t w, uint32_t h, uint64_t dep);
+/* After a blit's copy in memory (dep: queued, hle_pbd_copy_begin; bpp bytes
+ * a pixel): the linear render target at dbase takes the rows into its image
+ * when they are its pixels (its pitch, its pixels' size). */
+void hle_pbd_blit(uint32_t dbase, uint32_t dp, uint32_t bpp, uint32_t ox, uint32_t oy, uint32_t w, uint32_t h,
+                  uint64_t dep);
 /* Decode thread: a fence (a semaphore release, a report, the push buffer
  * consumed): the images of targets the guest reads (learned) landed for it. */
 void hle_pbd_fence(void);

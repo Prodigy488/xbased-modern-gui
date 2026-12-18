@@ -19,6 +19,7 @@ typedef struct HleDispSlot {
     VkDeviceMemory mem;
     int state;
     bool held;
+    bool written;               /* its copy submitted (hle_disp_end_write) */
     uint32_t swap_id;
     uint64_t value;
     uint64_t due_ns;            /* when it is due on screen (hle_disp_present_at; 0: as it comes) */
@@ -164,7 +165,9 @@ VkImage hle_disp_image(int slot)
 }
 
 /* Slot i (holding swap_id) becomes the front image; the front one before
- * and older frames not shown are let go. Under the lock. */
+ * and older frames not shown are let go. Under the lock. The presenter
+ * takes it once its copy is submitted (hle_disp_end_write), so a front
+ * slot still being written is no new frame yet. */
 static void to_front(int i, uint32_t swap_id)
 {
     for (int j = 0; j < HLE_DISP_SLOTS; j++) {
@@ -179,8 +182,10 @@ static void to_front(int i, uint32_t swap_id)
     }
     g_disp.s[i].state = SLOT_FRONT;
     g_disp.st.presented++;
-    g_disp.fronts++;
-    hle_cond_broadcast(&g_disp.cond);   /* a presenter waiting for it (hle_disp_wait_front) */
+    if (g_disp.s[i].written) {
+        g_disp.fronts++;
+        hle_cond_broadcast(&g_disp.cond);   /* a presenter waiting for it (hle_disp_wait_front) */
+    }
     hle_hitch_frame(swap_id, HLE_FR_FRONT);
 }
 
@@ -242,6 +247,7 @@ int hle_disp_begin_write(uint32_t swap_id, uint64_t value)
     if (pick >= 0) {
         HleDispSlot *s = &g_disp.s[pick];
         s->state = SLOT_PENDING;          /* reserved: nobody else picks it */
+        s->written = false;
         s->swap_id = swap_id;
         hle_hitch_frame(swap_id, HLE_FR_WRITE);
         s->value = value;
@@ -257,6 +263,18 @@ int hle_disp_begin_write(uint32_t swap_id, uint64_t value)
     }
     hle_mutex_unlock(&g_disp.lock);
     return pick;
+}
+
+void hle_disp_end_write(int slot)
+{
+    hle_mutex_lock(&g_disp.lock);
+    HleDispSlot *s = &g_disp.s[slot];
+    s->written = true;
+    if (s->state == SLOT_FRONT) {
+        g_disp.fronts++;                  /* presented while it was written: shown now */
+        hle_cond_broadcast(&g_disp.cond);
+    }
+    hle_mutex_unlock(&g_disp.lock);
 }
 
 void hle_disp_on_complete(uint64_t completed)
@@ -322,7 +340,7 @@ bool hle_disp_acquire(HleDispFrame *f)
     hle_mutex_lock(&g_disp.lock);
     for (int i = 0; i < HLE_DISP_SLOTS; i++) {
         HleDispSlot *s = &g_disp.s[i];
-        if (s->state == SLOT_FRONT && s->img) {
+        if (s->state == SLOT_FRONT && s->img && s->written) {
             static uint32_t s_last_shown;
             if (s->swap_id != s_last_shown) {
                 s_last_shown = s->swap_id;
@@ -420,7 +438,7 @@ bool hle_disp_front(uint32_t *gen, uint32_t *swap_id)
     hle_mutex_lock(&g_disp.lock);
     for (int i = 0; i < HLE_DISP_SLOTS && !found; i++) {
         const HleDispSlot *s = &g_disp.s[i];
-        if (s->state == SLOT_FRONT && s->img) {
+        if (s->state == SLOT_FRONT && s->img && s->written) {
             *gen = g_disp.gen;
             *swap_id = s->swap_id;
             found = true;

@@ -296,31 +296,15 @@ static void opt_vsync(List *l)
 #endif
 }
 
-static void rows_video(List *l)
+/* What the picture looks like: the render scale, its filtering and scaling,
+ * the CRT filter and video signal and the rows they turn off, black frame
+ * insertion (its beam a CRT's); the Graphics tab, global or a game's (#787) */
+static void rows_graphics(List *l)
 {
     static const char *const sv[] = {"1", "2", "3", "4", "5", "6", "7", "8"};
     static const char *const sn[] = {"1x  (640x480)",   "2x  (1280x960)",  "3x  (1920x1440)", "4x  (2560x1920)",
                                      "5x  (3200x2400)", "6x  (3840x2880)", "7x  (4480x3360)", "8x  (5120x3840)"};
     opt_choice(l, S_RENDER_SCALE, "scale", sv, sn, 8, "1");
-    static const char *av[] = {"auto", "4:3", "16:9", "stretch"};
-    const char *an[] = {T(S_AUTO), "4:3", "16:9", T(S_STRETCH)};
-    opt_choice(l, S_ASPECT, "aspect", av, an, 4, "auto");
-    /* overscan as a TV's, in any shape: the share of the picture hidden
-     * past the screen's edges (a CRT hid some 5-10%; 7% and 10% the
-     * action-safe areas, EBU's and the classic), or underscan's border;
-     * 1-2% for a thin edge (#756) */
-    static const char *const ov[] = {"-10", "-5", "-3", "-2", "-1", "0", "1", "2", "3", "5", "7", "10", "15", "20"};
-    const char *on[] = {"-10%", "-5%", "-3%", "-2%", "-1%", T(S_OFF), "1%", "2%", "3%", "5%", "7%", "10%", "15%", "20%"};
-    opt_choice(l, S_OVERSCAN, "overscan", ov, on, 14, "0");
-    /* a game's black borders cut off, each side on its own (in console
-     * pixels, of 640x480): what overscan, the same all round, doesn't fit;
-     * from 1 px, and one edge alone (#756: Tomb Raider's bottom edge) */
-    static const char *const crv[] = {"0", "1", "2", "3", "4", "6", "8", "12", "16", "24", "32", "48"};
-    const char *crn[] = {T(S_OFF), "1 px", "2 px", "3 px", "4 px", "6 px", "8 px", "12 px", "16 px", "24 px", "32 px", "48 px"};
-    opt_choice(l, S_CROP_LEFT, "cropl", crv, crn, 12, "0");
-    opt_choice(l, S_CROP_RIGHT, "cropr", crv, crn, 12, "0");
-    opt_choice(l, S_CROP_TOP, "cropt", crv, crn, 12, "0");
-    opt_choice(l, S_CROP_BOTTOM, "cropb", crv, crn, 12, "0");
     /* a CRT filter that's a preset scales the picture itself from the
      * console's resolution; a video signal starts from it (#463) */
     const char *crt = applied("crt", "0"), *sig = applied("signal", "off");
@@ -363,26 +347,22 @@ static void rows_video(List *l)
     row_signal(l);
 }
 
-/* The picture on the display: full screen or a window, the frame rate
- * shown, V-Sync, full screen at the panel's highest refresh a multiple of
- * 60 Hz (win_main.c fs_mode) and the limit of the games set to Uncapped
- * (never under 60: the console's own rate); a game's over the global ones
- * (win_main.c live_read). The Xbox: always the whole screen, the TV's mode. */
+/* The picture on the display: full screen or a window, full screen at the
+ * panel's highest refresh a multiple of 60 Hz (win_main.c fs_mode),
+ * V-Sync and the limit of the games set to Uncapped (never under 60: the
+ * console's own rate), the picture's shape and framing on the screen, its
+ * calibration to the screen, and the frame rate's counter; a game's over
+ * the global ones (win_main.c live_read); the Display tab (#787). The Xbox:
+ * always the whole screen, the TV's mode. */
 static void rows_display(List *l)
 {
 #ifndef XBASED_UWP
     opt_bool(l, S_FULLSCREEN, "fullscreen", true, true);
-#endif
-    /* the frame rate's counter, by levels (#690 #699; osd.c) */
-    static const char *const sv[] = {"0", "1", "2", "3", "4"};
-    const char *sn[] = {T(S_OFF), T(S_FPS_ONLY), T(S_FPS_TIMES), T(S_FPS_GRAPH), T(S_FPS_FULL)};
-    opt_choice(l, S_SHOW_FPS, "showfps", sv, sn, 5, "0");
-    opt_vsync(l);
-#ifndef XBASED_UWP
     static const char *const fv[] = {"desktop", "60"};
     const char *fn[] = {T(S_FSRATE_DESKTOP), T(S_FSRATE_60)};
     opt_choice(l, S_FSRATE, "fsrate", fv, fn, 2, "desktop");
 #endif
+    opt_vsync(l);
 #ifdef XBASED_UWP
     /* (the Xbox: a TV's 60 or 120 Hz) */
     static const char *const mv[] = {"refresh", "60", "120", "0"};
@@ -393,6 +373,30 @@ static void rows_display(List *l)
     const char *mn[] = {T(S_MAXFPS_REFRESH), "60 fps", "90 fps", "120 fps", "144 fps", "240 fps", T(S_MAXFPS_NONE)};
     opt_choice(l, S_MAXFPS, "maxfps", mv, mn, 7, "refresh");
 #endif
+    static const char *av[] = {"auto", "4:3", "16:9", "stretch"};
+    const char *an[] = {T(S_AUTO), "4:3", "16:9", T(S_STRETCH)};
+    opt_choice(l, S_ASPECT, "aspect", av, an, 4, "auto");
+    /* overscan as a TV's, in any shape: the share of the picture hidden
+     * past the screen's edges (a CRT hid some 5-10%; 7% and 10% the
+     * action-safe areas, EBU's and the classic), or underscan's border;
+     * 1-2% for a thin edge (#756) */
+    static const char *const ov[] = {"-10", "-5", "-3", "-2", "-1", "0", "1", "2", "3", "5", "7", "10", "15", "20"};
+    const char *on[] = {"-10%", "-5%", "-3%", "-2%", "-1%", T(S_OFF), "1%", "2%", "3%", "5%", "7%", "10%", "15%", "20%"};
+    opt_choice(l, S_OVERSCAN, "overscan", ov, on, 14, "0");
+    /* a game's black borders cut off, each side on its own (in console
+     * pixels, of 640x480): what overscan, the same all round, doesn't fit;
+     * from 1 px, and one edge alone (#756: Tomb Raider's bottom edge) */
+    static const char *const crv[] = {"0", "1", "2", "3", "4", "6", "8", "12", "16", "24", "32", "48"};
+    const char *crn[] = {T(S_OFF), "1 px", "2 px", "3 px", "4 px", "6 px", "8 px", "12 px", "16 px", "24 px", "32 px", "48 px"};
+    opt_choice(l, S_CROP_LEFT, "cropl", crv, crn, 12, "0");
+    opt_choice(l, S_CROP_RIGHT, "cropr", crv, crn, 12, "0");
+    opt_choice(l, S_CROP_TOP, "cropt", crv, crn, 12, "0");
+    opt_choice(l, S_CROP_BOTTOM, "cropb", crv, crn, 12, "0");
+    opt_calib(l);           /* the picture's calibration, the global or the game's own (#692) */
+    /* the frame rate's counter, by levels (#690 #699; osd.c) */
+    static const char *const sv[] = {"0", "1", "2", "3", "4"};
+    const char *sn[] = {T(S_OFF), T(S_FPS_ONLY), T(S_FPS_TIMES), T(S_FPS_GRAPH), T(S_FPS_FULL)};
+    opt_choice(l, S_SHOW_FPS, "showfps", sv, sn, 5, "0");
 }
 
 /* PAL games at 60 Hz, as a PAL console with PAL-60 on runs them, or 50 Hz */
@@ -657,10 +661,13 @@ void scr_settings(void)
 {
     const float W = ui_w(), H = ui_h();
     draw_header(T(S_SETTINGS), NULL);
-    static const enum UiStr tabs[] = {S_VIDEO, S_AUDIO, S_SYSTEM, S_INTERFACE, S_CONTROLS, S_HOTKEYS};
+    /* the tabs from what's set most to what's set once: the console's, the
+     * menu's and the shortcuts at the end (#787) */
+    enum { TAB_DISPLAY, TAB_GRAPHICS, TAB_AUDIO, TAB_CONTROLS, TAB_SYSTEM, TAB_INTERFACE, TAB_HOTKEYS, TAB_N };
+    static const enum UiStr tabs[TAB_N] = {S_DISPLAY, S_GRAPHICS, S_AUDIO, S_CONTROLS, S_SYSTEM, S_INTERFACE, S_HOTKEYS};
     D.editing_game = false;
     dash_import_poll();     /* (a memory unit's image: the toast once it's done) */
-    tab_bar(tabs, 6);
+    tab_bar(tabs, TAB_N);
     List l;
     /* the rows end above the selected one's help (dash_help) */
     list_begin(&l, 74, 190, W - 148, dash_list_h(190, 58), 58);
@@ -668,12 +675,13 @@ void scr_settings(void)
     bool removable = false;     /* the selected row a folder or file X takes out of the library */
     bool clearable = false;     /* the selected row a shortcut X takes off (#468) */
     switch (D.tab) {
-    case 0:
-        rows_video(&l);
-        opt_calib(&l);          /* the picture's calibration (#692) */
+    case TAB_DISPLAY:
         rows_display(&l);
         break;
-    case 1: {
+    case TAB_GRAPHICS:
+        rows_graphics(&l);
+        break;
+    case TAB_AUDIO: {
         /* the console's audio setting and the speakers it plays on: stereo,
          * or 5.1 (the Xbox's Dolby Digital: the games' six channels) */
         static const char *av[] = {"stereo", "5.1"};
@@ -704,7 +712,7 @@ void scr_settings(void)
         }
         break;      /* the interface's sounds: on Interface (#400: they were on both) */
     }
-    case 2: {
+    case TAB_SYSTEM: {
         rows_language(&l);
         opt_videoflag(&l, S_WIDESCREEN, 0x10000);
         opt_videoflag(&l, S_P480, 0x80000);
@@ -721,6 +729,17 @@ void scr_settings(void)
             static const char *const dv[] = {"2", "0"};
             const char *dn[] = {T(S_DISC_CONSOLE), T(S_DISC_FAST)};
             opt_choice(&l, S_DISC_SPEED, "devtime", dv, dn, 2, "2");
+        }
+        {
+            /* E:'s size (hdde=, the core's: native/kernel/io.c), the console's
+             * by default; the hard disk is every game's, so no game's own (#777) */
+            static const char *const ev[] = {"0", "16", "64", "256"};
+            static char e16[24], e64[24], e256[24];
+            snprintf(e16, sizeof(e16), T(S_GB_N), 16u);
+            snprintf(e64, sizeof(e64), T(S_GB_N), 64u);
+            snprintf(e256, sizeof(e256), T(S_GB_N), 256u);
+            const char *en[] = {T(S_HDD_E_CONSOLE), e16, e64, e256};
+            opt_choice(&l, S_HDD_E, "hdde", ev, en, 4, "0");
         }
 #ifndef XBASED_UWP
         /* the game's image read into memory before it boots (#696; the
@@ -762,7 +781,7 @@ void scr_settings(void)
         }
         break;
     }
-    case 3: {
+    case TAB_INTERFACE: {
         /* the interface's language: "auto" (the system's) or one */
         static const char *uv[L_COUNT + 1];
         static const char *un[L_COUNT + 1];
@@ -857,7 +876,7 @@ void scr_settings(void)
         }
         break;
     }
-    case 4:
+    case TAB_CONTROLS:
         for (int p = 0; p < 4; p++) {
             char label[48], val[128];
             snprintf(label, sizeof(label), "%s %d", T(S_PLAYER), p + 1);
@@ -961,7 +980,7 @@ void scr_settings(void)
             }
         }
         break;
-    case 5:
+    case TAB_HOTKEYS:
         /* the keyboard's (a key, Ctrl/Alt/Shift with it if held), then the
          * controller's: Guide with a button, the touchpad or Share, buttons
          * the Xbox controller hasn't (no game means them), or Back with a
@@ -1040,20 +1059,33 @@ void scr_settings(void)
 
 /* ------------------------------------------------------------ a game's */
 
+/* what the game's Mods and cheats page sets: its mods and cheats, the
+ * cheat files' codes on, online mode and the frame rate's choice; a reset
+ * of the game's settings keeps them (the .etm codes, online mode and the
+ * frame rate went with the rest before #787) */
+static bool mods_page_key(const char *k)
+{
+    static const char *const keys[] = {"mod", "cheat", "xcheat", "online", "uncap", "fpscap"};
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        if (!strcmp(k, keys[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void reset_game(Dash *d)
 {
-    /* everything but its mods and cheats */
-    const char *keep[64];
+    /* everything but its Mods and cheats page's */
     char kept[64][464], keys[64][48];
     int nk = 0;
     for (int i = 0; i < d->game.n && nk < 64; i++) {
-        if (!strcmp(d->game.key[i], "mod") || !strcmp(d->game.key[i], "cheat")) {
+        if (mods_page_key(d->game.key[i])) {
             snprintf(keys[nk], sizeof(keys[nk]), "%s", d->game.key[i]);
             snprintf(kept[nk], sizeof(kept[nk]), "%s", d->game.val[i]);
             nk++;
         }
     }
-    (void)keep;
     char path[1024];
     snprintf(path, sizeof(path), "%s", d->game.path);
     memset(&d->game, 0, sizeof(d->game));
@@ -1188,23 +1220,25 @@ void scr_game_settings(void)
     const float W = ui_w(), H = ui_h();
     draw_header(T(S_GAME_SETTINGS), D.cur->g.title);
     D.editing_game = true;
-    /* the global settings' tabs, LB and RB turning them (#463); its controls
-     * on the last, as the global ones (#404) */
-    static const enum UiStr tabs[] = {S_VIDEO, S_AUDIO, S_SYSTEM, S_CONTROLS};
-    if (D.tab < 0 || D.tab > 3) {
+    /* the global settings' tabs in their order, LB and RB turning them
+     * (#463, #787), its controls among them as the global ones (#404) */
+    enum { GT_DISPLAY, GT_GRAPHICS, GT_AUDIO, GT_CONTROLS, GT_SYSTEM, GT_N };
+    static const enum UiStr tabs[GT_N] = {S_DISPLAY, S_GRAPHICS, S_AUDIO, S_CONTROLS, S_SYSTEM};
+    if (D.tab < 0 || D.tab >= GT_N) {
         D.tab = 0;
     }
-    tab_bar(tabs, 4);
+    tab_bar(tabs, GT_N);
     List l;
     list_begin(&l, 74, 190, W - 148, dash_list_h(190, 58), 58);    /* above the help (dash_help) */
     (void)H;
     switch (D.tab) {
-    case 0:
-        rows_video(&l);
-        opt_calib(&l);          /* the game's own calibration (#692) */
+    case GT_DISPLAY:
         rows_display(&l);
         break;
-    case 1: {
+    case GT_GRAPHICS:
+        rows_graphics(&l);
+        break;
+    case GT_AUDIO: {
         /* the sound: a game mixed louder or quieter than the others has its
          * own volume (#336) */
         static const char *av[] = {"stereo", "5.1"};
@@ -1217,9 +1251,10 @@ void scr_game_settings(void)
 #endif
         break;
     }
-    case 3:
+    case GT_CONTROLS:
         rows_game_controls(&l);
         break;
+    case GT_SYSTEM:
     default:
         /* a Chihiro has none of the console's rows: its memory 128 MiB, its
          * disc read into the board's memory before it starts. Its region is
@@ -1243,22 +1278,27 @@ void scr_game_settings(void)
         }
 #endif
         opt_bool(&l, S_PREBUILD, "prebuild", true, false);
-        /* the game's caches and its settings' reset at the end */
+        /* the game's caches at the end */
         cache_rows(&l);
-        if (list_row(&l, T(S_RESET_GAME), NULL, NULL)) {
-            dash_ask(T(S_RESET_GAME), reset_game);
-        }
-        if (list_selected(&l)) {
-            dash_help(T(S_H_RESET_GAME), HELP_NOW);
-        }
         break;
     }
     list_end(&l);
     dash_help_draw();   /* the selected row's, under the list */
+    /* Y the game's own settings back to the global ones, asked first, from
+     * any tab, which stays where it is (#787); said only while the game has
+     * some besides its Mods and cheats page's (and the shaders' reset mark,
+     * no setting: dash.c game_cfg_set) */
+    bool own = false;
+    for (int i = 0; i < D.game.n && !own; i++) {
+        own = !mods_page_key(D.game.key[i]) && strcmp(D.game.key[i], "shaders.reset");
+    }
+    if (own && D.in.y) {
+        dash_ask(T(S_RESET_GAME_Q), reset_game);
+    }
     if (D.in.back) {
         dash_pop();
     }
-    draw_hints(T(S_CHANGE), T(S_BACK), NULL, NULL);
+    draw_hints(T(S_CHANGE), T(S_BACK), NULL, own ? T(S_RESET_GAME) : NULL);
     (void)rows_console;
 }
 

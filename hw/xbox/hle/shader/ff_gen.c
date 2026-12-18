@@ -504,7 +504,7 @@ size_t hle_ff_ps_glsl(const HleFfPsKey *k, char *buf, size_t cap)
     if (k->wbuf) {
         put(&b, HLE_WBUF_IN_GLSL);
     }
-    put(&b, "layout(location = 0) out vec4 oColor;\n" HLE_NVPROJ_GLSL "%s", k->two_d ? HLE_UNSNAP_GLSL : "");
+    put(&b, "layout(location = 0) out vec4 oColor;\n" HLE_NVPROJ_GLSL HLE_NEAREST_DIR_GLSL "%s", k->two_d ? HLE_UNSNAP_GLSL : "");
     if (k->sblend == 1 || k->sblend == 2 || k->fbfetch) {
         put(&b, "layout(input_attachment_index = 0, set = 2, binding = 0) "
                 "uniform subpassInput uFb;\n");
@@ -518,6 +518,11 @@ size_t hle_ff_ps_glsl(const HleFfPsKey *k, char *buf, size_t cap)
             put(&b, "  vec4 vTex%u = snap2d(%uu, unsnap(vTex%ui));\n", s, s, s);
         } else if (k->st[s].texture) {
             put(&b, "  vec4 vTex%u = vTex%ui;\n", s, s);
+        }
+        /* the way into a quad of a point-sampled stage's coordinates (ff.h
+         * HLE_TEX_NEAREST), from the vertices' own */
+        if (k->st[s].texture && !(s == 0 && k->point_sprite) && !((k->fbfetch >> s) & 1)) {
+            put(&b, "  gNd[%u] = ndir(%uu, vTex%ui);\n", s, s, s);
         }
     }
     if (k->wbuf) {
@@ -542,10 +547,10 @@ size_t hle_ff_ps_glsl(const HleFfPsKey *k, char *buf, size_t cap)
                         "uTex2D[nonuniformEXT(pc.tex[%u] & 0xFFFFu)], uSmp[0]), 0)) /\n"
                         "      ((pc.flags & %uu) != 0u ? float(pc.flags >> 24) : 1.0);\n",
                     s, s, 1u << s, s, s, 256u << s);
-                /* a point-sampled stage a 256th of a texel on (ff.h HLE_TEX_NEAREST) */
-                put(&b, "  if ((pc.tex[%u] & 0x80000000u) != 0u) uv%u += (1.0 / 256.0) / vec2(textureSize("
+                /* a point-sampled stage a 256th of a texel into the quad (ff.h HLE_TEX_NEAREST) */
+                put(&b, "  if ((pc.tex[%u] & 0x80000000u) != 0u) uv%u += gNd[%u] * (1.0 / 256.0) / vec2(textureSize("
                         "sampler2D(uTex2D[nonuniformEXT(pc.tex[%u] & 0xFFFFu)], uSmp[0]), 0));\n",
-                    s, s, s);
+                    s, s, s, s);
             }
             put(&b, "  vec4 t%u = texture(sampler2D(uTex2D[nonuniformEXT(pc.tex[%u] & 0xFFFFu)], "
                     "uSmp[nonuniformEXT((pc.tex[%u] >> 16) & 0x7FFFu)]), uv%u);\n",

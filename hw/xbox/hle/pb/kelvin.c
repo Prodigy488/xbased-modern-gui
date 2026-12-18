@@ -11,6 +11,7 @@
  * Registers never written keep the state's defaults.
  */
 #include "hw/xbox/hle/base.h"
+#include "hw/xbox/hle/hle.h"
 #include <math.h>
 #include "hw/xbox/hle/pb/kelvin.h"
 #include "hw/xbox/hle/pb/pbstate.h"
@@ -126,9 +127,49 @@ static void state_read_init(void)
     g_state_read_ready = true;
 }
 
+/* A value the NV2A refuses: the method raises an error and the register
+ * keeps the last value it took. It takes the compare functions only as GL's
+ * 0x200..0x207, and the stencil operations, blend factors and equation,
+ * shade, fill and cull modes and front face only as the GL enums it knows.
+ * Rolling sets its depth function to 0 around its skater's draws (#791):
+ * taken as written, its depth test passed always, and the park drawn after
+ * the skater covered him whole. */
+static bool refused(uint32_t m, uint32_t v)
+{
+    switch (m) {
+    case 0x033C: case 0x0354: case 0x0364:          /* alpha, depth and stencil functions */
+        return v - 0x200u > 7u;
+    case 0x0344: case 0x0348:                       /* blend factors */
+        return !(v <= 1u || v - 0x300u <= 8u || v - 0x8001u <= 3u);
+    case 0x0350:                                    /* blend equation */
+        return !(v - 0x8006u <= 2u || v - 0x800Au <= 1u || v - 0xF005u <= 1u);
+    case 0x0370: case 0x0374: case 0x0378:          /* stencil operations */
+        return !(v == 0 || v == 0x150Au || v - 0x1E00u <= 3u || v - 0x8507u <= 1u);
+    case 0x037C:                                    /* shade mode */
+        return v - 0x1D00u > 1u;
+    case 0x038C: case 0x0390:                       /* front and back fill modes */
+        return v - 0x1B00u > 2u;
+    case 0x039C:                                    /* cull face */
+        return v != 0x404u && v != 0x405u && v != 0x408u;
+    case 0x03A0:                                    /* front face */
+        return v - 0x900u > 1u;
+    default:
+        return false;
+    }
+}
+
 void hle_kelvin_method(uint32_t m, uint32_t v)
 {
     if (m >= 4 * KV_REGS) {
+        return;
+    }
+    if (__builtin_expect(refused(m, v), 0)) {
+        static uint32_t s_told;             /* once a method: (m - 0x33C) / 4 < 32 */
+        const uint32_t bit = 1u << (((m - 0x033Cu) >> 2) & 31);
+        if (!(s_told & bit)) {
+            s_told |= bit;
+            hle_log("xbased-hle-pb", "kelvin: %04x = %08x refused, %08x kept", m, v, g_kv.r[m >> 2]);
+        }
         return;
     }
     if (__builtin_expect(!g_state_read_ready, 0)) {
@@ -367,5 +408,19 @@ void hle_kelvin_state_set(const HleKvState *s)
 {
     memcpy(g_kv.r, s->r, sizeof(g_kv.r));
     memcpy(g_kv.w, s->w, sizeof(g_kv.w));
+    /* a state saved before refused values were kept out (#791) may hold
+     * one: Xbox D3D's starting value in its place (a Rolling run saved so
+     * kept its skater hidden to the run's end) */
+    static const struct { uint16_t m; uint16_t v; } k_start[] = {
+        { 0x033C, 0x207 }, { 0x0344, 1 }, { 0x0348, 0 }, { 0x0350, 0x8006 }, { 0x0354, 0x203 },
+        { 0x0364, 0x207 }, { 0x0370, 0x1E00 }, { 0x0374, 0x1E00 }, { 0x0378, 0x1E00 },
+        { 0x037C, 0x1D01 }, { 0x038C, 0x1B02 }, { 0x0390, 0x1B02 }, { 0x039C, 0x405 },
+        { 0x03A0, 0x900 },
+    };
+    for (unsigned i = 0; i < ARRAY_SIZE(k_start); i++) {
+        if (W(k_start[i].m) && refused(k_start[i].m, R(k_start[i].m))) {
+            g_kv.r[k_start[i].m >> 2] = k_start[i].v;
+        }
+    }
     g_kv.sgen++;
 }

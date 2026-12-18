@@ -148,12 +148,18 @@ typedef struct PbObj {
     uint32_t lvl_id[16];                /* mips_of_targets: each level's target as last copied, */
     uint64_t lvl_w[16];                 /* ... and its written then */
     uint64_t written;                   /* g_pd.wseq at its last draw, clear or copy */
+    uint64_t part_last;                 /* written by its last write over less than half (obj_part) */
+    uint64_t whole_last;                /* ... and its last write before those (frame_after) */
     uint64_t wb_written;                /* written when its last writeback was queued (writeback) */
     uint64_t edge_hash[2];              /* its bytes on its first and last page (rt_cpu_sync) */
     bool cpu_used;                      /* the CPU wrote its memory lately (writeback,
                                            cpu_used_expire) */
     uint64_t cpu_frame;                 /* ... the frame it last did (pd_frames) */
     uint64_t gpu_drawn;                 /* g_pd.wseq at its last draw (not a clear) */
+    uint64_t rows_w;                    /* written by its last draw (draw_rows) */
+    uint64_t rows_base;                 /* ... written before the draws in a row since one over all
+                                           its rows, */
+    uint32_t rows_y0, rows_y1;          /* ... and the rows their clips reached (rows_age) */
     uint64_t cpu_mid;                   /* g_pd.wseq when the CPU's writes over rows drawn in the
                                            frame went into it */
     bool cpu_between;                   /* ... and the GPU drew again in that frame (seen once): its
@@ -181,6 +187,8 @@ typedef struct PbObj {
     uint32_t vw0, vwl;                  /* ... its edge pages' counts its own bytes there were
                                            last found unchanged at */
     uint64_t mem_pend;                  /* a copy queued into its memory lands at this value */
+    uint64_t copied_w;                  /* written when a copy last went into its memory: the
+                                           newer while it stays that (coh_mem_newer) */
     uint64_t absorb_v;                  /* an older image's landing over its memory (its value):
                                            taken into its counts once landed (coh_adopt) */
     uint32_t armed_drops;               /* hle_barrier_guard_drops() when guarded (0: not) */
@@ -1806,6 +1814,64 @@ static void coh_first_write(PbObj *o, bool full);
 static bool coh_managed(const PbObj *o, uint32_t *len);
 static void coh_land_over(const PbObj *o, uint32_t len);
 
+/* A write into [x0, x1) x [y0, y1) of o (its pixels) over less than half of
+ * it (of the display, when o is larger): its run of those keeps the write
+ * before them (frame_after). prev: o's written before this write's. */
+static void obj_part(PbObj *o, uint64_t prev, int64_t x0, int64_t y0, int64_t x1, int64_t y1)
+{
+    int64_t w = o->d.w, h = o->d.h;
+    if (g_disp_moded && g_pd.disp_w && g_pd.disp_h) {
+        w = MIN(w, (int64_t)g_pd.disp_w);
+        h = MIN(h, (int64_t)g_pd.disp_h);
+    }
+    const int64_t cw = MIN(x1, w) - MAX(x0, 0), ch = MIN(y1, h) - MAX(y0, 0);
+    if (cw > 0 && ch > 0 && cw * ch * 2 >= w * h) {
+        return;
+    }
+    if (o->part_last != prev) {
+        o->whole_last = prev;
+    }
+    o->part_last = o->written;
+}
+
+/* A draw into rows [y0, y1) of o (its clip), o->written its write now and
+ * prev the one before: the rows the draws since the last one over all its
+ * rows reached, and its written before them (rows_age). Another write
+ * between (a clear, a copy into it) starts them again. */
+static void draw_rows(PbObj *o, uint64_t prev, int64_t y0, int64_t y1)
+{
+    const uint32_t r0 = (uint32_t)MIN(MAX(y0, 0), (int64_t)o->d.h), r1 = (uint32_t)MIN(MAX(y1, 0), (int64_t)o->d.h);
+    if (r0 == 0 && r1 >= o->d.h) {
+        o->rows_base = o->written;          /* all of it */
+        o->rows_y0 = o->rows_y1 = 0;
+    } else if (prev != o->rows_w || o->rows_y0 >= o->rows_y1) {
+        o->rows_base = prev;                /* (after one over all of it, that one's) */
+        o->rows_y0 = r0;
+        o->rows_y1 = r1;
+    } else {
+        o->rows_y0 = MIN(o->rows_y0, r0);
+        o->rows_y1 = MAX(o->rows_y1, r1);
+    }
+    o->rows_w = o->written;
+}
+
+/* o's age as rows [y0, y1) of it have it: its written, or the one before
+ * its latest draws when their clips left those rows out. Fatal Frame II
+ * keeps its two 320 x 240 glow buffers stacked in one block and draws into
+ * the upper one through a 320 x 480 object (made by a downsample bound with
+ * a 480-row clip when a ghost appears, its quad on the upper rows), and the
+ * lower one is an object of its own. Judged by the tall one's last write, a
+ * texture of the lower buffer took the tall one's lower rows, drawn never
+ * since that scene, at each use: after the first ghost the glow kept an old
+ * picture blurred over the screen (#144). */
+static uint64_t rows_age(const PbObj *o, uint32_t y0, uint32_t y1)
+{
+    if (o->rows_w != o->written || o->rows_y0 >= o->rows_y1 || (y0 < o->rows_y1 && o->rows_y0 < y1)) {
+        return o->written;
+    }
+    return o->rows_base;
+}
+
 /* A colour target that covers the display (its video mode known): one that
  * can be D3D's back buffer, a frame the display shows (swap). Linear, as
  * back buffers are: a swizzled reflection or glow target as large isn't. */
@@ -2206,7 +2272,9 @@ static void clear(uint32_t flags)
     }
     hle_fe_commit();
     if (g_pd.rt_obj && (c->flags & HLE_CLEAR_TARGET)) {
+        const uint64_t prev = g_pd.rt_obj->written;
         g_pd.rt_obj->written = ++g_pd.wseq;
+        obj_part(g_pd.rt_obj, prev, r.x1, r.y1, r.x2, r.y2);
         g_pd.rt_obj->mem_pitch = g_pd.rt_view_pitch;
         rt_gpu_rows(g_pd.rt_obj);
         coh_drawn(g_pd.rt_obj);
@@ -2344,8 +2412,12 @@ static bool fb_layout(const PbObj *o, uint32_t pitch, uint32_t xfmt)
  * buffer. D3D's Present flips its back buffer, whatever is bound: Area 51
  * copies its scene into the frame buffer, draws its HUD and menus over it
  * there, then binds its scene target again for the next frame before the
- * Present, and the scene went on screen without them (#471). NULL: the bound
- * target is the frame. */
+ * Present, and the scene went on screen without them (#471). Draws over a
+ * part of the bound target after the frame buffer's don't count: with a
+ * monitor in sight Area 51 then draws the monitor's picture into a 256 x 128
+ * corner of its scene target and copies it to the monitor's texture, and the
+ * scene went on screen with that picture in its corner, without the HUD
+ * (#765). NULL: the bound target is the frame. */
 static PbObj *frame_after(const PbObj *bound)
 {
     uint32_t pitch, xfmt;
@@ -2354,10 +2426,11 @@ static PbObj *frame_after(const PbObj *bound)
     if (!bound || display_start(bound->d.pa)) {
         return NULL;
     }
+    const uint64_t bw = bound->part_last == bound->written ? bound->whole_last : bound->written;
     PbObj *best = NULL;
     for (unsigned i = 0; i < g_pd.nobjs; i++) {
         PbObj *o = &g_pd.objs[i];
-        if (o != bound && !o->owner && o->written > g_pd.swap_wseq && o->written > bound->written &&
+        if (o != bound && !o->owner && o->written > g_pd.swap_wseq && o->written > bw &&
             fb_layout(o, pitch, xfmt) && covers_display(o) && display_start(o->d.pa) &&
             (!best || o->written > best->written)) {
             best = o;
@@ -3700,7 +3773,12 @@ bool hle_pbd_blit_images(uint32_t sbase, uint32_t sp, uint32_t dbase, uint32_t d
      * that 4096-byte pitch, its rows ran four times past their memory, and
      * the GPU stopped responding once the map was built (#415). */
     const HleFmtInfo *si = so ? hle_fmt_info(so->d.xfmt) : NULL;
-    const bool units = si && si->bpp == bpp * 8;
+    /* ... and its rows the source's own, in its pitch: rows of another pitch
+     * from its memory are bytes its image doesn't hold where they say.
+     * Wallace & Gromit moves its level's vertices with blits of 128 or 256
+     * byte rows over the memory its 160 x 120 targets (640 byte rows) had
+     * a frame before; from the images' corners, the vertices were pixels */
+    const bool units = si && si->bpp == bpp * 8 && so->d.pitch == sp;
     if (g_dlog_left > 0) {
         hle_log("xbased-hle-pb", "blit %08x/%u -> %08x/%u bpp %u %ux%u from %u,%u to %u,%u objects %u -> %u",
                 sbase, sp, dbase, dp, bpp, w, h, ix, iy, ox, oy, src, dst);
@@ -3757,13 +3835,16 @@ bool hle_pbd_blit_images(uint32_t sbase, uint32_t sp, uint32_t dbase, uint32_t d
 }
 
 /* After a blit's copy in memory (hle_pbd_copy_begin, _done; queued: dep):
- * the linear render target at dbase takes its rows into its image as well.
- * One the coherence keeps, only when the copy was made at once over memory
- * no newer than its image (its memory and image both have them then, its
- * image still the newer elsewhere if it was, and guarded again); else its
- * memory is the newer, uploaded at its next draw. One the old paths keep
- * waits for a queued copy first. */
-void hle_pbd_blit(uint32_t dbase, uint32_t dp, uint32_t ox, uint32_t oy, uint32_t w, uint32_t h, uint64_t dep)
+ * the linear render target at dbase takes its rows into its image as well,
+ * when they are its pixels (its pitch, its pixels' size; else bytes of
+ * another use, its memory the newer: #768, hle_pbd_blit_images). One the
+ * coherence keeps, only when the copy was made at once over memory no newer
+ * than its image (its memory and image both have them then, its image still
+ * the newer elsewhere if it was, and guarded again); else its memory is the
+ * newer, uploaded at its next draw. One the old paths keep waits for a
+ * queued copy first. */
+void hle_pbd_blit(uint32_t dbase, uint32_t dp, uint32_t bpp, uint32_t ox, uint32_t oy, uint32_t w, uint32_t h,
+                  uint64_t dep)
 {
     const uint32_t rows_id = g_coh_rows.id;
     g_coh_rows.id = 0;
@@ -3774,6 +3855,10 @@ void hle_pbd_blit(uint32_t dbase, uint32_t dp, uint32_t ox, uint32_t oy, uint32_
     PbObj *dd = obj_of(dst);
     if (!dd || !dd->d.pitch) {
         return;                             /* a swizzled target: its memory is the newer */
+    }
+    const HleFmtInfo *di = hle_fmt_info(dd->d.xfmt);
+    if (dd->d.pitch != dp || !di || di->bpp != bpp * 8) {
+        return;                             /* not its pixels: its memory is the newer */
     }
     uint32_t len;
     const bool kept = coh_managed(dd, &len);
@@ -4166,6 +4251,7 @@ static uint32_t target_part(uint32_t pa, uint32_t code, const HleFmtInfo *fi, ui
                             uint32_t w, uint32_t h, PbObj *dst)
 {
     PbObj *src = NULL;
+    uint64_t sw = 0;                        /* its age over the part's rows (rows_age) */
     if (!pitch) {
         return dst ? dst->id : 0;           /* a stage's pitch not set: no rows to find it by */
     }
@@ -4173,8 +4259,13 @@ static uint32_t target_part(uint32_t pa, uint32_t code, const HleFmtInfo *fi, ui
         PbObj *o = &g_pd.objs[i];
         const HleFmtInfo *oi = !o->owner && o->d.pitch == pitch && !o->d.parent ? hle_fmt_info(o->d.xfmt) : NULL;
         if (oi && !(oi->flags & HLE_FI_DEPTH) && oi->bpp == fi->bpp && o->d.pa < pa &&
-            pa - o->d.pa < pitch * o->d.h && (!src || o->written > src->written)) {
-            src = o;
+            pa - o->d.pa < pitch * o->d.h) {
+            const uint32_t oy = (pa - o->d.pa) / pitch;
+            const uint64_t ow = rows_age(o, oy, oy + h);
+            if (!src || ow > sw) {
+                src = o;
+                sw = ow;
+            }
         }
     }
     const uint32_t bytes = fi->bpp / 8, rel = src ? pa - src->d.pa : 0;
@@ -4187,14 +4278,28 @@ static uint32_t target_part(uint32_t pa, uint32_t code, const HleFmtInfo *fi, ui
      * 640 x 576 back buffer it drew before: the part was copied once, and
      * the movie stayed on its first frame while it played (#197). */
     const bool cpu = src && (coh_mem_newer(src) || obj_written(src));
+    /* The texture's own target there drawn after the source, all of the
+     * part in it and its memory not the newer (the coherence's counts): its
+     * image is what the memory holds, whatever moved under the older one
+     * since. Wallace & Gromit takes its blur targets from a heap that moves
+     * on each frame or so, new ones a few rows past the last frame's; the
+     * images landed there under the old ones counted as their memory's
+     * writes, and a part of an old target, the memory uploaded into it,
+     * went over the blur just drawn: the frame washed out with an old view
+     * and rows of noise over it, for a frame (#768). */
+    uint32_t dl;
+    if (src && dst && dst->written > sw && dst->d.pitch == pitch && dst->d.w >= w && dst->d.h >= h &&
+        coh_managed(dst, &dl) && !coh_mem_newer(dst)) {
+        return dst->id;
+    }
     /* A part may run past the target's last row: those rows are the
      * memory's (Evil Dead: A Fistful of Boomstick draws each item's picture
      * into a 256 x 256 target and samples it from row 4, 256 rows: from
      * memory alone the inventory showed the item chosen before, its pickup
      * box an empty black frame, #449). Most of it within the target. */
     const uint32_t ch = src && y < src->d.h ? MIN(h, src->d.h - y) : 0;
-    if (!src || !bytes || rel % pitch % bytes || x + w > src->d.w || 2 * ch < h || !src->written ||
-        (dst && src->written <= dst->written && !cpu)) {
+    if (!src || !bytes || rel % pitch % bytes || x + w > src->d.w || 2 * ch < h || !sw ||
+        (dst && sw <= dst->written && !cpu)) {
         return dst ? dst->id : 0;           /* the image there is the newer */
     }
     /* The part goes into an image of its own size. Copied into a larger one
@@ -4210,7 +4315,7 @@ static uint32_t target_part(uint32_t pa, uint32_t code, const HleFmtInfo *fi, ui
     if (!dst || dst->d.w > w || dst->d.h > h) {
         PbObj *own = obj_of(object(pa, code, pitch, w, h));
         if (own && own != src && (!dst || (own->d.w == w && own->d.h == h))) {
-            if (own->written >= src->written && !cpu) {
+            if (own->written >= sw && !cpu) {
                 return own->id;             /* copied since the source's last draw */
             }
             dst = own;
@@ -5798,7 +5903,13 @@ static void emit(HleCmdDraw *d)
                         "its image lands at each pass's end", ro->id, ro->d.pa, ro->d.w, ro->d.h);
             }
         }
+        const uint64_t prev = ro->written;
         ro->written = ro->gpu_drawn = ++g_pd.wseq;
+        const uint32_t ch = R(NV097_SET_SURFACE_CLIP_HORIZONTAL), cv = R(NV097_SET_SURFACE_CLIP_VERTICAL);
+        const int64_t ax = MAX(g_pd.aa_x, 1u), ay = MAX(g_pd.aa_y, 1u);
+        obj_part(ro, prev, (int64_t)(ch & 0xFFFF) * ax, (int64_t)(cv & 0xFFFF) * ay,
+                 (int64_t)((ch & 0xFFFF) + (ch >> 16)) * ax, (int64_t)((cv & 0xFFFF) + (cv >> 16)) * ay);
+        draw_rows(ro, prev, (int64_t)(cv & 0xFFFF) * ay, (int64_t)((cv & 0xFFFF) + (cv >> 16)) * ay);
         g_pd.rt_obj->mem_pitch = g_pd.rt_view_pitch;
         rt_gpu_rows(g_pd.rt_obj);
         coh_drawn(g_pd.rt_obj);
@@ -7192,13 +7303,24 @@ static bool coh_mem_newer(PbObj *o)
         if (o->mem_pend > done) {
             return true;                    /* a copy into it lands later */
         }
-        o->mem_pend = 0;                    /* landed: counted below */
+        o->mem_pend = 0;                    /* landed */
+    }
+    /* A copy into its memory after its last draw: the memory is the newer
+     * however the counts read. Its bytes outside the copy landed before it
+     * (hle_pbd_copy_begin). The counts alone let it go: an older image
+     * landing over the same memory had its counts taken in with the copy's
+     * (coh_adopt), and the image landed over the copy. Wallace & Gromit
+     * moves its lawn's vertices with copies over the memory where its 160 x
+     * 120 target had been drawn the frame before: that image landed when the
+     * vertices were read, and the lawn was a white sheet (#768). */
+    if (o->copied_w && o->copied_w == o->written) {
+        return true;
     }
     if (!o->written) {
         return true;
     }
-    if (!o->snap.valid || o->land_last > done) {
-        return false;
+    if (!o->snap.valid || o->land_last > done || o->absorb_v) {
+        return false;                       /* (absorb_v: an older image's landing in flight over it) */
     }
     const uint32_t ep = hle_mem_write_epoch() + 1;      /* (0: not judged) */
     if (o->mn_epoch == ep) {
@@ -7550,7 +7672,7 @@ uint64_t hle_pbd_copy_begin(uint32_t slo, uint32_t sp, uint32_t dlo, uint32_t dp
     coh_adopt();
     uint32_t len;
     PbObj *rd = dbase && g_pd.device ? obj_of(object_at(dbase)) : NULL;
-    if (rd && (!rd->d.pitch || !coh_managed(rd, &len))) {
+    if (rd && (!rd->d.pitch || rd->d.pitch != dp || !coh_managed(rd, &len))) {
         rd = NULL;
     }
     const uint64_t done = hle_tl_completed();
@@ -7634,6 +7756,7 @@ void hle_pbd_copy_done(uint32_t dlo, uint32_t dp, uint32_t row, uint32_t rows, u
         uint32_t len;
         if (coh_managed(o, &len) && o->d.pa < d1 && o->d.pa + len > d0 && (dep || o->id != g_coh_rows.id)) {
             o->mem_pend = MAX(o->mem_pend, dep);
+            o->copied_w = o->written;
             o->mn_epoch = 0;
         }
     }
@@ -7979,10 +8102,34 @@ static void vb_land(uint32_t pa, uint32_t len)
     }
 }
 
+/* Other images' landings still in flight over o's memory as the GPU starts
+ * drawing into o: bytes the NV2A had there before these draws, so taken
+ * into o's counts once landed (absorb_v), not newer than its image. Counted
+ * as newer, Wallace & Gromit's post pass, whose 640 x 480 scene target the
+ * game places a little further on each frame over the 160 x 120 blur
+ * targets of frames before, read the memory whenever one of those landed
+ * after the scene was drawn: an old frame, shifted and with rows of noise
+ * over it, for one frame (#768). Only a slow GPU lands that late (an RX 580
+ * at 3x, often; a GeForce, once in minutes). */
+static void coh_absorb_flying(PbObj *o, uint32_t len)
+{
+    const uint64_t done = hle_tl_completed();
+    for (unsigned i = 0; i < COH_SLOTS; i++) {
+        const CohLand *l = &g_coh.l[i];
+        if (__atomic_load_n(&l->state, __ATOMIC_ACQUIRE) == 1 && l->id != o->id && l->v > done &&
+            l->v > o->absorb_v && l->pa < o->d.pa + len && o->d.pa < l->pa + l->len) {
+            o->absorb_v = l->v;
+        }
+    }
+}
+
 static void coh_first_write(PbObj *o, bool full)
 {
     uint32_t len;
     if (!coh_mem_newer(o)) {
+        if (coh_managed(o, &len)) {
+            coh_absorb_flying(o, len);
+        }
         rt_cpu_sync(o->id);                 /* the CPU's rows (a target the old paths keep) */
         return;
     }
@@ -7998,6 +8145,7 @@ static void coh_first_write(PbObj *o, bool full)
         }
     }
     coh_synced(o, len);
+    coh_absorb_flying(o, len);
 }
 
 /* o's memory into its image, the coherence's (o kept by it, len its
@@ -8036,6 +8184,9 @@ static void coh_synced(PbObj *o, uint32_t len)
     o->synced = o->written;
     if (o->mem_pend && o->mem_pend <= hle_tl_completed()) {
         o->mem_pend = 0;
+    }
+    if (!o->mem_pend) {
+        o->copied_w = 0;                    /* (the copy's bytes in its image now) */
     }
     coh_snap_take(o->d.pa, len, &o->snap);
     o->mn_epoch = 0;
@@ -8214,6 +8365,10 @@ static void coh_reset(void)
     __atomic_store_n(&g_coh.done, 0, __ATOMIC_RELEASE);
     g_coh.npend = 0;
     g_coh.wants = 0;
+    for (unsigned i = 0; i < g_pd.nobjs; i++) {
+        g_pd.objs[i].absorb_v = 0;          /* (their landings gone with the slots) */
+        g_pd.objs[i].copied_w = 0;
+    }
 }
 
 void hle_pbd_coh_counts(uint64_t *lands, uint64_t *copies, uint64_t *waits)

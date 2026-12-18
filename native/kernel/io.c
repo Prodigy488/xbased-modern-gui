@@ -225,10 +225,6 @@ typedef struct NcLink {
 static NcLink g_links[MAX_LINKS];
 static char g_hdd_root[256] = "/data/local/tmp/native/hdd";
 
-/* The retail hard disk's layout (8 GB, 512-byte sectors): partition 0 is the
- * config area, 1 the data drive (E:), 2 the system drive (C:), 3-5 the
- * title cache drives. Offset and length per partition. */
-#define HDD_BYTES 0x1DD156000ull
 /* Sectors per cluster a partition was last formatted with (its FATX
  * superblock): one for each number a path can name (device_of: Partition0
  * to Partition9, the retail disk's six and a larger disk's F: and G:). With
@@ -245,10 +241,34 @@ static char g_hdd_root[256] = "/data/local/tmp/native/hdd";
 #define MU_BYTES 0x800000ull
 #define MU_CLUSTERS 511u
 static uint32_t g_cluster_sectors[PART_NUMBERS + 1];
+/* The retail hard disk's layout (8 GB, 512-byte sectors, E: last): partition
+ * 0 is the config area, 1 the data drive (E:), 2 the system drive (C:), 3-5
+ * the title cache drives. Offset and length per partition. */
 static const uint64_t k_partitions[6][2] = {
     {0x00000000ull, 0x00080000ull},  {0xABE80000ull, 0x1312D6000ull}, {0x8CA80000ull, 0x1F400000ull},
     {0x00080000ull, 0x2EE00000ull}, {0x2EE80000ull, 0x2EE00000ull},  {0x5DC80000ull, 0x2EE00000ull},
 };
+/* E: as the retail disk has it, or larger (hdde=, #777): the console's 4.5
+ * GiB fill up with downloaded content, its folder having no limit of its
+ * own. The data drive is the disk's last partition, so the disk grows with
+ * it; a larger E: reports what the host drive has free at most, as any. */
+static uint64_t g_e_bytes = 0x1312D6000ull;
+
+void nc_io_set_e_size(unsigned gib)
+{
+    const uint64_t b = (uint64_t)gib << 30;
+    g_e_bytes = b > k_partitions[1][1] ? b : k_partitions[1][1];
+}
+
+static uint64_t part_bytes(int part)
+{
+    return part == 1 ? g_e_bytes : k_partitions[part][1];
+}
+
+static uint64_t hdd_bytes(void)
+{
+    return k_partitions[1][0] + g_e_bytes;
+}
 static bool g_trace_io; /* NC_TRACE_IO: every read */
 
 static bool mu_on(void)
@@ -3559,7 +3579,7 @@ static uint32_t volume_info(NcKernel *k, const NcFile *nf, uint32_t cls, uint32_
              * no limit: Riddick's file cache copies what it opens and never
              * asks, so it outgrows a 750 MB drive (on hardware it apparently
              * doesn't; how is open). */
-            const uint64_t cluster = (uint64_t)spu * 512u, size = k_partitions[part][1];
+            const uint64_t cluster = (uint64_t)spu * 512u, size = part_bytes(part);
             const uint64_t used = part_used(part);
             uint64_t free_part = used < size ? size - used : 0;
             if (freeb < free_part) {
@@ -4018,7 +4038,7 @@ static uint32_t disk_ioctl(const NcFile *nf, uint32_t code, uint8_t *out, uint32
         if (out_len < 24) {
             break;
         }
-        put64(out, HDD_BYTES / 512);
+        put64(out, hdd_bytes() / 512);
         nc_wr32(out + 8, 12); /* FixedMedia */
         nc_wr32(out + 12, 1);
         nc_wr32(out + 16, 1);
@@ -4031,7 +4051,7 @@ static uint32_t disk_ioctl(const NcFile *nf, uint32_t code, uint8_t *out, uint32
         }
         memset(out, 0, 32);
         put64(out, k_partitions[part][0]);
-        put64(out + 8, part ? k_partitions[part][1] : HDD_BYTES);
+        put64(out + 8, part ? part_bytes(part) : hdd_bytes());
         nc_wr32(out + 16, (uint32_t)(k_partitions[part][0] / 512));
         nc_wr32(out + 20, (uint32_t)part);
         out[26] = 1;

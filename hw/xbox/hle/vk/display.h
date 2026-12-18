@@ -22,6 +22,12 @@ void hle_disp_setup(void);
 /* Render thread. */
 int hle_disp_init(uint32_t w, uint32_t h);
 int hle_disp_begin_write(uint32_t swap_id, uint64_t value);
+/* ... its copy submitted: the presenter may take the slot from now on (the
+ * one queue puts its reads after the copy). Made front before that (a
+ * flip handled while the render thread was still writing it), a slot
+ * picked up at once was read before the copy and showed the frame last in
+ * it, two swaps old (#790). */
+void hle_disp_end_write(int slot);
 void hle_disp_size(uint32_t *w, uint32_t *h);
 /* Watcher thread. */
 void hle_disp_on_complete(uint64_t completed);

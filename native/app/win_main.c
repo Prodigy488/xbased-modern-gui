@@ -3343,17 +3343,14 @@ static void ff_apply(void)
     hle_present_set_ff(on);
 }
 
-/* The frame rate's counter on or off (its shortcut, #468), on again at the
- * level it had (the number alone, off from the start): its setting
- * changed where it is set, the game's file if the game has it, else
- * xbased.ini, so the menu shows it as it is and the next run starts so. */
-static void fps_toggle(void)
+/* The frame rate's counter by its shortcut (#468): each press its next
+ * level, the number alone to the whole of it, then off (#787: it was on or
+ * off, the level only from the menu): its setting changed where it is
+ * set, the game's file if the game has it, else xbased.ini, so the menu
+ * shows it as it is and the next run starts so. */
+static void fps_next(void)
 {
-    static int last = 1;
-    if (nc_osd_level()) {
-        last = nc_osd_level();
-    }
-    const int level = nc_osd_level() ? 0 : last;
+    const int level = (nc_osd_level() + 1) % 5;
     Config global, game;
     cfg_load(&global, cfg_global_path());
     Config *c = &global;
@@ -3370,7 +3367,7 @@ static void fps_toggle(void)
     cfg_set(c, "showfps", v);
     cfg_save(c);
     nc_osd_set_level(level);
-    nc_log("xbased-app", "frame rate %s", level ? "shown" : "hidden");
+    nc_log("xbased-app", "frame rate counter: level %d", level);
 }
 
 static void hotkey_do(SDL_Window *win, int h, bool down, int slot, bool *paused, bool minimized)
@@ -3432,7 +3429,7 @@ static void hotkey_do(SDL_Window *win, int h, bool down, int slot, bool *paused,
         ingame_menu(win, paused, minimized);
         break;
     case IM_HK_FPS:
-        fps_toggle();
+        fps_next();
         break;
     default:
         break;
@@ -3461,7 +3458,7 @@ static const char k_usage[] =
     "  fullscreen=0|1       start in a window or full screen\n"
     "  scale=N              internal resolution (1 to 8)\n"
     "  aspect=auto|4:3|16:9|stretch\n"
-    "  upscale=bilinear|fsr, fxaa=0|1, smooth2d=0|1, crt=N\n"
+    "  upscale=bilinear|fsr|nearest|integer, fxaa=0|1, smooth2d=0|1, crt=N\n"
     "  downsample=0|1|2|4   the picture averaged to the console's resolution (times N) first\n"
     "  shaders=hybrid|async|sync\n"
     "  uncap, fpscap=N      the frame rate lifted, up to N a second\n"
@@ -3473,7 +3470,10 @@ static const char k_usage[] =
     "  net=off|nat|lan|kai  the network\n"
     "  dash                 the Xbox dashboard from the hard disk (no disc)\n"
     "  pick                 choose a disc image in a file dialog\n"
-    "  console              a console window with the log (it always goes to xbased.log)\n";
+    "  console              the log in a console window instead of xbased.log\n"
+    "\n"
+    "xbased.ini and each game's settings file have a note above every line on\n"
+    "what it does and the values it takes.\n";
 
 static void show_usage(void)
 {
@@ -3634,9 +3634,15 @@ int main(int argc, char *argv[])
     read_ini();
     g_ncfg_args = g_nargs;
     const char *disc = NULL;
+    /* the lone words the options take; the first other one is the disc
+     * ("xbased pick" took "pick" for a disc's path) */
+    static const char *const k_words[] = {"uncap", "relaunch", "fullscreen", "console", "dash", "pick", "online"};
     for (int i = 1; i < argc; i++) {
-        if (!disc && !is_option_arg(argv[i]) && strcmp(argv[i], "uncap") && strcmp(argv[i], "relaunch") &&
-            strcmp(argv[i], "fullscreen") && strcmp(argv[i], "console") && strcmp(argv[i], "dash")) {
+        bool word = is_option_arg(argv[i]);
+        for (size_t w = 0; w < sizeof(k_words) / sizeof(k_words[0]) && !word; w++) {
+            word = !strcmp(argv[i], k_words[w]);
+        }
+        if (!disc && !word) {
             disc = argv[i];
         } else {
             add_arg(argv[i]);

@@ -249,7 +249,13 @@ static const char *rect_text(const HlePshKey *k)
  * (depth FUNC r, both in the format's range; PROJECT2D compares with 0),
  * the four results bilinearly weighted (percentage-closer filtering). Its
  * texel coordinates kept to the texture's own size first, as samp() keeps a
- * colour stage's (vk/draw.c lin_rect). */
+ * colour stage's (vk/draw.c lin_rect). In a 24 or 16-bit depth word an r at
+ * the top word compares as just under it: a texel holding the far value is
+ * beyond it. Far Cry Instincts' water reads its own W-buffer with r =
+ * 16777215 w / w and GREATER to be opaque where nothing was drawn behind it;
+ * r at the top word exactly failed, and the float divide put it a few steps
+ * either side of it from pixel to pixel: dark specks and streaks (#786).
+ * A float has no 16777214.5, so there d - m is compared with -0.5. */
 static void shadow_sample(Buf *b, const HlePshKey *k, unsigned s, bool project3d)
 {
     static const char *const k_max[4] = { "1.0", "16777215.0", "65535.0", "511.9375" };
@@ -285,10 +291,14 @@ static void shadow_sample(Buf *b, const HlePshKey *k, unsigned s, bool project3d
         put(b, "    vec4 d = textureGather(sampler2D(uTex2D[nonuniformEXT(ti)], "
                "uSmp[nonuniformEXT(si)]), uv) * m;\n");
     }
-    put(b, "    vec4 p = vec4(%s(d, vec4(r)));\n"
-           "    vec2 f = fract(uv * sz - 0.5);\n"
-           "    t%u = vec4(mix(mix(p.w, p.z, f.x), mix(p.x, p.y, f.x), f.y));\n",
-        k_op[func], s);
+    if (project3d && (fmt == 1 || fmt == 2)) {
+        put(b, "    bool hi = r >= m;\n"
+               "    vec4 p = vec4(%s(hi ? d - m : d, vec4(hi ? -0.5 : r)));\n", k_op[func]);
+    } else {
+        put(b, "    vec4 p = vec4(%s(d, vec4(r)));\n", k_op[func]);
+    }
+    put(b, "    vec2 f = fract(uv * sz - 0.5);\n"
+           "    t%u = vec4(mix(mix(p.w, p.z, f.x), mix(p.x, p.y, f.x), f.y));\n", s);
     if (k->debug == 17) {               /* debug view 17: stored depth, r, result */
         put(b, "    shdbg = vec4(d.x / m, r / m, t%u.x, 1.0);\n", s);
     }
@@ -516,6 +526,7 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
             "layout(location = 0) out vec4 oColor;\n"
             "vec4 col(uint c) { return unpackUnorm4x8(c).zyxw; }\n"
             HLE_NVPROJ_GLSL
+            HLE_NEAREST_DIR_GLSL
             "%s%s"
             /* Xbox linear (non-swizzled) textures use texel coordinates */
             "vec4 samp(uint s, vec2 uv) {\n"
@@ -617,6 +628,10 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
                 cw & 1u ? "true" : "false", cw & 2u ? "true" : "false", s);
         }
     }
+    /* the way into a quad of each point-sampled stage's coordinates (ff.h
+     * HLE_TEX_NEAREST), before any stage can discard */
+    put(&b, "  gNd[0] = ndir(0u, vTex0); gNd[1] = ndir(1u, vTex1); gNd[2] = ndir(2u, vTex2); "
+            "gNd[3] = ndir(3u, vTex3);\n");
     /* the plain 2D stages' coordinates over a 2D quad, read at the console
      * pixel's centre (ff.h snap2d), before any stage can discard */
     for (unsigned s = 0; s < 4; s++) {

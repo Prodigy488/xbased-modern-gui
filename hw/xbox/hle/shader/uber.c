@@ -527,6 +527,7 @@ static const char k_fs_head[] =
     HLE_NVPROJ_GLSL
     HLE_NVRECT_GLSL
     HLE_UNSNAP_GLSL
+    HLE_NEAREST_DIR_GLSL
     "uint gVb;\n"                       /* the key's vol (HLE_PSH_RECT, HLE_PSH_RECT4) */
     /* psh.c rect_code: a linear texture kept to its own size */
     "vec2 rect(uint s, vec2 uv) {\n"
@@ -644,9 +645,11 @@ static const char k_fs_head[] =
     "  float m = fmt == 1u ? 16777215.0 : fmt == 2u ? 65535.0 : fmt == 3u ? 511.9375 : 1.0;\n"
     "  float r = p3 ? clamp(pq.z, 0.0, m) : 0.0;\n"
     "  vec4 d = textureGather(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), uv) * m;\n"
-    "  vec4 rr = vec4(r);\n"
-    "  vec4 q = vec4(fn == 1u ? lessThan(d, rr) : fn == 2u ? equal(d, rr) : fn == 3u ? lessThanEqual(d, rr) :\n"
-    "                fn == 4u ? greaterThan(d, rr) : fn == 5u ? notEqual(d, rr) : greaterThanEqual(d, rr));\n"
+    /* r at a 24 or 16-bit word's top: just under it (psh.c shadow_sample, #786) */
+    "  bool hi = (fmt == 1u || fmt == 2u) && r >= m;\n"
+    "  vec4 dd = hi ? d - m : d, rr = vec4(hi ? -0.5 : r);\n"
+    "  vec4 q = vec4(fn == 1u ? lessThan(dd, rr) : fn == 2u ? equal(dd, rr) : fn == 3u ? lessThanEqual(dd, rr) :\n"
+    "                fn == 4u ? greaterThan(dd, rr) : fn == 5u ? notEqual(dd, rr) : greaterThanEqual(dd, rr));\n"
     "  vec2 f = fract(uv * sz - 0.5);\n"
     "  return vec4(mix(mix(q.w, q.z, f.x), mix(q.x, q.y, f.x), f.y));\n"
     "}\n"
@@ -748,6 +751,9 @@ static const char k_fs_main[] =
     "#if UB_PSPRITE\n"
     "  vTex3 = vec4(gl_PointCoord, 1.0, 1.0);\n"
     "#endif\n"
+    /* the way into a quad of each point-sampled stage's coordinates (ff.h
+     * HLE_TEX_NEAREST), before any stage can discard */
+    "  gNd[0] = ndir(0u, vTex0); gNd[1] = ndir(1u, vTex1); gNd[2] = ndir(2u, vTex2); gNd[3] = ndir(3u, vTex3);\n"
     "  uint pf = cw(51u), cnt = cw(42u), tm = cw(43u), cmp = cw(46u), vb = pf >> 20, shw = cw(52u);\n"
     "  uint dm = cw(44u), itx = cw(45u), tsg = dm >> 16, sgm = 0u;\n"
     /* the plain 2D stages over a 2D quad, read at the console pixel's centre

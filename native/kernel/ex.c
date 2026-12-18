@@ -589,13 +589,36 @@ static uint8_t *eeprom(NcKernel *k)
         memcpy(g_eeprom_disk, g_eeprom, sizeof(g_eeprom_disk));
         /* The regions follow the running title (a library mixes NTSC and
          * PAL discs); the rest stays as stored. A title always sees the
-         * same image. */
-        const bool pal = k->game_region == 4;
+         * same image. A disc for several regions plays with the region of
+         * the market its language is from, the video staying NTSC-M:
+         * - North America and Japan both: Japan's when the language is
+         *   Japanese, Korean or Chinese. Capcom Fighting Evolution's World
+         *   disc reads the region, not the language, and is Capcom
+         *   Fighting Jam on a Japanese console.
+         * - North America and Europe both: Europe's when the language is
+         *   German, French, Spanish, Italian or Portuguese. Carve offers
+         *   English and Spanish in North America and its other languages
+         *   elsewhere only, so French played in English (#788). PAL video
+         *   as well, as a European console's, had the games without a
+         *   60 Hz mode of their own at 50 (TOCA Race Driver 3), where they
+         *   ran at 60 before. */
+        const uint32_t lang = g_language ? (uint32_t)g_language : nc_rd32(g_eeprom + 0x90);
+        bool video_stays = false;
+        if (k->game_region == 1 && (k->game_regions & 2) && (lang == 2 || lang == 7 || lang == 8)) {
+            k->game_region = 2;
+            video_stays = true;
+            nc_log("xbased-native", "ex: a disc for several regions, the language %u's: Japan", lang);
+        } else if (k->game_region == 1 && (k->game_regions & 4) && ((lang >= 3 && lang <= 6) || lang == 9)) {
+            k->game_region = 4;
+            video_stays = true;
+            nc_log("xbased-native", "ex: a disc for several regions, the language %u's: Europe", lang);
+        }
+        const bool pal = k->game_region == 4 && !video_stays;
         nc_wr32(g_sec + 0x2C, k->game_region ? k->game_region : 1);
         if (g_sec_plain) {
             memcpy(g_eeprom + 0x2C, g_sec + 0x2C, 4);
         }
-        nc_wr32(g_eeprom + 0x58, video_standard(k));
+        nc_wr32(g_eeprom + 0x58, video_stays ? 0x00400100u : video_standard(k));
         nc_wr32(g_eeprom + 0xBC, pal ? 2 : 1);
         /* So do the video settings: the app's (widescreen, 480p...). */
         if (g_video_flags >= 0) {
@@ -630,20 +653,6 @@ static uint8_t *eeprom(NcKernel *k)
          * Not what an EEPROM kept: one left at surround or mono by another
          * console played that way without a word in the settings. */
         nc_wr32(g_eeprom + 0x98, g_audio_surround ? 0x00010002u : 0);
-        /* A disc for North America and Japan both plays as a Japanese
-         * console's when the language is Japanese, Korean or Chinese (a
-         * console of those markets): Capcom Fighting Evolution's World disc
-         * reads the region, not the language, and is Capcom Fighting Jam on
-         * a Japanese console. Both regions NTSC, so the video stays. */
-        const uint32_t lang_now = nc_rd32(g_eeprom + 0x90);
-        if (k->game_region == 1 && (k->game_regions & 2) && (lang_now == 2 || lang_now == 7 || lang_now == 8)) {
-            k->game_region = 2;
-            nc_wr32(g_sec + 0x2C, 2);
-            if (g_sec_plain) {
-                memcpy(g_eeprom + 0x2C, g_sec + 0x2C, 4);
-            }
-            nc_log("xbased-native", "ex: a disc for several regions, the language %u's: Japan", lang_now);
-        }
         /* And the time zone: the one the dashboard set, kept with its
          * daylight saving rules, as the console keeps it. None set (a new
          * EEPROM's zeros), or one given (tz=): the computer's offset from UTC

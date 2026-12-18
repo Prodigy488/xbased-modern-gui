@@ -1612,9 +1612,9 @@ static float pad_pressure(SDL_Gamepad *g, int button)
  * leaves out; SDL numbers the joystick's buttons in evdev code order (A 0,
  * B 1, C 2, X 3, Y 4, Z 5), so they are its raw buttons 2 and 5. Read as
  * well as the mapped ones, on those pads only (#286). */
-static bool duke_bw(SDL_Gamepad *g, bool black)
-{
 #ifdef __linux__
+static bool is_duke(SDL_Gamepad *g)
+{
     if (!g || SDL_GetGamepadVendor(g) != 0x045e) {
         return false;
     }
@@ -1623,12 +1623,32 @@ static bool duke_bw(SDL_Gamepad *g, bool black)
         return false;
     }
     SDL_Joystick *j = SDL_GetGamepadJoystick(g);
-    return j && SDL_GetNumJoystickButtons(j) >= 6 && SDL_GetJoystickButton(j, black ? 2 : 5);
+    return j && SDL_GetNumJoystickButtons(j) >= 6;
+}
+#endif
+
+static bool duke_bw(SDL_Gamepad *g, bool black)
+{
+#ifdef __linux__
+    return is_duke(g) && SDL_GetJoystickButton(SDL_GetGamepadJoystick(g), black ? 2 : 5);
 #else
     (void)g;
     (void)black;
     return false;
 #endif
+}
+
+int im_duke_bw_shoulder(SDL_JoystickID id, int raw)
+{
+#ifdef __linux__
+    if ((raw == 2 || raw == 5) && is_duke(SDL_GetGamepadFromID(id))) {
+        return raw == 5 ? SDL_GAMEPAD_BUTTON_LEFT_SHOULDER : SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER;
+    }
+#else
+    (void)id;
+    (void)raw;
+#endif
+    return -1;
 }
 
 /* A stick as the Duke gave it. Today's sticks move in a circle: pushed fully

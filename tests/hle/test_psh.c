@@ -219,7 +219,9 @@ static void test_reflect(void)
 
 /* NGB's shadow receivers: t0 a D24 shadow buffer (PROJECT3D, SHADOWFUNC
  * GREATEREQUAL). The coordinates go through NV2A's projection, so a
- * receiver with oT0 = 0 compares r = 0 (lit) instead of NaN weights. */
+ * receiver with oT0 = 0 compares r = 0 (lit) instead of NaN weights. An r
+ * at the top word compares as just under it, a float buffer's as it is
+ * (#786). */
 static void test_shadow_project(void)
 {
     uint32_t rs[HLE_PS_REGS] = { 0 };
@@ -236,8 +238,13 @@ static void test_shadow_project(void)
     dump("psh_shadow");
     HT_CHECK(strstr(buf, "vec3 pq = nvproj(vTex0);") != NULL);
     HT_CHECK(strstr(buf, "float m = 16777215.0, r = clamp(pq.z, 0.0, m);") != NULL);
-    HT_CHECK(strstr(buf, "greaterThanEqual(d, vec4(r))") != NULL);
+    HT_CHECK(strstr(buf, "bool hi = r >= m;") != NULL);
+    HT_CHECK(strstr(buf, "greaterThanEqual(hi ? d - m : d, vec4(hi ? -0.5 : r))") != NULL);
     HT_CHECK(strstr(buf, "/ vTex0.w") == NULL);
+    k.shadow_fmt = 3;
+    HT_CHECK(hle_psh_glsl(&k, buf, sizeof(buf), NULL) > 0);
+    HT_CHECK(strstr(buf, "greaterThanEqual(d, vec4(r))") != NULL);
+    HT_CHECK(strstr(buf, "bool hi") == NULL);
 }
 
 /* Otogi's title ripple (modes 0x004c1): t0 the bump map, t1 BUMPENVMAP of

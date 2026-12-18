@@ -477,17 +477,32 @@ static inline const char *hle_push_glsl(void)
  * screen-facing sprites and 256 x 256 effect passes, still 15% at 8x. */
 #define HLE_FLAT2D_FLAG 8192u
 /* A stage whose sampler takes the nearest texel (a point MAGFILTER or
- * MINFILTER) reads 1/256 of a texel on: where a pixel's centre lies on the
- * edge of a quad, its coordinate is the vertex's own, on a texel's edge, and
- * the NV2A takes the texel after it; interpolated here it came out a hair
- * short, and the texel before it showed. Sonic Heroes' letters are point
- * sampled quads of a font texture: the column before each one's, the end of
- * its neighbour in the texture, a thin bar beside some of them (#566). The
- * shaders' sampler index is the 15 bits under it. */
+ * MINFILTER) reads 1/256 of a texel into the quad: where a pixel's centre
+ * lies on the edge of a quad, its coordinate is the vertex's own, on a
+ * texel's edge, and the NV2A takes the texel on the quad's side of it;
+ * interpolated here it came out a hair either way. Sonic Heroes' letters are
+ * point sampled quads of a font texture: the column before each one's, the
+ * end of its neighbour in the texture, a thin bar beside some of them
+ * (#566). The pixels a quad keeps on its edges are its left and top ones,
+ * so into it is the way its coordinates go to the right and down: 1/256 of
+ * a texel on where they grow that way, back where they shrink. Capcom
+ * Fighting Jam draws its fighters facing left as mirrored quads, their
+ * coordinates shrinking to the right: on 1/256 on, the column on each
+ * quad's left edge read its neighbour in the texture, lines through them
+ * (#784). The way is each stage's coordinates' own (ndir), found before any
+ * stage can discard; the shaders' sampler index is the 15 bits under the
+ * flag. */
 #define HLE_TEX_NEAREST 0x80000000u
+#define HLE_NEAREST_DIR_GLSL \
+    "vec2 gNd[4] = vec2[4](vec2(1.0), vec2(1.0), vec2(1.0), vec2(1.0));\n" \
+    "vec2 ndir(uint s, vec4 t) {\n" \
+    "  if ((pc.tex[s] & 0x80000000u) == 0u) return vec2(1.0);\n" \
+    "  vec2 q = nvproj(t).xy, g = dFdx(q) + dFdy(q);\n" \
+    "  return vec2(g.x < 0.0 ? -1.0 : 1.0, g.y < 0.0 ? -1.0 : 1.0);\n" \
+    "}\n"
 #define HLE_NEAREST_GLSL(ti) \
     "  if ((pc.tex[s] & 0x80000000u) != 0u)\n" \
-    "    uv += (1.0 / 256.0) / vec2(textureSize(sampler2D(uTex2D[nonuniformEXT(" ti ")], uSmp[0]), 0));\n"
+    "    uv += gNd[s] * (1.0 / 256.0) / vec2(textureSize(sampler2D(uTex2D[nonuniformEXT(" ti ")], uSmp[0]), 0));\n"
 #define HLE_UNSNAP_GLSL \
     "layout(location = 22) noperspective in vec4 vSnap;\n" \
     "vec4 unsnap(vec4 t) {\n" \

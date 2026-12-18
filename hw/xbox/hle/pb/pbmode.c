@@ -609,7 +609,7 @@ static void blit(const uint32_t *r)
             hle_mem_mark_written(d, row);
         }
         hle_pbd_copy_done(dlo, dp, row, h, dep);
-        hle_pbd_blit(dbase, dp, ox, oy, w, h, dep);
+        hle_pbd_blit(dbase, dp, bpp, ox, oy, w, h, dep);
     }
     g_pb.blits++;
     g_pb.blit_bytes += (uint64_t)row * h;

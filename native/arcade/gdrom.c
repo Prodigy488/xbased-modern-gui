@@ -10,6 +10,7 @@
  * gives each track's first sector.
  */
 #include "native/arcade/gdrom.h"
+#include "native/arcade/chihiro.h"
 #include "native/core/chd_image.h"
 #include "native/core/nc.h"
 
@@ -113,11 +114,10 @@ bool nc_gdrom_read(NcGdrom *g, uint32_t lba, uint32_t count, void *buf)
 
 static int open_beside(const char *list, const char *name)
 {
-    char p[1200];
+    char dir[1200], p[1200];
     const char *s1 = strrchr(list, '/'), *s2 = strrchr(list, '\\'), *sl = s1 > s2 ? s1 : s2;
-    const int dl = sl ? (int)(sl - list + 1) : 0;
-    snprintf(p, sizeof(p), "%.*s%s", dl, list, name);
-    return open(p, O_RDONLY | O_BINARY);
+    snprintf(dir, sizeof(dir), "%.*s", sl ? (int)(sl - list + 1) : 1, sl ? list : ".");
+    return nc_arc_path(dir, name, p, sizeof(p)) ? open(p, O_RDONLY | O_BINARY) : -1;
 }
 
 static uint64_t file_size(int fd)
