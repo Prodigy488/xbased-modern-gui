@@ -1,4 +1,4 @@
-## 1.3.6.39 (Modern GUI fork, unreleased)
+## 1.3.6.39 (Modern GUI fork)
 
 Taken from upstream xbased 1.3.7 to 1.3.9 (crazyriddler/xbased), the parts that fit this fork:
 
