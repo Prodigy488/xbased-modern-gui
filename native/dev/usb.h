@@ -84,6 +84,16 @@ void nc_usb_hub_port_changed(NcUsbDev *hub, unsigned port);
 
 /* xid.c: an Xbox gamepad (Duke) for player 0-3, and its input. */
 NcUsbDev *nc_xid_gamepad_new(unsigned player);
+/* The kind of controller a player's port shows the title (set before the
+ * ports are plugged in, with the other settings at boot): a steering wheel
+ * or a light gun is the gamepad's report under another XID subtype, as in
+ * upstream xbased 1.3.8. A wheel steers with the left stick, brakes with the
+ * left trigger and accelerates with the right one; a light gun points with
+ * the left stick (-32768 left and bottom of the picture to 32767; 0, 0 off
+ * the screen) and NC_PAD_GUN_ONSCREEN in the buttons while it sees the
+ * screen, and fires with the right trigger. */
+enum { NC_XID_GAMEPAD, NC_XID_WHEEL, NC_XID_GUN, NC_XID_KINDS };
+void nc_xid_set_kind(unsigned player, int kind);
 typedef struct NcPadState {
     uint16_t buttons;      /* NC_PAD_* digital buttons */
     uint8_t analog[8];     /* A, B, X, Y, black, white, left trigger, right trigger */
@@ -97,6 +107,7 @@ typedef struct NcPadState {
 #define NC_PAD_BACK       0x0020
 #define NC_PAD_LTHUMB     0x0040
 #define NC_PAD_RTHUMB     0x0080
+#define NC_PAD_GUN_ONSCREEN 0x2000
 void nc_pad_set(unsigned player, const NcPadState *s);
 /* The last rumble strengths the title sent. */
 void nc_pad_rumble(unsigned player, uint16_t *left, uint16_t *right);

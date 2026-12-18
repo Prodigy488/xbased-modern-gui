@@ -6,6 +6,7 @@ Taken from upstream xbased 1.3.7 to 1.3.9 (crazyriddler/xbased), the parts that 
 - Stick response curve: `stick.curve=linear|relaxed|aggressive|strong|custom` in a game's ini or xbased.ini, with `stick.cp1` to `stick.cp4` (the output in % at 20, 40, 60 and 80 % of the travel) for custom (#356). Both sticks; no settings page for it yet.
 - WWE WrestleMania 21 froze when a match ended: an alertable wait now takes a signalled object before it runs queued APCs (#474).
 - NBA Street V3 stopped now and then as a Quick Game began: two threads changing the protection of the same page could leave it locked (#724).
+- Light gun and steering wheel (from upstream's controller kinds): `kind=gun` or `kind=wheel` (a game's ini or the command line) makes player 1's port show the title a light gun or a steering wheel. With a gun the mouse over the game's frame is where it points, the left button fires and the right one reloads (a shot off the screen); the other buttons are the gamepad's. A wheel steers with the left stick, brakes with the left trigger and accelerates with the right one. Silent Scope Complete takes the gun and starts its light gun calibration. No settings page for it yet.
 - Splinter Cell's Bonus Disc (PAL) rebooted itself over and over with 480p on: a PAL console reports no 480p, 720p or 1080i in its video setting (#739).
 
 ## 1.3.6.38 (Modern GUI fork)

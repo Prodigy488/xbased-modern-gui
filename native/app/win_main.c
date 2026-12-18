@@ -109,6 +109,8 @@ static int g_ncfg_args;            /* how many of them xbased.ini gave */
 static ImMap g_map;     /* the controls: the game's file over xbased.ini (input_map.h) */
 static char g_key[24];  /* the game's "<TITLE ID>.<version>" */
 static uint32_t g_title_id;  /* ... its title id */
+static int g_kind_opt;       /* kind=wheel|gun: what player 1's port shows the title (NC_XID_*) */
+static SDL_Window *g_gun_win;   /* the window a light gun's mouse is read over */
 static int g_sbc_opt = -1;   /* sbc=1/0: the Steel Battalion controller on/off; -1: on for Steel Battalion */
 static bool g_sbc_on;        /* player 1 has it, not a gamepad */
 static bool g_voice_on;      /* the headset (Xbox Live Communicator) in player 1's controller */
@@ -896,6 +898,49 @@ static void skip_cutscene_pad(NcPadState *s, bool focused, SDL_Gamepad *pad)
     }
 }
 
+/* A light gun (kind=gun): the mouse over the game's frame is where it points (the left stick, NC_PAD_GUN_ONSCREEN
+ * while it is on the frame), the left button its trigger, the right one the reload: a shot off the screen, as a hand
+ * makes it, the gun pointed away first and the trigger pulled a moment after (a game reads where it points before
+ * the pull). The rest of the gun's buttons are the gamepad's. */
+static void gun_apply(NcPadState *s, bool focused)
+{
+    static uint64_t off_from, off_until;
+    static bool rl_held;
+    const uint64_t now = SDL_GetTicksNS();
+    float mx = 0, my = 0;
+    const uint32_t mb = SDL_GetMouseState(&mx, &my);
+    int w = 0, h = 0;
+    if (g_gun_win) {
+        SDL_GetWindowSize(g_gun_win, &w, &h);
+    }
+    bool on = false;
+    float x = 0, y = 0;
+    if (focused && w > 0 && h > 0) {
+        float sx, sy;
+        nc_present_frame_extent(&sx, &sy);
+        x = ((mx + 0.5f) / (float)w * 2.0f - 1.0f) / sx;
+        y = ((my + 0.5f) / (float)h * 2.0f - 1.0f) / sy;
+        on = x >= -1.0f && x <= 1.0f && y >= -1.0f && y <= 1.0f;
+    }
+    const bool rl = focused && (mb & SDL_BUTTON_MASK(SDL_BUTTON_RIGHT));
+    if (rl && !rl_held) {
+        off_from = now;
+        off_until = now + 250000000ull;
+    }
+    rl_held = rl;
+    const bool off = now < off_until;
+    const bool fire = (focused && (mb & SDL_BUTTON_MASK(SDL_BUTTON_LEFT))) || (off && now - off_from >= 30000000ull);
+    if (on && !off) {
+        s->lx = (int16_t)(x * 32767.0f);
+        s->ly = (int16_t)(-y * 32767.0f);
+        s->buttons |= NC_PAD_GUN_ONSCREEN;
+    } else {
+        s->lx = s->ly = 0;
+        s->buttons &= (uint16_t)~NC_PAD_GUN_ONSCREEN;
+    }
+    s->analog[7] = fire ? 255 : s->analog[7];
+}
+
 static void update_pads(bool focused)
 {
     const bool *keys = SDL_GetKeyboardState(NULL);
@@ -935,6 +980,9 @@ static void update_pads(bool focused)
         s.ly = m.ly;
         s.rx = m.rx;
         s.ry = m.ry;
+        if (i == 0 && g_kind_opt == NC_XID_GUN) {
+            gun_apply(&s, focused);
+        }
         if (i == 0) {
             nc_auto_pad(&s);
             skip_cutscene_pad(&s, focused, pad);
@@ -2099,6 +2147,8 @@ int main(int argc, char *argv[])
             g_autosave = atoi(a + 9) != 0;
         } else if (!strncmp(a, "voice=", 6)) {
             g_voice_on = atoi(a + 6) != 0;
+        } else if (!strncmp(a, "kind=", 5)) {
+            g_kind_opt = !strcmp(a + 5, "gun") ? NC_XID_GUN : !strcmp(a + 5, "wheel") ? NC_XID_WHEEL : NC_XID_GAMEPAD;
         } else if (!strncmp(a, "sbc=", 4)) {
             g_sbc_opt = atoi(a + 4) != 0;
         } else if (!strncmp(a, "autofix=", 8)) {
@@ -2119,6 +2169,11 @@ int main(int argc, char *argv[])
     }
     g_sbc_on = g_sbc_opt > 0 || (g_sbc_opt < 0 && g_title_id == SBC_TITLE_STEEL_BATTALION && !xbox_dash);
     nc_dev_ohci_use_sbc(g_sbc_on);
+    nc_xid_set_kind(0, g_sbc_on ? NC_XID_GAMEPAD : g_kind_opt);
+    if (g_kind_opt && !g_sbc_on) {
+        nc_log("xbased-app", "player 1's port shows a %s", g_kind_opt == NC_XID_GUN ? "light gun (the mouse aims)"
+                                                                                      : "steering wheel");
+    }
     nc_dev_ohci_use_voice(g_voice_on);
     if (g_sbc_on) {
         nc_log("xbased-app", "the Steel Battalion controller is player 1's: %s", sbc_layout_text());
@@ -2161,6 +2216,7 @@ int main(int argc, char *argv[])
 #endif
     SDL_Window *win = SDL_CreateWindow(wtitle, 1280, 960, vk_flag | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY |
                                                               (want_fullscreen() ? SDL_WINDOW_FULLSCREEN : 0));
+    g_gun_win = win;
     if (!win) {
         fatal_box("xbased", SDL_GetError());
         return 1;
@@ -2279,7 +2335,7 @@ int main(int argc, char *argv[])
                 break;
             case SDL_EVENT_MOUSE_BUTTON_DOWN:
                 /* a click on the game takes the mouse, when it is set to be a stick */
-                if (g_map.mouse && !g_mouse_cap && focused && !minimized) {
+                if (g_map.mouse && !g_mouse_cap && focused && !minimized && g_kind_opt != NC_XID_GUN) {
                     mouse_capture(win);
                 } else if (!g_map.mouse) {
                     static bool said;

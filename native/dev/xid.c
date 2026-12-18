@@ -50,6 +50,17 @@ static const uint8_t k_xid_desc[16] = {
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
 };
 
+/* The kinds a port can show: the XID subtype each reports */
+static const uint8_t k_subtype[NC_XID_KINDS] = {0x01, 0x10, 0x50};
+static int g_kind[XID_PLAYERS];     /* each player's (nc_xid_set_kind) */
+
+void nc_xid_set_kind(unsigned player, int kind)
+{
+    if (player < XID_PLAYERS && kind >= 0 && kind < NC_XID_KINDS) {
+        __atomic_store_n(&g_kind[player], kind, __ATOMIC_RELAXED);
+    }
+}
+
 static const char *const k_strings[] = {"xbased", "Microsoft Xbox Controller", "1"};
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -227,6 +238,12 @@ static int xid_control(NcUsbDev *d, const uint8_t *s, uint8_t *data, int len)
             return MIN(len, 20);
         }
     case 0x2109: /* HID SET_REPORT */
+        if (value == 0x0201 && __atomic_load_n(&g_kind[x->player], __ATOMIC_RELAXED) == NC_XID_GUN) {
+            /* a light gun's calibration (XInputSetLightgunCalibration): taken
+             * and left unused, the aim is exact. Refused, the title waits on
+             * it (House of the Dead III's calibration screen took no shot). */
+            return 0;
+        }
         if (value != 0x0200) {
             return NC_USB_STALL;
         }
@@ -236,8 +253,13 @@ static int xid_control(NcUsbDev *d, const uint8_t *s, uint8_t *data, int len)
         if (value != 0x4200) {
             return NC_USB_STALL;
         }
-        memcpy(data, k_xid_desc, MIN(len, (int)sizeof(k_xid_desc)));
-        return MIN(len, (int)sizeof(k_xid_desc));
+        {
+            uint8_t xd[sizeof(k_xid_desc)];
+            memcpy(xd, k_xid_desc, sizeof(xd));
+            xd[5] = k_subtype[__atomic_load_n(&g_kind[x->player], __ATOMIC_RELAXED)];
+            memcpy(data, xd, MIN(len, (int)sizeof(xd)));
+            return MIN(len, (int)sizeof(xd));
+        }
     case 0xC101: /* XID GET_CAPABILITIES: every bit and axis is live */
         if (value == 0x0100) {
             memset(data, 0xff, MIN(len, 20));

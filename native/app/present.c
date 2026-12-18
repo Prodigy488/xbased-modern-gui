@@ -194,6 +194,14 @@ static void debug_poll(void)
 /* The frame's half size in the window (clip space): letterboxed to the
  * chosen shape, the frame's own (4:3 for 640x480), 4:3, 16:9, or the
  * window's (stretched). */
+static float g_ext_sx = 1.0f, g_ext_sy = 1.0f;
+
+void nc_present_frame_extent(float *sx, float *sy)
+{
+    *sx = g_ext_sx > 0.01f ? g_ext_sx : 1.0f;
+    *sy = g_ext_sy > 0.01f ? g_ext_sy : 1.0f;
+}
+
 static void place(uint32_t fw, uint32_t fh, uint32_t ww, uint32_t wh, float *sx, float *sy)
 {
     const float wa = (float)ww / (float)wh;
@@ -380,6 +388,8 @@ bool nc_present_frame(struct ANativeWindow *win)
         __atomic_store_n(&g_shown, true, __ATOMIC_RELAXED);
     }
     hle_present_set_osd(g_show_fps ? (g_fps > 0 ? g_fps : 0.01f) : 0);
+    g_ext_sx = sx;
+    g_ext_sy = sy;
     hle_present_end(sx, sy, fxaa, upscale | (g_nis_sharp << 8) | (g_smaa ? 1 << 16 : 0) | (g_interp ? 1 << 17 : 0) |
                     (g_sharpen << 19) | (g_vidfx << 21),
                     g_dbg.average, key);

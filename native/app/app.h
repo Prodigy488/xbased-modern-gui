@@ -13,6 +13,9 @@ struct ANativeWindow;
 
 /* present.c — on the window's thread. */
 bool nc_present_init(void);
+/* Where the game's frame lies in the window as the last present put it: its half width and height as a
+ * fraction of the window's (1, 1 filling it), centred. A light gun's aim is read against it. */
+void nc_present_frame_extent(float *sx, float *sy);
 /* Once per display refresh: the newest frame (or the last one) letterboxed
  * into win, waiting for the panel; false when nothing could be presented
  * (the HLE GPU not up yet, no window). */
