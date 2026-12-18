@@ -1213,6 +1213,43 @@ void scr_states(void)
 
 /* ------------------------------------------------------------ controls */
 
+/* Player 1 with a light gun, a wheel or the Steel Battalion controller seen: the picture of it, or (s_all) the
+ * list of every button */
+static bool s_all;
+
+static void controls_kind_page(Config *c, const char *kind)
+{
+    const float W = ui_w(), H = ui_h();
+    char title[96];
+    snprintf(title, sizeof(title), "%s — %s %d", T(S_CONTROLS), T(S_PLAYER), D.player + 1);
+    draw_header(title, D.editing_game && D.cur ? D.cur->g.title : NULL);
+    List l;
+    list_begin(&l, W / 2 - 400, 104, 800, 170, 52);
+    if (!D.editing_game) {
+        char val[128];
+        im_device_name(c, D.player, val, sizeof(val));
+        int delta = 0;
+        list_row(&l, T(S_DEVICE), val, &delta);
+        if (delta) {
+            im_cycle_device(c, D.player, delta);
+        }
+    }
+    static const char *const kv[] = {"gamepad", "wheel", "gun", "sbc"};
+    const char *kn[] = {T(S_KIND_GAMEPAD), T(S_KIND_WHEEL), T(S_KIND_GUN), T(S_KIND_SBC)};
+    opt_choice(&l, S_CONSOLE_SEES, "kind", kv, kn, 4, "gamepad");
+    if (list_row(&l, T(S_KIND_ALL), "", NULL)) {
+        s_all = true;
+    }
+    list_end(&l);
+    kind_picture(c, D.player, kind, 292);
+    if (D.in.back) {
+        dash_save_cfg();
+        dash_pop();
+    }
+    (void)H;
+    draw_hints(T(S_CHANGE), T(S_BACK), NULL, NULL);
+}
+
 void scr_controls(void)
 {
     const float W = ui_w(), H = ui_h();
@@ -1220,6 +1257,15 @@ void scr_controls(void)
     snprintf(title, sizeof(title), "%s — %s %d", T(S_CONTROLS), T(S_PLAYER), D.player + 1);
     draw_header(title, D.editing_game && D.cur ? D.cur->g.title : NULL);
     Config *c = D.editing_game ? &D.game : &D.global;
+    const char *kind = D.player == 0 ? (cfg_get(c, "kind") ? cfg_get(c, "kind") : cfg_get(&D.global, "kind")) : NULL;
+    if (kind && strcmp(kind, "gamepad")) {
+        if (!s_all) {
+            controls_kind_page(c, kind);
+            return;
+        }
+    } else {
+        s_all = false;
+    }
     List l;
     list_begin(&l, 74, 150, W - 148, H - 244, 52);
     if (D.editing_game) {
@@ -1278,24 +1324,8 @@ void scr_controls(void)
         const char *kn[] = {T(S_KIND_GAMEPAD), T(S_KIND_WHEEL), T(S_KIND_GUN), T(S_KIND_SBC)};
         opt_choice(&l, S_CONSOLE_SEES, "kind", kv, kn, 4, "gamepad");
         const char *kc = cfg_get(c, "kind") ? cfg_get(c, "kind") : cfg_get(&D.global, "kind");
-        if (kc && !strcmp(kc, "gun")) {
-            list_row(&l, T(S_KG_AIM), "Mouse", NULL);
-            list_row(&l, T(S_KG_TRIGGER), "Mouse Left", NULL);
-            list_row(&l, T(S_KG_RELOAD), "Mouse Right", NULL);
-            list_row(&l, T(S_KG_REST), T(S_KG_REST_V), NULL);
-        } else if (kc && !strcmp(kc, "wheel")) {
-            list_row(&l, T(S_KW_STEER), "A D  ·  Left stick", NULL);
-            list_row(&l, T(S_KW_BRAKE), "S  ·  LT", NULL);
-            list_row(&l, T(S_KW_ACCEL), "W  ·  RT", NULL);
-        } else if (kc && !strcmp(kc, "sbc")) {
-            list_row(&l, T(S_KS_AIM), "Arrow keys  ·  Right stick", NULL);
-            list_row(&l, T(S_KS_ROT), "A D  ·  Left stick X", NULL);
-            list_row(&l, T(S_KS_PEDALS), "Z X C  ·  LT RT", NULL);
-            list_row(&l, T(S_KS_FIRE), "Space Shift Ctrl  ·  A X Y", NULL);
-            list_row(&l, T(S_KS_PANEL), T(S_KS_PANEL_V), NULL);
-        }
-        if (kc && strcmp(kc, "gamepad")) {
-            list_row(&l, T(S_KIND_NOTE), "", NULL);
+        if (kc && strcmp(kc, "gamepad") && list_row(&l, T(S_KIND_PIC), "", NULL)) {
+            s_all = false;
         }
     }
     if (!D.editing_game || cfg_bool(&D.game, "map.custom", false)) {
@@ -1349,8 +1379,12 @@ void scr_controls(void)
         D.player = (D.player + (D.in.rb ? 1 : 3)) % 4;
     }
     if (D.in.back) {
-        dash_save_cfg();
-        dash_pop();
+        if (s_all) {
+            s_all = false;              /* back to the picture */
+        } else {
+            dash_save_cfg();
+            dash_pop();
+        }
     }
     draw_hints(T(S_REMAP), T(S_BACK), T(S_DELETE), NULL);
 }

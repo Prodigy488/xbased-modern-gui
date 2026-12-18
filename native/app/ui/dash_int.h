@@ -109,6 +109,9 @@ void opt_videoflag(List *l, enum UiStr label, unsigned bit);
 
 /* drawing helpers */
 void draw_header(const char *title, const char *sub);
+/* dash_kind.c: the picture of a light gun ("gun"), a steering wheel ("wheel") or the Steel Battalion controller
+ * ("sbc") with its controls labelled, from y top down, centred */
+void kind_picture(const Config *c, int player, const char *kind, float top);
 /* the hints' row: A, B, X, Y (NULL: left out); its end's x */
 float draw_hints(const char *a, const char *b, const char *x, const char *y);
 /* one more hint at px (which: as draw_button_glyph's); its end's x */
