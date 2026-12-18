@@ -69,6 +69,8 @@ typedef struct ImMap {
     float stick_antidz;         /* stick.antidz: the least a stick out of its dead zone gives, 0..1 */
     float stick_range;          /* stick.range: the output's scale, 1 = the stick's own */
     bool stick_round;           /* stick.shape=round: the stick's circle kept, not the Duke's square */
+    bool curve_on;              /* stick.curve other than linear */
+    float curve[4];             /* ... the output at 20, 40, 60 and 80 % of the travel, 0..1 */
     float trigger_dz;           /* trigger.deadzone: travel ignored at the start, 0..1 */
     float trigger_full;         /* trigger.full: the travel that is already a full press */
     bool rumble;
@@ -88,6 +90,10 @@ void im_resolve(ImMap *m, const Config *global, const Config *game);
 /* A stick's position (x, y: -1..1, up positive) as the title gets it,
  * -1..1 on each axis: the dead zone, the shape and the range applied. */
 void im_stick(float x, float y, float deadzone, float antidz, float range, bool round, float *ox, float *oy);
+/* ... with a response curve (its four points, NULL linear), and a curve as the settings give it */
+void im_stick_c(float x, float y, float deadzone, float antidz, float range, bool round, const float *curve,
+                float *ox, float *oy);
+bool im_stick_curve(const Config *game, const Config *global, float out[4]);
 /* A trigger's travel (0..1) as the title gets it, 0..1: nothing up to the
  * dead zone, full from full on, in proportion between. */
 float im_trigger(float a, float deadzone, float full);

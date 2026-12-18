@@ -9,6 +9,7 @@
 #include <dlfcn.h>
 
 #include <errno.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <sys/mman.h>
 #ifndef _WIN32
@@ -245,7 +246,17 @@ static void prot_views(NcVm *vm, uint32_t page, uint32_t n, int prot)
     }
 }
 
-void nc_vm_protect_pages(NcVm *vm, uint32_t pa, uint32_t n, bool ro)
+/* A page's tracking flag and its views' protection change together, one
+ * thread at a time (nc_vm_protect_pages, nc_vm_noaccess). Each keeps the
+ * flag and the protection in an order a fault can follow, but two at once
+ * crossed: one thread protecting a page again (flag clean, views read-only)
+ * while another opened it (views writable, flag cleared) left it read-only
+ * and cleared, a page nobody tracked whose views no store could get
+ * through, and the guest's next store there faulted over and over (upstream
+ * xbased 1.3.7, #724: NBA Street V3). */
+static pthread_mutex_t g_prot_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void protect_pages(NcVm *vm, uint32_t pa, uint32_t n, bool ro)
 {
     if (!n) {
         return;
@@ -288,7 +299,14 @@ void nc_vm_protect_pages(NcVm *vm, uint32_t pa, uint32_t n, bool ro)
     }
 }
 
-void nc_vm_noaccess(NcVm *vm, uint32_t pa, uint32_t n, bool on)
+void nc_vm_protect_pages(NcVm *vm, uint32_t pa, uint32_t n, bool ro)
+{
+    pthread_mutex_lock(&g_prot_mu);
+    protect_pages(vm, pa, n, ro);
+    pthread_mutex_unlock(&g_prot_mu);
+}
+
+static void noaccess(NcVm *vm, uint32_t pa, uint32_t n, bool on)
 {
     const uint32_t page = pa / NC_PAGE;
     if (!n || (uint64_t)page + n > vm->ram_size / NC_PAGE) {
@@ -325,6 +343,13 @@ void nc_vm_noaccess(NcVm *vm, uint32_t pa, uint32_t n, bool on)
     for (uint32_t i = 0; i < n; i++) {
         __atomic_store_n(&g_na[page + i], 0, __ATOMIC_RELEASE);
     }
+}
+
+void nc_vm_noaccess(NcVm *vm, uint32_t pa, uint32_t n, bool on)
+{
+    pthread_mutex_lock(&g_prot_mu);
+    noaccess(vm, pa, n, on);
+    pthread_mutex_unlock(&g_prot_mu);
 }
 
 bool nc_vm_noaccess_has(NcVm *vm, uint32_t pa)

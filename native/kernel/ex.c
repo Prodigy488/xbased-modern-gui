@@ -587,6 +587,15 @@ static uint64_t ExQueryNonVolatileSetting(NcKernel *k, NcFrame *f, const uint32_
     /* the game region is the encrypted section's, decrypted (the kernel's
      * copy); the sections whole are the image's, as the chip has them */
     memcpy(nc_vm_host(k->vm, a[2]), s->index == 0x104 ? g_sec + 0x2C : e + s->offset, s->size);
+    /* The video flags on a PAL console (its factory AV region PAL-I, 0x300)
+     * without 480p, 720p and 1080i: a PAL console has no HDTV modes, while
+     * the app's 480p is for every disc. A title reading the setting itself
+     * took it for the console's: Splinter Cell's Bonus Disc (PAL) asked D3D
+     * for 640x480 progressive, none was found, and it rebooted into itself
+     * over and over (upstream xbased 1.3.7, #739). */
+    if (s->index == 0x08 && (nc_rd32(e + 0x58) & 0x0F00u) == 0x0300u) {
+        nc_vm_wr32(k->vm, a[2], nc_rd32(e + 0x94) & ~(NC_VIDEO_480P | NC_VIDEO_720P | NC_VIDEO_1080I));
+    }
     return NC_STATUS_SUCCESS;
 }
 

@@ -301,6 +301,7 @@ void im_resolve(ImMap *m, const Config *global, const Config *game)
     const Config *ss = game && cfg_get(game, "stick.shape") ? game : global;
     const char *shape = cfg_get(ss, "stick.shape");
     m->stick_round = shape && !strcmp(shape, "round");
+    m->curve_on = im_stick_curve(game, global, m->curve);
     const Config *td = game && cfg_get(game, "trigger.deadzone") ? game : global;
     m->trigger_dz = cfg_int(td, "trigger.deadzone", 10) / 100.0f;
     const Config *tf = game && cfg_get(game, "trigger.full") ? game : global;
@@ -356,6 +357,54 @@ static float pad_value(SDL_Gamepad *g, int pad)
  * already give the square's corners and stay as they are. */
 void im_stick(float x, float y, float dz, float antidz, float range, bool round, float *ox, float *oy)
 {
+    im_stick_c(x, y, dz, antidz, range, round, NULL, ox, oy);
+}
+
+/* The response curve (xbased 1.3.8, #356): stick.curve linear, relaxed,
+ * aggressive, strong or custom (stick.cp1-4: the output in % at 20, 40, 60
+ * and 80 % of the travel). Many Xbox shooters turn the camera on a steep
+ * curve of their own; aggressive and strong give the game more early so that
+ * comes out about even, relaxed gives it less, for finer aim. */
+bool im_stick_curve(const Config *game, const Config *global, float out[4])
+{
+    static const struct { const char *name; int p[4]; } k_curves[] = {
+        {"relaxed", {9, 25, 46, 72}},
+        {"aggressive", {34, 54, 71, 86}},
+        {"strong", {45, 63, 77, 89}},
+    };
+    const Config *c = game && cfg_get(game, "stick.curve") ? game : global;
+    const char *v = cfg_get(c, "stick.curve");
+    if (!v || !strcmp(v, "linear")) {
+        return false;
+    }
+    int p[4] = {20, 40, 60, 80};
+    if (!strcmp(v, "custom")) {
+        static const char *const k_cp[4] = {"stick.cp1", "stick.cp2", "stick.cp3", "stick.cp4"};
+        for (int i = 0; i < 4; i++) {
+            const Config *cc = game && cfg_get(game, k_cp[i]) ? game : global;
+            p[i] = cfg_int(cc, k_cp[i], p[i]);
+        }
+    } else {
+        bool known = false;
+        for (size_t i = 0; i < sizeof(k_curves) / sizeof(k_curves[0]); i++) {
+            if (!strcmp(v, k_curves[i].name)) {
+                memcpy(p, k_curves[i].p, sizeof(p));
+                known = true;
+            }
+        }
+        if (!known) {
+            return false;
+        }
+    }
+    for (int i = 0; i < 4; i++) {
+        out[i] = (p[i] < 0 ? 0 : p[i] > 100 ? 100 : p[i]) / 100.0f;
+    }
+    return true;
+}
+
+void im_stick_c(float x, float y, float dz, float antidz, float range, bool round, const float *curve, float *ox,
+                float *oy)
+{
     const float r = sqrtf(x * x + y * y);
     *ox = *oy = 0;
     if (r <= dz || r <= 0) {
@@ -363,6 +412,13 @@ void im_stick(float x, float y, float dz, float antidz, float range, bool round,
     }
     float len = (r - dz) / (1 - dz);
     len = len > 1 ? 1 : len;
+    if (curve) {
+        /* straight lines through 0, the curve's four points and the end */
+        const float at[6] = {0, curve[0], curve[1], curve[2], curve[3], 1};
+        const int i = len >= 1 ? 4 : (int)(len * 5);
+        const float f = len * 5 - (float)i;
+        len = at[i] + (at[i + 1] - at[i]) * f;
+    }
     /* the anti dead zone: past its own dead zone the stick starts at antidz,
      * not at 0, so a game's dead zone of that size is crossed at once (many
      * Xbox games ignore the first quarter or more of the travel themselves,
@@ -392,7 +448,8 @@ float im_trigger(float a, float dz, float full)
 static void stick(const ImMap *m, float xpos, float xneg, float ypos, float yneg, int16_t *ox, int16_t *oy)
 {
     float x, y;
-    im_stick(xpos - xneg, ypos - yneg, m->deadzone, m->stick_antidz, m->stick_range, m->stick_round, &x, &y);
+    im_stick_c(xpos - xneg, ypos - yneg, m->deadzone, m->stick_antidz, m->stick_range, m->stick_round,
+               m->curve_on ? m->curve : NULL, &x, &y);
     *ox = (int16_t)(x * 32767);
     *oy = (int16_t)(y * 32767);
 }

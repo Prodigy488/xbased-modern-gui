@@ -1,3 +1,13 @@
+## 1.3.6.39 (Modern GUI fork, unreleased)
+
+Taken from upstream xbased 1.3.7 to 1.3.9 (crazyriddler/xbased), the parts that fit this fork:
+
+- Controllers take as long to show up after the console starts as on a real one (600 ms of NAKed control reads after the USB stack starts), which Call of Duty: Finest Hour needs (#725).
+- Stick response curve: `stick.curve=linear|relaxed|aggressive|strong|custom` in a game's ini or xbased.ini, with `stick.cp1` to `stick.cp4` (the output in % at 20, 40, 60 and 80 % of the travel) for custom (#356). Both sticks; no settings page for it yet.
+- WWE WrestleMania 21 froze when a match ended: an alertable wait now takes a signalled object before it runs queued APCs (#474).
+- NBA Street V3 stopped now and then as a Quick Game began: two threads changing the protection of the same page could leave it locked (#724).
+- Splinter Cell's Bonus Disc (PAL) rebooted itself over and over with 480p on: a PAL console reports no 480p, 720p or 1080i in its video setting (#739).
+
 ## 1.3.6.38 (Modern GUI fork)
 
 - Midway Arcade Treasures 3: boots to its game-select menu and plays Hydro Thunder. The game copies its settings from a file that is missing on a fresh disk (it read a null pointer, which only works on the console), so xbased now creates that file; and the GPU address range is wider, since Hydro Thunder probes it past the end of RAM.
