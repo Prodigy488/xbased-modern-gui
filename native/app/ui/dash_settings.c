@@ -1271,6 +1271,33 @@ void scr_controls(void)
             im_cycle_device(c, D.player, delta);
         }
     }
+    if (D.player == 0) {
+        /* what the console sees in player 1's port, as upstream's Controls page: a gamepad, a steering wheel, a
+         * light gun or the Steel Battalion controller, and what each is controlled with */
+        static const char *const kv[] = {"gamepad", "wheel", "gun", "sbc"};
+        const char *kn[] = {T(S_KIND_GAMEPAD), T(S_KIND_WHEEL), T(S_KIND_GUN), T(S_KIND_SBC)};
+        opt_choice(&l, S_CONSOLE_SEES, "kind", kv, kn, 4, "gamepad");
+        const char *kc = cfg_get(c, "kind") ? cfg_get(c, "kind") : cfg_get(&D.global, "kind");
+        if (kc && !strcmp(kc, "gun")) {
+            list_row(&l, T(S_KG_AIM), "Mouse", NULL);
+            list_row(&l, T(S_KG_TRIGGER), "Mouse Left", NULL);
+            list_row(&l, T(S_KG_RELOAD), "Mouse Right", NULL);
+            list_row(&l, T(S_KG_REST), T(S_KG_REST_V), NULL);
+        } else if (kc && !strcmp(kc, "wheel")) {
+            list_row(&l, T(S_KW_STEER), "A D  ·  Left stick", NULL);
+            list_row(&l, T(S_KW_BRAKE), "S  ·  LT", NULL);
+            list_row(&l, T(S_KW_ACCEL), "W  ·  RT", NULL);
+        } else if (kc && !strcmp(kc, "sbc")) {
+            list_row(&l, T(S_KS_AIM), "Arrow keys  ·  Right stick", NULL);
+            list_row(&l, T(S_KS_ROT), "A D  ·  Left stick X", NULL);
+            list_row(&l, T(S_KS_PEDALS), "Z X C  ·  LT RT", NULL);
+            list_row(&l, T(S_KS_FIRE), "Space Shift Ctrl  ·  A X Y", NULL);
+            list_row(&l, T(S_KS_PANEL), T(S_KS_PANEL_V), NULL);
+        }
+        if (kc && strcmp(kc, "gamepad")) {
+            list_row(&l, T(S_KIND_NOTE), "", NULL);
+        }
+    }
     if (!D.editing_game || cfg_bool(&D.game, "map.custom", false)) {
         for (int i = 0; i < IM_INPUTS; i++) {
             char val[96];

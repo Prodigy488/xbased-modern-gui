@@ -2149,6 +2149,9 @@ int main(int argc, char *argv[])
             g_voice_on = atoi(a + 6) != 0;
         } else if (!strncmp(a, "kind=", 5)) {
             g_kind_opt = !strcmp(a + 5, "gun") ? NC_XID_GUN : !strcmp(a + 5, "wheel") ? NC_XID_WHEEL : NC_XID_GAMEPAD;
+            if (!strcmp(a + 5, "sbc") && g_sbc_opt < 0) {
+                g_sbc_opt = 1;              /* the Controls page's "Steel Battalion controller" */
+            }
         } else if (!strncmp(a, "sbc=", 4)) {
             g_sbc_opt = atoi(a + 4) != 0;
         } else if (!strncmp(a, "autofix=", 8)) {
