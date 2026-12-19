@@ -1,3 +1,7 @@
+## 1.3.6.40 (Modern GUI fork)
+
+- The hint about skipping cutscenes (F4, or Back on a controller) shows once a game, when it first opens a movie, instead of at every start and every movie; Settings > Controls > "Skip cutscene hint" sets it to Once a game, At every cutscene or Off (`skiphint=once|every|off`).
+
 ## 1.3.6.39 (Modern GUI fork)
 
 Taken from upstream xbased 1.3.7 to 1.3.9 (crazyriddler/xbased), the parts that fit this fork:

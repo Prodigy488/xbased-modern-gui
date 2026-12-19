@@ -274,6 +274,9 @@ static void rows_quick(List *l)
     static const char *const qv[] = {"bumpers", "triggers", "sticks", "dpad"};
     const char *qn[] = {"LB / RB", "LT / RT", "L3 / R3 (stick clicks)", "D-pad left / right"};
     opt_choice(l, S_QUICK_COMBO, "quick.combo", qv, qn, 4, "bumpers");
+    static const char *const hv[] = {"once", "every", "off"};
+    const char *hn[] = {T(S_SKIPHINT_ONCE), T(S_SKIPHINT_EVERY), T(S_OFF)};
+    opt_choice(l, S_SKIPHINT, "skiphint", hv, hn, 3, "once");
 }
 
 static const char *video_mode_name(void)

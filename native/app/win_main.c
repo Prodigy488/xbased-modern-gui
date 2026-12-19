@@ -835,13 +835,15 @@ unsigned nc_io_movie_opens(void);
  * the menu after it is left alone. A hint shows when the game opens a movie file, and once at the start. */
 static bool g_uncap;
 static int g_fps_cap;
+static int g_skip_hint = 1;     /* skiphint=once|every|off: the hint about skipping: 1 once a run, 2 at each movie, 0 never */
 
 static void skip_cutscene_pad(NcPadState *s, bool focused, SDL_Gamepad *pad)
 {
     static bool was;
     static Uint64 back_since;
     static unsigned seen_movies;
-    static Uint64 hint_at, boot_hint;
+    static Uint64 hint_at;
+    static bool hinted;
     const Uint64 now = SDL_GetTicks();
     bool back = false;
     if (pad && SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_BACK)) {
@@ -868,16 +870,17 @@ static void skip_cutscene_pad(NcPadState *s, bool focused, SDL_Gamepad *pad)
         }
     }
     const unsigned movies = nc_io_movie_opens();
-    if (!boot_hint) {
-        boot_hint = now + 4000;
-    }
-    if (movies != seen_movies && now - hint_at > 6000) {
+    if (movies != seen_movies) {
         seen_movies = movies;
-        hint_at = now;
-        notice("Hold F4 (or hold Back on a controller) to skip this cutscene", NULL);
-    } else if (boot_hint != 1 && now > boot_hint) {
-        boot_hint = 1;
-        notice("Hold F4 (or hold Back on a controller) to skip cutscenes", NULL);
+        /* the hint comes when a game opens a movie (not at the start of every game): once a run, or at each one
+         * (not twice in 6 seconds), or never */
+        if (g_skip_hint == 2 || (g_skip_hint == 1 && !hinted)) {
+            if (now - hint_at > 6000) {
+                hint_at = now;
+                hinted = true;
+                notice("Hold F4 (or hold Back on a controller) to skip this cutscene", NULL);
+            }
+        }
     }
     if (held) {
         /* one button at a time, each pressed and let go: Start, then A, then B (games skip with one or another,
@@ -2147,6 +2150,8 @@ int main(int argc, char *argv[])
             g_autosave = atoi(a + 9) != 0;
         } else if (!strncmp(a, "voice=", 6)) {
             g_voice_on = atoi(a + 6) != 0;
+        } else if (!strncmp(a, "skiphint=", 9)) {
+            g_skip_hint = !strcmp(a + 9, "off") ? 0 : !strcmp(a + 9, "every") ? 2 : 1;
         } else if (!strncmp(a, "kind=", 5)) {
             g_kind_opt = !strcmp(a + 5, "gun") ? NC_XID_GUN : !strcmp(a + 5, "wheel") ? NC_XID_WHEEL : NC_XID_GAMEPAD;
             if (!strcmp(a + 5, "sbc") && g_sbc_opt < 0) {
