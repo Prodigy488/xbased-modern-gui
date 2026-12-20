@@ -19,6 +19,7 @@ typedef struct LibGame {
     uint8_t own_cover;      /* library.c's: 0 not looked at, 1 the key's cover, 2 a cover of its own (#671) */
     bool icon_tried;        /* the same, its icon */
     unsigned pic_asked[2];  /* library.c's: the last read asked for (icon, cover) */
+    double pic_used[2];     /* library.c's: when last drawn (icon, cover), ui_time */
     int64_t mtime;
     char orig[128];         /* renamed: the disc's own name; "" otherwise */
     bool hidden;            /* hidden from the Games screen (lib_show_hidden) */

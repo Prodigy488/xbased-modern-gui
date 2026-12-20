@@ -2285,11 +2285,34 @@ static uint32_t sampler_nearest(uint64_t key, uint64_t key2)
     return best;
 }
 
+/* The stages (bits 0-3) whose texels a later stage reads as a vector, not a
+ * colour: the input stage (PSInputTexture) of a dot-product, bump-env or
+ * dependent-read mode. They keep the game's own filtering. The app's forced
+ * anisotropy sharpened them at grazing angles, as it does a colour texture,
+ * and their vectors steer a lookup elsewhere: Halo's lake takes the normals
+ * of its ripples from a texture whose small levels it renders to blur them
+ * with distance (pbdraw.c mips_of_targets), and at 16x the far water read
+ * the 128-texel level's noise, its reflection of the sky a lilac grain. */
+static uint32_t vector_stages(const uint32_t *rs)
+{
+    const uint32_t modes = rs[HLE_PS_TEXMODES], in = rs[HLE_PS_INPUTTEX];
+    uint32_t vec = 0;
+    for (unsigned s = 1; s < 4; s++) {
+        const unsigned m = (modes >> (5 * s)) & 0x1F;
+        if (m == HLE_PST_BUMPENVMAP || m == HLE_PST_BUMPENVMAP_LUM || m == HLE_PST_DOTPRODUCT ||
+            (m >= HLE_PST_DOT_ST && m <= HLE_PST_DPNDNT_GB) || m == HLE_PST_DOT_RFLCT_SPEC_CONST) {
+            vec |= 1u << (s == 3 ? (in >> 20) & 3 : s == 2 ? (in >> 16) & 1 : 0);
+        }
+    }
+    return vec;
+}
+
 /* sampler_index's lod_down: how many levels finer the stage must sample (the
  * source surface's resolution scale over the target's, as log2 in 1/16ths);
  * d16: the stage's texture a D16 shadow buffer (shadow_fmt 2), whose border
- * is a depth word. */
-static uint32_t sampler_index(const uint32_t *tss, uint32_t lod_down, bool d16)
+ * is a depth word; vec: its texels are vectors a later stage reads
+ * (vector_stages), which keep the game's own filtering. */
+static uint32_t sampler_index(const uint32_t *tss, uint32_t lod_down, bool d16, bool vec)
 {
     uint32_t base = MIN(tss[TSS_MAXMIPLEVEL], 15u);
     uint64_t key = (uint64_t)(tss[TSS_ADDRESSU] & 7) | (uint64_t)(tss[TSS_ADDRESSV] & 7) << 3 |
@@ -2303,7 +2326,8 @@ static uint32_t sampler_index(const uint32_t *tss, uint32_t lod_down, bool d16)
      * game's own: samplers made at another level stay for the frames still
      * using them, these new beside them */
     const uint32_t own_aniso = (tss[TSS_MINFILTER] & 7) == 3 ? MIN(tss[TSS_MAXANISOTROPY], 31u) : 0;
-    key2 |= (uint64_t)(hle_host_anisotropy() & 31) << 49 | (uint64_t)own_aniso << 54;
+    const int forced = vec ? 0 : hle_host_anisotropy();
+    key2 |= (uint64_t)(forced & 31) << 49 | (uint64_t)own_aniso << 54;
     /* one per stage a draw: the index last found for the key's hash, before the
      * scan (a hint checked against the samplers, kept with them for the process) */
     static uint16_t hot[64];
@@ -2381,7 +2405,7 @@ static uint32_t sampler_index(const uint32_t *tss, uint32_t lod_down, bool d16)
     float aniso = 0.0f;
     if (lin_min && mip && g_hvk.caps.aniso && g_hvk.caps.max_aniso >= 2.0f) {
         const float own = (tss[TSS_MINFILTER] & 7) == 3 ? (float)tss[TSS_MAXANISOTROPY] : 0.0f;
-        aniso = MIN(MAX(own, (float)hle_host_anisotropy()), g_hvk.caps.max_aniso);
+        aniso = MIN(MAX(own, (float)forced), g_hvk.caps.max_aniso);
     }
     {
         HLE_RUN_STATIC(unsigned, made, 0)
@@ -6946,7 +6970,7 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
         fs->texture = c->tex[st] != 0;
         fs->unset = c->tex_unset >> st & 1;
         fs->alpha_kill = fs->texture && t[TSS_ALPHAKILL] != 0;
-        pc.tex[ki] = slot | sampler_index(t, stage_lod_down(c, st, rt_id), false) << 16 | tex_nearest(t);
+        pc.tex[ki] = slot | sampler_index(t, stage_lod_down(c, st, rt_id), false, false) << 16 | tex_nearest(t);
         k.vs.texcoord[ki] = t[TSS_TEXCOORDINDEX] & 7;
         k.ps.nstages = ki + 1;
         k.vs.ntex = ki + 1;
@@ -6957,9 +6981,11 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
          * shaders feed all four coordinate sets */
         memset(&k.ps, 0, sizeof(k.ps));
         pc.flags = 0;
+        const uint32_t vec = vector_stages(s->rs);
         for (unsigned st = 0; st < HLE_FF_STAGES; st++) {
             pc.tex[st] = stage_slot(c, st, rt_id, &pc.flags) |
-                         sampler_index(s->tss[st], stage_lod_down(c, st, rt_id), shadow_fmt(c->tex[st]) == 2) << 16 |
+                         sampler_index(s->tss[st], stage_lod_down(c, st, rt_id), shadow_fmt(c->tex[st]) == 2,
+                                       (vec >> st) & 1) << 16 |
                          tex_nearest(s->tss[st]);
             k.vs.texcoord[st] = s->tss[st][TSS_TEXCOORDINDEX] & 7;
         }

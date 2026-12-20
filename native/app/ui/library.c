@@ -1413,6 +1413,61 @@ static struct {
     bool stop;
 } PIC;
 
+/* The pictures made textures, PIC_TEX at most: the menu's textures are a
+ * table of 256 since the dashboard shares the emulator's process (1.4.0),
+ * and every cover and icon the library had shown, all kept, took the lot:
+ * the covers after them a green X, a cover picked by hand not shown either
+ * (#810). Those off the screen go, the least lately drawn first, and are
+ * read again when they're back. */
+#define PIC_TEX 96
+static int g_pic_live;
+
+static void pic_drop(LibGame *g, bool cover)
+{
+    UiTex **t = cover ? &g->cover_tex : &g->icon_tex;
+    if (*t) {
+        ui_texture_free(*t);
+        *t = NULL;
+        g_pic_live--;
+    }
+}
+
+/* the UI's thread: textures let go until keep are left, of those not drawn
+ * in the last half second (on the screen now: kept, past keep if need be) */
+static void pic_room(int keep)
+{
+    if (!L.mu) {
+        return;
+    }
+    const double now = ui_time();
+    SDL_LockMutex(L.mu);
+    while (g_pic_live > keep) {
+        LibGame *old = NULL;
+        int old_c = 0;
+        double at = now - 0.5;
+        for (int i = 0; i < L.n; i++) {
+            LibGame *g = L.games[i];
+            for (int c = 0; c < 2; c++) {
+                if ((c ? g->cover_tex : g->icon_tex) && g->pic_used[c] < at) {
+                    old = g;
+                    old_c = c;
+                    at = g->pic_used[c];
+                }
+            }
+        }
+        if (!old) {
+            break;
+        }
+        pic_drop(old, old_c);
+        if (old_c) {
+            old->cover_tried = false;
+        } else {
+            old->icon_tried = false;
+        }
+    }
+    SDL_UnlockMutex(L.mu);
+}
+
 static int pic_thread(void *arg)
 {
     (void)arg;
@@ -1501,20 +1556,29 @@ static void pic_poll(void)
         PIC.out--;
     }
     SDL_UnlockMutex(PIC.mu);
+    if (n) {
+        pic_room(PIC_TEX - n);
+    }
     for (int i = 0; i < n; i++) {
         PicJob *j = got[i];
         LibGame *g = j->g;
         UiTex *t = j->px ? ui_texture_rgba(j->px, j->w, j->h) : NULL;
+        if (j->px && !t) {
+            pic_room(0);    /* the table full all the same: all off the screen go */
+            t = ui_texture_rgba(j->px, j->w, j->h);
+        }
         if (j->asked != g->pic_asked[j->cover]) {
             /* asked again since (a new cover): that read's */
         } else if (j->cover) {
-            if (g->cover_tried && !g->cover_tex) {
+            if (g->cover_tried && !g->cover_tex && t) {
                 g->cover_tex = t;
                 t = NULL;
+                g_pic_live++;
             }
-        } else if (g->icon_tried && !g->icon_tex) {
+        } else if (g->icon_tried && !g->icon_tex && t) {
             g->icon_tex = t;
             t = NULL;
+            g_pic_live++;
         }
         if (t) {
             ui_texture_free(t);
@@ -1549,6 +1613,7 @@ static void pic_shutdown(void)
 
 UiTex *lib_icon(LibGame *g)
 {
+    g->pic_used[0] = ui_time();
     if (!g->icon_tex && !g->icon_tried) {
         g->icon_tried = pic_ask(g, false);
     }
@@ -1557,6 +1622,7 @@ UiTex *lib_icon(LibGame *g)
 
 UiTex *lib_cover(LibGame *g)
 {
+    g->pic_used[1] = ui_time();
     if (!g->cover_tex && !g->cover_tried) {
         g->cover_tried = pic_ask(g, true);
     }
@@ -1852,10 +1918,7 @@ static void current_set(const LibGame *g, const char *name)
 
 static void cover_reload(LibGame *g)
 {
-    if (g->cover_tex) {
-        ui_texture_free(g->cover_tex);
-        g->cover_tex = NULL;
-    }
+    pic_drop(g, true);
     g->cover_tried = false;
 }
 
@@ -2878,6 +2941,10 @@ UiTex *lib_cover_preview(const char *name, bool *failed)
             snprintf(s_name, sizeof(s_name), "%s", name);
             return s_tex;
         }
+        /* there and not shown (a picture it can't read): said so, not
+         * "Downloading..." for good, read again each frame (#810) */
+        *failed = true;
+        return NULL;
     }
     if (!P.mu) {
         P.mu = SDL_CreateMutex();
@@ -2987,8 +3054,7 @@ void lib_poll(void)
     for (int i = 0; i < L.n; i++) {
         LibGame *g = L.games[i];
         if (!g->cover_tried && g->cover_tex) {
-            ui_texture_free(g->cover_tex);
-            g->cover_tex = NULL;
+            pic_drop(g, true);
         }
     }
     SDL_UnlockMutex(L.mu);
@@ -3006,12 +3072,8 @@ void lib_shutdown(void)
     pic_shutdown();
     for (int i = 0; i < L.n; i++) {
         LibGame *g = L.games[i];
-        if (g->icon_tex) {
-            ui_texture_free(g->icon_tex);
-        }
-        if (g->cover_tex) {
-            ui_texture_free(g->cover_tex);
-        }
+        pic_drop(g, false);
+        pic_drop(g, true);
         free(g);
     }
     L.n = 0;

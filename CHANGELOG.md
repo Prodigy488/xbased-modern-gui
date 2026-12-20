@@ -1,5 +1,16 @@
 # xbased changelog
 
+## 1.4.1 (2026-12)
+
+### Fixes
+- Covers stopped loading after scrolling through a long list of games and
+  showed a green X instead, and a cover picked by hand didn't show either
+  (#810). The covers you already have show up again after updating.
+- Halo's lake had a lilac grain on the water seen from the cliffs when
+  anisotropic filtering was forced in the settings. Games now keep their
+  own filtering on the textures they use to shape water and other
+  surfaces, and the setting still sharpens everything else.
+
 ## 1.4.0 (2026-12)
 
 ### New
