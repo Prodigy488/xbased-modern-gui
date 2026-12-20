@@ -138,6 +138,28 @@ static void log_failure(const char *phase, const char *info,
     }
 }
 
+/* Input attachment index HLE_IA_DEPTH (shader/ff.h) out of the module: a
+ * subpassInput without one reads the depth attachment (local read's default
+ * mapping), which GLSL cannot declare. */
+static size_t strip_ia_depth(uint32_t *w, size_t n)
+{
+    size_t o = 5;
+    for (size_t i = 5; i < n;) {
+        uint32_t len = w[i] >> 16;
+        if (!len || i + len > n) {
+            return n;                   /* malformed: as is */
+        }
+        bool drop = (w[i] & 0xFFFF) == 71 /* OpDecorate */ && len == 4 &&
+                    w[i + 2] == 43 /* InputAttachmentIndex */ && w[i + 3] == HLE_IA_DEPTH;
+        if (!drop) {
+            memmove(&w[o], &w[i], len * sizeof(*w));
+            o += len;
+        }
+        i += len;
+    }
+    return o;
+}
+
 uint32_t *hle_glsl_compile(HleShaderStage stage, const char *src,
                            size_t *nwords)
 {
@@ -198,6 +220,9 @@ uint32_t *hle_glsl_compile(HleShaderStage stage, const char *src,
     glslang_program_SPIRV_get(pr, words);
     glslang_program_delete(pr);
     glslang_shader_delete(sh);
+    if (stage == HLE_SHADER_FRAGMENT && strstr(src, "uniform subpassInput uZ;")) {
+        n = strip_ia_depth(words, n);
+    }
     *nwords = n;
     return words;
 }

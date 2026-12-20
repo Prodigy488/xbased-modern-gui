@@ -59,7 +59,9 @@ typedef struct NcOptions {
     int av_pack;                /* NC_AV_PACK_* */
 } NcOptions;
 
-/* The app's defaults. */
+/* The app's defaults, at the start of each run's options: the environment
+ * the options set (ram=, arcregion=, pads=, voice=, mu=, uncap) back as the
+ * process started with it. */
 void nc_options_init(NcOptions *o);
 /* One argument: true if it is one of the core's (applied now, or kept for
  * nc_options_apply). */

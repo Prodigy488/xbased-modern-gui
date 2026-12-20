@@ -1,5 +1,156 @@
 # xbased changelog
 
+## 1.4.0 (2026-12)
+
+### New
+- xbased runs on ARM64 now, in three new versions that are still
+  experimental (#735).
+  - Linux on ARM64, as an AppImage, for the Raspberry Pi 5, Asahi Linux
+    and other ARM computers with Ubuntu 22.04 or newer, or any
+    distribution of the same age.
+  - Mac with Apple Silicon (M1 or newer) and macOS 13 or newer, as an app.
+    The [Mac guide](docs/MAC.md) shows how to open it the first time.
+  - Android 10 or newer on 64-bit ARM phones and tablets, as an APK. It
+    has touch controls on the screen that you can move, resize and fade,
+    and the game's rumble goes to the phone's vibration while you play by
+    touch. The [Android guide](docs/ANDROID.md) has the steps.
+
+    The touch controls show in the menus too while no controller is
+    connected, or only in games, or only in the menus. Touch can be a
+    player's controller of its own, so one plays by touch and another
+    with a controller. A tap just beside a button does nothing, so a
+    near miss doesn't press the menu behind it.
+
+    Phones with an Adreno GPU can use a Vulkan driver of their own, like
+    Turnip, installed from its .zip in Settings, Graphics. A new choice
+    is used the next time xbased starts. Turnip is highly recommended on
+    these phones. With Qualcomm's own driver many games draw wrong, as in
+    other emulators. A driver that can't start leaves xbased on the
+    phone's own. xbased also works around known bugs of Qualcomm's,
+    Turnip, Mali and older PowerVR and ARM drivers.
+
+  The Xbox's x86 code goes through a translator to AArch64 and a portable
+  interpreter. Flags stay right when a store faults, the GPU's and the
+  audio's handoffs are ordered on processors that reorder memory, x87
+  registers that hold MMX values are converted after a saved state is
+  loaded, and the FPU's exception flags and the x87's rounding modes work
+  as on the console. Systems with 16 KB memory pages work too (Apple
+  Silicon, the Raspberry Pi 5, Asahi and newer phones).
+- Debug options that only go in the ini files, xbased.ini or a game's own,
+  for narrowing a bug down (#794). While any of them is on, the dashboard
+  says so each time it opens and the game as it starts, and the log lists
+  them, so none gets forgotten.
+  - `debug.nocache=1` builds every shader and pipeline again instead of
+    using the saved ones
+  - `debug.interpreters=0`, `1` or `2` turns the shader interpreters off,
+    uses them only while a draw's own shader is built, or for every draw
+    they can take
+  - `debug.asyncbuild=0` builds each pipeline before its draw instead of
+    in the background
+  - `debug.caps=` hides GPU features, each with a minus and separated by
+    commas, like `debug.caps=-bc,-eds2`. The names are `bc`, `4444`,
+    `d24s8`, `v3`, `vids`, `eds1`, `eds2`, `push`, `pushdesc`,
+    `bindless`, `cbc`, `dclamp`, `dynrender`, `sync2`, `fbfetch`,
+    `fbloop` and `vk13`
+  - `debug.quirks=` turns driver workarounds on with a plus or off with a
+    minus, like `debug.quirks=-present_cpu_wait,+no_gpl`. The names are
+    `no_gpl`, `vb_align`, `present_cpu_wait`, `state_after_pipeline`,
+    `vi_after_pipeline`, `eq_depth_step`, `lrz_clear`,
+    `blend_const_reset`, `no_push_desc`, `ds_same_load`, `z_eq_w`,
+    `fresh_clear`, `swap_w32`, `no_timestamps`, `no_wbuf` and
+    `no_sem_wait`, and `all` stands for every one
+  - `debug.gpu=` picks the graphics card by its number, as the log lists
+    them in its `vk: GPU` lines
+  - `debug.gamma=0` leaves out the game's own gamma ramp
+  - `debug.visible=1` makes every visibility test pass
+  - `debug.dsprec=0` runs the audio DSP on its interpreter
+  - `debug.audiostats=1` writes the audio's stats to the log
+- Each Duke input can have a second controller button or axis (#760). On
+  the controls screen, Start on a row adds one and keeps the first, so A
+  can be your controller's A and a back paddle at the same time. X clears
+  both.
+- The four screen crops are together in one Screen crop submenu, in
+  Settings and in the in-game menu.
+
+### Changes
+- On Windows and Linux xbased stays one program from start to end now, as
+  it already was on the Xbox. When a game switches to another of its own
+  programs, like Call of Duty 2: Big Red One going into multiplayer or
+  Unreal Championship starting a match, and after Restart, a loaded
+  state, a new internal resolution or the way back to the dashboard,
+  nothing starts over. The window stays where it is and the game's last
+  picture stays up until the next one. Frontends like LaunchBox keep
+  track of xbased through those switches too, like the one Half-Life 2
+  makes after loading when there's a save (#618).
+- The sticks are round by default now, with a 5% dead zone. Square sticks
+  made diagonals up to 1.41 times faster, like the aim in Halo 2. Square
+  is still an option, and a saved square shape or 10% dead zone goes back
+  to the new defaults once.
+- Windows takes xbased for a game now, so its Game Mode stays on, Alt+Tab
+  included (#737). On handhelds like the ROG Xbox Ally the processor runs
+  at much lower clocks for the same frame rate (Halo 2 went from 3.4 to
+  1.4 GHz). A game waiting in a loop for its next interrupt also lets the
+  host's core rest instead of running it flat out.
+- The dashboard has a new look. Its background is black with green smoke
+  drifting over it and specks of light rising through it, the orb in the
+  middle is a lit sphere, the lines from it to the menu curve out with a
+  light running along the chosen one, and every button has some depth.
+  Lines and edges stay smooth at any resolution. Starting a game breaks
+  the menu into shards for as long as its sound lasts, and coming back
+  from one runs it in reverse, the shards flying back together as the
+  sound plays backwards.
+- SDL 3.4.22, with fixes for Flydigi controllers, like the Vader 5 Pro
+  going quiet while Flydigi Space Station runs (#760).
+
+### Fixes
+- On AMD processors, the Xbox Series X's included, RSQRTSS and RSQRTPS
+  give the Pentium III's results now, as RCPSS and RCPPS already did
+  (#636). Their own differ from Intel's on about half of the positive
+  numbers, and a game whose physics replays recorded inputs can drift off
+  them.
+- ESPN Winter X Games Snowboarding 2002 stayed on a black screen at its
+  first start (#723). It copies a big archive to the hard disk cache and
+  waits for each write to finish at once, which a write that makes a file
+  bigger always does on the console.
+- NBA Jam stretched the players' shadows into long dark wedges, all over
+  the screen during dunks (#292, #753). The small program that works out
+  the shadows ran without one of its registers.
+- WWF Raw's Titantron videos came out green, with a red flash (#761). The
+  game switches the graphics chip to YUV colours for them, and xbased read
+  the arena's blue fog as an RGB colour.
+- Midtown Madness 3 showed a black square in the top left corner (#789).
+  After the game measured the picture's brightness, that corner of the
+  depth buffer got an old copy back.
+- Blinx had a double outline around everything above native resolution
+  (#799). It softens the picture as it copies it to the screen, and at a
+  higher resolution its two samples ended up a whole pixel apart.
+- The shadows under a flickering lamp in Halo 2 broke into speckles and
+  bands with AMD graphics cards, the Xbox Series X|S included (#319).
+- Unreal Championship froze on its loading screen when a match or the
+  tutorial started, since 1.3.10 (#804). The picture it keeps for its
+  next part had moved, but the game still drew to the old place, which
+  by then held its own code.
+- A split CCI game showed only its first part's size in the list (#785).
+- On Linux with X11, stopping xbased from a frontend left it running.
+- On displays faster than 60 Hz the dashboard's animations ran too fast,
+  the swing from one screen to the next over in a blink at 240 Hz. They
+  keep the same pace at any refresh rate now.
+- The first time the Games screen opened it stood still a moment while it
+  read the covers. It reads them in the background now on every system,
+  as it already did on the Xbox.
+- On a controller's page the row with its device covered the header's
+  line, and the three rows over the picture sat too close together.
+- A direction still held on the controller as a game's menu closed kept
+  moving the selection by itself in the next menu or on the dashboard,
+  when it was let go while the game played.
+- A game's picture or sound option put back to Global in its settings kept
+  the game's own value until the next start whenever the global one had
+  never been changed. After going through the upscaling modes, integer
+  scaling or downsampling stayed on with the settings showing bilinear, so
+  the picture stayed small and overscan only hid its edges. Aspect ratio,
+  overscan, FXAA, upscaling, downsampling, vertical sync, the frame rate
+  counter, volume, HRTF filtering and mute in background all go back now.
+
 ## 1.3.10 (2026-12)
 
 ### New

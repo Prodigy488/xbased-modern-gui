@@ -59,6 +59,10 @@ int im_binding_pad(const Config *c, int player, int input);
 void im_bind_key(Config *c, int player, int input, SDL_Keycode k);
 void im_bind_button(Config *c, int player, int input, int button);
 void im_bind_axis(Config *c, int player, int input, int signed_axis);   /* (axis + 1) * sign */
+/* a second element of the controller's for the input, the first one kept
+ * (either one presses it: a button and a back paddle, #760) */
+void im_bind_button2(Config *c, int player, int input, int button);
+void im_bind_axis2(Config *c, int player, int input, int signed_axis);
 void im_unbind(Config *c, int player, int input);
 /* a button's mode (IM_MODE_*), and the next one in turn (delta +1 or -1)
  * after the one shown, in c (shown: the controls as they are, a game's own
@@ -70,11 +74,18 @@ void im_copy_map(Config *to, const Config *from, int player);
 void im_device_name(const Config *c, int player, char *out, size_t n);
 void im_cycle_device(Config *c, int player, int delta);
 /* A player's device as the settings have it: IM_DEV_NONE, IM_DEV_KEYBOARD,
- * 0 auto, k the k-th gamepad, IM_DEV_WHEEL + k the k-th wheel */
+ * IM_DEV_TOUCH (Android: the touch screen's controller), 0 auto, k the k-th
+ * gamepad, IM_DEV_WHEEL + k the k-th wheel */
+#define IM_DEV_TOUCH (-3)
 #define IM_DEV_NONE (-2)
 #define IM_DEV_KEYBOARD (-1)
 #define IM_DEV_WHEEL 100
 int im_device(const Config *c, int player);
+/* The player the touch screen's controller plays, -1 none: the first set to
+ * it, or on auto player 1 while no controller is connected (Android; -1
+ * elsewhere). From the devices as resolved, or from the settings. */
+int im_touch_player_of(const int device[4]);
+int im_touch_player(const Config *global, const Config *game);
 /* A game's own device for a player ("pad.p1" in its settings, "auto" one
  * too), the global one's when it has none; and the game's in turn, none of
  * its own (the global one) before the first */
@@ -203,6 +214,7 @@ int im_duke_bw_shoulder(SDL_JoystickID id, int raw);
 typedef struct ImMap {
     SDL_Keycode key[4][IM_INPUTS];
     int pad[4][IM_INPUTS];      /* 0 none; 1 + button; 1000 + axis * 2 + (negative) */
+    int pad2[4][IM_INPUTS];     /* a second one, the same way (#760) */
     int device[4];              /* im_device's */
     int kind[4];                /* IM_KIND_*: the game's choice (auto: none, im_kind_of) */
     int kind_global[4];         /* and the global one */

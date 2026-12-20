@@ -34,6 +34,9 @@ void hle_draw_ibuf_lost(void);
 
 static struct VolkDeviceTable R;    /* the real entry points */
 
+/* Kept for the process on purpose: the index buffer is the device's, and a
+ * run held is recorded before its command buffer ends (a run's end submits
+ * every recording, render thread). */
 static struct {
     bool on;
     VkBuffer buf;

@@ -38,6 +38,9 @@ static void edit(bool on)
     C.editing = on;
     D.typing = on;
     if (on) {
+#ifdef __ANDROID__
+        dash_phone_keyboard(true);  /* (a finger's: the phone's keyboard) */
+#endif
         SDL_StartTextInput(SDL_GetKeyboardFocus());
     } else {
         SDL_StopTextInput(SDL_GetKeyboardFocus());
@@ -157,7 +160,7 @@ static void hub(LibGame *g, float lx, float ly, float lw, float lh)
     if (list_row(&l, T(S_COVER_FILE), NULL, NULL)) {
         dash_cover_from_file();
     }
-#ifndef XBASED_UWP
+#if !defined(XBASED_UWP) && !defined(__ANDROID__)   /* (a phone: nothing opens a path) */
     const bool open_dir = list_row(&l, T(S_COVER_OPEN_DIR), NULL, NULL);
     if (list_selected(&l)) {
         dash_help(T(S_H_COVER_DIR), HELP_NOW);  /* what goes in it */

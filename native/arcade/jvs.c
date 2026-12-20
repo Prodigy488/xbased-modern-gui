@@ -19,6 +19,7 @@
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static NcJvsIo g_io = {.address = 0xFF};
+static unsigned g_unknown_logged;   /* the unknown commands logged (the first 10) */
 
 #define START_PRESS 6
 #define START_HOLD 12
@@ -52,6 +53,17 @@ void nc_jvs_start(const NcArcGame *game)
     g_io.game = game ? game->number : 0;
     g_io.lever = g_io.kind == NC_ARC_DRIVE ? lever_of(g_io.game) : LEVER_NONE;
     g_io.address = 0xFF;
+    pthread_mutex_unlock(&g_lock);
+}
+
+/* The run ended (chihiro.c nc_arc_end): no game's I/O, as before the first
+ * run (each Chihiro run's nc_jvs_start sets it) */
+void nc_jvs_end(void)
+{
+    pthread_mutex_lock(&g_lock);
+    memset(&g_io, 0, sizeof(g_io));
+    g_io.address = 0xFF;
+    g_unknown_logged = 0;
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -522,8 +534,7 @@ static int command(const uint8_t *s, int left, uint8_t **d, uint8_t *end, const 
         *o++ = 0x01, *o++ = 0xFF, *d = o;       /* four bytes taken, as Namco's board answers */
         return 6;
     default: {
-        static unsigned logged;
-        if (logged++ < 10) {
+        if (g_unknown_logged++ < 10) {
             nc_log("xbased-arcade", "jvs: command %02x, unknown", s[0]);
         }
         return -1;

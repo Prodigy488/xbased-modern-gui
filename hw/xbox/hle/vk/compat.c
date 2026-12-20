@@ -193,7 +193,7 @@ static void VKAPI_CALL c_begin_rendering(VkCommandBuffer cb, const VkRenderingIn
     memset(&k, 0, sizeof(k));
     memset(&f, 0, sizeof(f));
     if (ri->flags || ri->viewMask || ri->colorAttachmentCount > MAX_COLORS) {
-        static bool said;
+        static bool said;               /* (once a process: the device's) */
         if (!said) {
             said = true;
             hle_log("xbased-hle-back", "compat: rendering flags %x, view mask %x, %u colours "

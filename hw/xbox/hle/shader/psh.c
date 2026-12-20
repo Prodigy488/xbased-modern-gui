@@ -59,7 +59,7 @@ void hle_psh_key(const uint32_t *rs, HlePshKey *k)
     k->tex_modes = rs[HLE_PS_TEXMODES] & 0xFFFFF;
     k->dot_map = rs[HLE_PS_DOTMAP] & 0xFFF;
     k->input_tex = rs[HLE_PS_INPUTTEX] & 0x310000;
-    k->compare = rs[HLE_PS_COMPARE] & 0xFFFF;
+    k->compare = (rs[HLE_PS_COMPARE] & 0xFFFF) | (rs[HLE_RS_NV_YUV] & 0x1F) << 20;
 }
 
 /* Register as a vec4 expression; final = the final combiner. */
@@ -255,7 +255,14 @@ static const char *rect_text(const HlePshKey *k)
  * 16777215 w / w and GREATER to be opaque where nothing was drawn behind it;
  * r at the top word exactly failed, and the float divide put it a few steps
  * either side of it from pixel to pixel: dark specks and streaks (#786).
- * A float has no 16777214.5, so there d - m is compared with -0.5. */
+ * A float has no 16777214.5, so there d - m is compared with -0.5. That is
+ * rounding at the top only, up to 2^-18 above it (64 steps of a 24-bit
+ * word): an r past it is beyond the buffer's range and compares as the top
+ * word itself. Splinter Cell Pandora Tomorrow's lamps light what is in their
+ * projector's cone and in front of their far plane, and what is behind it
+ * (r up to a tenth above the top) failed GREATER against an empty buffer on
+ * the console: the roof over the first mission's start stayed dark, here it
+ * lit up whenever the camera brought the lamp in. */
 static void shadow_sample(Buf *b, const HlePshKey *k, unsigned s, bool project3d)
 {
     static const char *const k_max[4] = { "1.0", "16777215.0", "65535.0", "511.9375" };
@@ -292,7 +299,7 @@ static void shadow_sample(Buf *b, const HlePshKey *k, unsigned s, bool project3d
                "uSmp[nonuniformEXT(si)]), uv) * m;\n");
     }
     if (project3d && (fmt == 1 || fmt == 2)) {
-        put(b, "    bool hi = r >= m;\n"
+        put(b, "    bool hi = r >= m && pq.z < m * 1.000003814697265625;\n"
                "    vec4 p = vec4(%s(hi ? d - m : d, vec4(hi ? -0.5 : r)));\n", k_op[func]);
     } else {
         put(b, "    vec4 p = vec4(%s(d, vec4(r)));\n", k_op[func]);
@@ -522,7 +529,7 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
             "layout(location = 4) in vec4 vTex2i;\n"
             "layout(location = 5) in vec4 vTex3i;\n"
             "layout(location = 6) in float vFog;\n"
-            "%s%s%s"
+            "%s%s%s%s"
             "layout(location = 0) out vec4 oColor;\n"
             "vec4 col(uint c) { return unpackUnorm4x8(c).zyxw; }\n"
             HLE_NVPROJ_GLSL
@@ -570,14 +577,15 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
             "  vec2 v = floor(c * 255.0 + 0.5);\n"
             "  return mix(v, v - 256.0, greaterThanEqual(v, vec2(128.0))) / 127.0;\n"
             "}\n"
-            "%s%s%s%s"
+            "%s%s%s%s%s"
             "void main() {\n"
             "%s"
             "%s"
             "  vec4 vTex3 = %s;\n", interp, interp, k->wbuf ? HLE_WBUF_IN_GLSL : "",
-        k->fbfetch || k->sblend == 1 || k->sblend == 2 ?
+        (k->fbfetch & ~HLE_FB_ZEQ) || k->sblend == 1 || k->sblend == 2 ?
             "layout(input_attachment_index = 0, set = 2, binding = 0) "
             "uniform subpassInput uFb;\n" : "",
+        k->fbfetch & HLE_FB_ZEQ ? HLE_ZEQ_DECL_GLSL : "",
         /* two-sided lighting: the back colours the vertex stage writes (vsh.c) */
         !k->two_side ? "" : k->flat ? "layout(location = 7) flat in vec4 vBack0;\n"
                                       "layout(location = 8) flat in vec4 vBack1;\n"
@@ -592,6 +600,8 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
          * stage maps so: other shaders' text, and their cached SPIR-V, stay) */
         hilo1 ? "  if (m == 4u) { uvec4 i = uvec4(c * 255.0 + 0.5);\n"
                 "    return vec3(float(i.a << 8 | i.r), float(i.g << 8 | i.b), 65535.0) / 65535.0; }\n" : "",
+        /* the stages in YCbCr (psh.h HLE_PSH_YUV) */
+        HLE_PSH_YUV(k) & 0x10 ? HLE_YUV_GLSL : "",
         sfun,
         /* a texture of another kind than its stage's mode fetches (HLE_PSH_TKIND), as the NV2A
          * reads it (xemu's tests on a console): a 2D one under a cube mode at the direction's
@@ -867,6 +877,11 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
                 }
             }
         }
+        if ((HLE_PSH_YUV(k) >> s) & 1 && m != HLE_PST_NONE && m != HLE_PST_PASSTHRU &&
+            m != HLE_PST_CLIPPLANE && m != HLE_PST_DOTPRODUCT) {
+            /* a YUY2 / UYVY texel, held as RGB, back in YCbCr as fetched (psh.h HLE_PSH_YUV) */
+            put(&b, "  t%u.rgb = nvycc(t%u.rgb);\n", s, s);
+        }
         alpha_kill(&b, k, s, m);
         color_key(&b, k, s, m);
     }
@@ -878,6 +893,10 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
     }
     final_combiner(&b, k);
     put(&b, "  outc = clamp(outc, 0.0, 1.0);\n");
+    if (HLE_PSH_YUV(k) & 0x10) {
+        /* the output from YCbCr to RGB, clamped (psh.h HLE_PSH_YUV) */
+        put(&b, "  outc.rgb = clamp(nvrgb(outc.rgb), 0.0, 1.0);\n");
+    }
     if (k->alpha_test && k->alpha_func < 8) {
         /* bytes, as the NV2A's 8-bit alpha against its 8-bit reference: in
          * floats a constant alpha of 1 came out of the triangle's
@@ -887,6 +906,9 @@ size_t hle_psh_glsl(const HlePshKey *k, char *buf, size_t cap, unsigned *unsuppo
         put(&b, "  { float a = floor(outc.a * 255.0 + 0.5), r = floor(pc.alpha_ref * 255.0 + 0.5);\n"
                 "    if (!(%s)) discard; }\n",
             k_cmp[k->alpha_func]);
+    }
+    if (k->fbfetch & HLE_FB_ZEQ) {
+        put(&b, "%s", HLE_ZEQ_TEST_GLSL(k->fbfetch));
     }
     static const char *const k_dbg[17] = {
         "outc", "t0", "v0", "r0", "vec4(vec3(fogf), 1.0)", "v1", "t3", "vec4(vec3(r0.a), 1.0)",

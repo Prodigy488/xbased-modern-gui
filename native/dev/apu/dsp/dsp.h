@@ -40,6 +40,8 @@ DSPState *dsp_init(void *rw_opaque,
                    dsp_scratch_rw_func scratch_rw,
                    dsp_fifo_rw_func fifo_rw);
 void dsp_destroy(DSPState* dsp);
+/* the run ended: the settings read once a run, read again by the next */
+void dsp_end_run(void);
 void dsp_reset(DSPState* dsp);
 
 void dsp_run(DSPState* dsp, int cycles);

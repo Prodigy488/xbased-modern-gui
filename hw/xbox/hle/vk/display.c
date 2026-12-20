@@ -138,6 +138,62 @@ int hle_disp_init(uint32_t w, uint32_t h)
     return ok;
 }
 
+/* The run's end (render thread, its last frames submitted and done): the
+ * front picture stays on screen for the presenter, renamed swap 0 (the next
+ * run's swaps count from 1 again: no present of theirs finds it, and its
+ * first one lets it go), the other slots free. The images stay (made again
+ * only for another size: hle_disp_init). */
+void hle_disp_run_end(void)
+{
+    if (!hle_atomic_load_acquire(&g_disp.inited)) {
+        return;
+    }
+    hle_mutex_lock(&g_disp.lock);
+    for (int i = 0; i < HLE_DISP_SLOTS; i++) {
+        HleDispSlot *s = &g_disp.s[i];
+        if (s->state == SLOT_FRONT && s->written) {
+            s->swap_id = 0;
+            s->due_ns = 0;
+        } else {
+            s->state = SLOT_FREE;
+        }
+    }
+    g_disp.present_late = false;
+    g_disp.want = 0;
+    g_disp.want_due = 0;
+    memset(&g_disp.st, 0, sizeof(g_disp.st));
+    hle_cond_broadcast(&g_disp.cond);
+    hle_mutex_unlock(&g_disp.lock);
+}
+
+/* Black from now on (the app's, between runs: back to its own screens):
+ * every slot free and the generation new, which has the presenter let go
+ * of the picture it holds (hle_present_frame); the ramp back to identity. */
+void hle_disp_blank(void)
+{
+    if (!hle_atomic_load_acquire(&g_disp.inited)) {
+        return;
+    }
+    hle_mutex_lock(&g_disp.use);        /* (no present between its look and its submit) */
+    hle_mutex_lock(&g_disp.lock);
+    for (int i = 0; i < HLE_DISP_SLOTS; i++) {
+        HleDispSlot *s = &g_disp.s[i];
+        s->state = SLOT_FREE;
+        s->held = false;
+        s->written = false;
+        s->swap_id = 0;
+        s->due_ns = 0;
+    }
+    g_disp.gen++;
+    g_disp.present_late = false;
+    g_disp.want = 0;
+    g_disp.want_due = 0;
+    hle_cond_broadcast(&g_disp.cond);
+    hle_mutex_unlock(&g_disp.lock);
+    hle_mutex_unlock(&g_disp.use);
+    hle_disp_gamma_reset();
+}
+
 void hle_disp_use_begin(void)
 {
     hle_mutex_lock(&g_disp.use);
@@ -191,7 +247,7 @@ static void to_front(int i, uint32_t swap_id)
 
 int hle_disp_begin_write(uint32_t swap_id, uint64_t value)
 {
-    static unsigned s_none;
+    HLE_RUN_STATIC(unsigned, s_none, 0)
     hle_mutex_lock(&g_disp.lock);
     int pick = -1;
     bool any = false;
@@ -341,7 +397,7 @@ bool hle_disp_acquire(HleDispFrame *f)
     for (int i = 0; i < HLE_DISP_SLOTS; i++) {
         HleDispSlot *s = &g_disp.s[i];
         if (s->state == SLOT_FRONT && s->img && s->written) {
-            static uint32_t s_last_shown;
+            HLE_RUN_STATIC(uint32_t, s_last_shown, 0)
             if (s->swap_id != s_last_shown) {
                 s_last_shown = s->swap_id;
                 shown = s_last_shown;
@@ -403,6 +459,14 @@ void hle_disp_set_gamma(const uint8_t rgb[3][256], bool identity)
     g_gamma.identity = identity;
     hle_smp_wmb();
     hle_atomic_set(&g_gamma.seq, g_gamma.seq + 1);
+}
+
+/* No ramp (a run's start, the app's screens): the last run's gone. Not
+ * while a render thread's swap may set one (between runs). */
+void hle_disp_gamma_reset(void)
+{
+    static const uint8_t k_none[3][256];
+    hle_disp_set_gamma(k_none, true);
 }
 
 uint32_t hle_disp_gamma_seq(void)

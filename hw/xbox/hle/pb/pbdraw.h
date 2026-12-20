@@ -17,6 +17,8 @@
 /* The back end, at push-buffer mode's start; false if it can't run. */
 bool hle_pbd_start(void);
 void hle_pbd_stop(void);
+/* The run's end (after hle_pbd_stop, the GPU done with its work) */
+void hle_pbd_end(void);
 /* A Kelvin method (after the decoder's own handling). */
 void hle_pbd_method(uint32_t m, uint32_t v);
 /* n data words of one packet (method m, then +4 each unless noninc). */

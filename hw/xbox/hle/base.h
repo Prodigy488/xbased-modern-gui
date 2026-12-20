@@ -54,6 +54,31 @@
 #endif
 #define ROUND_UP(n, d) (((n) + (d) - 1) & -(0 ? (n) : (d)))
 
+/* The run the HLE serves, counted from 1 (hle.c): one more as each run ends
+ * (hle_run_next), the process going on to the next. What a function keeps
+ * in a static of its own belongs to the run: HLE_RUN_STATIC declares it so
+ * that its first use in a later run finds its first value again, as a fresh
+ * process had it. A statement in place of the declaration; two threads
+ * meeting it at a run's start both write the first value. */
+extern uint32_t g_hle_run;
+
+#define HLE_RUN_STATIC(type, name, init)                                                           \
+    static type name = init;                                                                       \
+    static uint32_t name##_run = 1;                                                                \
+    if (unlikely(name##_run != __atomic_load_n(&g_hle_run, __ATOMIC_RELAXED))) {                   \
+        name##_run = __atomic_load_n(&g_hle_run, __ATOMIC_RELAXED);                                \
+        name = (type)init;                                                                         \
+    }
+
+/* ... an array (dims: "[n]" or "[n][m]"), zeroed again */
+#define HLE_RUN_ARRAY(type, name, dims)                                                            \
+    static type name dims;                                                                         \
+    static uint32_t name##_run = 1;                                                                \
+    if (unlikely(name##_run != __atomic_load_n(&g_hle_run, __ATOMIC_RELAXED))) {                   \
+        name##_run = __atomic_load_n(&g_hle_run, __ATOMIC_RELAXED);                                \
+        memset(name, 0, sizeof(name));                                                             \
+    }
+
 /* Guest pages: 4 KiB (the Xbox's small pages). */
 #define HLE_PAGE_BITS 12
 #define HLE_PAGE_SIZE (1u << HLE_PAGE_BITS)

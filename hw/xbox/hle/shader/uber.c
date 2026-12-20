@@ -299,6 +299,7 @@ static const char k_vs_tail[] =
     "  vec2 ndc = scr * pc.vp + vec2(-1.0, 1.0);\n"
     "%s"
     "  gl_Position = vec4(ndc * w, (fl & %uu) != 0u ? 0.0 : zC, w);\n"
+    "%s"
     "  vW = w;\n"
     "}\n";
 
@@ -307,7 +308,8 @@ static const char k_vs_tail[] =
 static void vs_tail(Buf *b)
 {
     put(b, k_vs_tail, HLE_UBER_V_SPECOFF, HLE_SUBPIXEL_GLSL("scr") HLE_TEXEL_EDGE_GLSL("scr"),
-        HLE_ZNORM_GLSL("oPos.z", "zN") HLE_ZCLIP_GLSL("zN", "w", "zC"), HLE_UBER_V_WBUF | HLE_UBER_V_ZFREE);
+        HLE_ZNORM_GLSL("oPos.z", "zN") HLE_ZCLIP_GLSL("zN", "w", "zC"), HLE_UBER_V_WBUF | HLE_UBER_V_ZFREE,
+        g_hle_glsl_zw ? HLE_ZW_NUDGE_GLSL : "");
 }
 
 size_t hle_uber_vs_glsl(char *buf, size_t cap, unsigned set)
@@ -522,6 +524,7 @@ static const char k_fs_head[] =
     "%s"
     "layout(location = 0) out vec4 oColor;\n"
     HLE_DITHER_GLSL
+    HLE_YUV_GLSL
     "uint cw(uint i) { return u[i >> 2][i & 3u]; }\n"
     "vec4 col(uint c) { return unpackUnorm4x8(c).zyxw; }\n"
     HLE_NVPROJ_GLSL
@@ -645,8 +648,9 @@ static const char k_fs_head[] =
     "  float m = fmt == 1u ? 16777215.0 : fmt == 2u ? 65535.0 : fmt == 3u ? 511.9375 : 1.0;\n"
     "  float r = p3 ? clamp(pq.z, 0.0, m) : 0.0;\n"
     "  vec4 d = textureGather(sampler2D(uTex2D[nonuniformEXT(ti)], uSmp[nonuniformEXT(si)]), uv) * m;\n"
-    /* r at a 24 or 16-bit word's top: just under it (psh.c shadow_sample, #786) */
-    "  bool hi = (fmt == 1u || fmt == 2u) && r >= m;\n"
+    /* r at a 24 or 16-bit word's top, rounding only: just under it (psh.c
+     * shadow_sample, #786); past that, beyond the range: the top itself */
+    "  bool hi = (fmt == 1u || fmt == 2u) && r >= m && pq.z < m * 1.000003814697265625;\n"
     "  vec4 dd = hi ? d - m : d, rr = vec4(hi ? -0.5 : r);\n"
     "  vec4 q = vec4(fn == 1u ? lessThan(dd, rr) : fn == 2u ? equal(dd, rr) : fn == 3u ? lessThanEqual(dd, rr) :\n"
     "                fn == 4u ? greaterThan(dd, rr) : fn == 5u ? notEqual(dd, rr) : greaterThanEqual(dd, rr));\n"
@@ -868,6 +872,8 @@ static const char k_fs_main[] =
     "#endif\n"
     "    if (s == 0u) tR0 = tr; else if (s == 1u) tR1 = tr; else if (s == 2u) tR2 = tr; else tR3 = tr;\n"
     "    if (m != 0u && m != 4u && m != 5u && m != 17u) {\n"
+    /* a YUY2 / UYVY texel back in YCbCr (psh.h HLE_PSH_YUV) */
+    "      if (((cmp >> (20u + s)) & 1u) != 0u) t.rgb = nvycc(t.rgb);\n"
     "      if (((pf >> (12u + s)) & 1u) != 0u && t.a == 0.0) discard;\n"
     "      uint ko = (tm >> (20u + 2u * s)) & 3u;\n"
     "      if (ko != 0u && ckey(t, cw(47u + s), ((tm >> (28u + s)) & 1u) != 0u ? 0x00FFFFFFu : 0xFFFFFFFFu)) {\n"
@@ -925,6 +931,7 @@ static const char k_fs_main[] =
     "    outc = vec4(A * B + (1.0 - A) * C + D, Gf);\n"
     "  }\n"
     "  outc = clamp(outc, 0.0, 1.0);\n"
+    "  if (((cmp >> 24) & 1u) != 0u) outc.rgb = clamp(nvrgb(outc.rgb), 0.0, 1.0);\n"
     /* the alpha test (psh.c k_cmp) */
     "  if ((pf & 1u) != 0u) {\n"
     "    uint af = (pf >> 1) & 7u;\n"
@@ -999,7 +1006,7 @@ bool hle_uber_ps_ok(const HlePshKey *k)
 {
     /* psh.c's text past this subset: the target's pixel, signed blending, debug
      * views */
-    if (k->compare & ~0xFFFFFu) {
+    if (k->compare & ~0x1FFFFFFu) {     /* (bits 20-24: HLE_PSH_YUV, done here too) */
         return false;
     }
     /* (nor a cylinder wrap's coordinates: psh.c nvcyl, vk/draw.c cylwrap_text) */

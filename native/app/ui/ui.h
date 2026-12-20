@@ -80,8 +80,19 @@ void ui_rect(float x, float y, float w, float h, UiColor c);
 void ui_rect_grad(float x, float y, float w, float h, UiColor top, UiColor bottom);
 void ui_rect_hgrad(float x, float y, float w, float h, UiColor left, UiColor right);
 void ui_round(float x, float y, float w, float h, float r, UiColor c);
+/* The same, its colour from top at its top to bottom at its bottom. */
+void ui_round_grad(float x, float y, float w, float h, float r, UiColor top, UiColor bottom);
 void ui_round_outline(float x, float y, float w, float h, float r, float t, UiColor c);
+/* A button as the main menu's: a glassy capsule h tall (its ends round),
+ * its shadow under it, lit from above, a sheen on its top half; lit: the
+ * chosen one's bright green. a: its opacity. */
+void ui_capsule(float x, float y, float w, float h, bool lit, float a);
+/* Words on one, a shadow under them (as ui_text_fit). */
+void ui_capsule_text(float x, float y, const char *s, float size, int font, UiColor c, int align, float max_w);
 void ui_line(float x0, float y0, float x1, float y1, float t, UiColor c);
+/* A line through n points (xy: x, y pairs), t wide, its colour from c0 at
+ * the first to c1 at the last. */
+void ui_polyline(const float *xy, int n, float t, UiColor c0, UiColor c1);
 /* A soft radial glow (additive), radius r. */
 void ui_glow(float cx, float cy, float r, UiColor c);
 void ui_circle(float cx, float cy, float r, UiColor c);
@@ -90,6 +101,9 @@ void ui_ring(float cx, float cy, float rx, float ry, float rot, float t, UiColor
 void ui_image(UiTex *t, float x, float y, float w, float h, float alpha);
 UiTex *ui_texture_rgba(const uint8_t *rgba, int w, int h);
 UiTex *ui_texture_surface(SDL_Surface *s);
+/* The picture the window shows now, kept as a texture of its own (overlay
+ * only: a game's last frame under the next run's start); NULL: none. */
+UiTex *ui_texture_screen(void);
 void ui_texture_free(UiTex *t);
 void ui_texture_size(const UiTex *t, float *w, float *h);
 /* A texture over the whole window (the 4:3 area's sides too), its colour
@@ -116,7 +130,8 @@ void ui_layer_draw3d(UiTex *layer, float angle, float depth, float alpha);
 void ui_fx_shatter(UiTex *t, float k);
 void ui_fx_flash_in(UiTex *t, float k, UiColor from);
 
-/* The console's animated backdrop: a green fog and drifting light. */
+/* The console's animated backdrop: green smoke and rising specks of light
+ * on black. */
 void ui_backdrop(float intensity);
 /* The dashboard's orb (its centre and size). */
 void ui_orb(float cx, float cy, float r, float pulse);

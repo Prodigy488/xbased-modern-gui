@@ -15,6 +15,8 @@ uint32_t hle_draw_arena_alloc16(uint32_t len, uint8_t **ptr);
 /* A draw's arena space from its first block to its command (on), then (off)
  * that space tagged with the submission the draw went out in */
 void hle_draw_arena_hold(bool on);
+/* The run's end: no draw held */
+void hle_res_end(void);
 /* The texels of header words h5 (P8: palette pal, npal entries) defined as
  * object id's image (HLE_OP_TEX); id, or 0 if they can't be. *bytes: the
  * span of guest memory they came from. */

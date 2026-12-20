@@ -330,7 +330,7 @@ static int kelvin(uint32_t m, uint32_t v)
         return HLE_PB_GO;
     }
     if (m >= NV097_SET_FLIP_READ && m <= NV097_FLIP_STALL) {
-        static unsigned s_logged;
+        HLE_RUN_STATIC(unsigned, s_logged, 0)
         if (s_logged++ < 24) {
             hle_log("xbased-hle-pb", "flip method %04x = %u (read %u write %u modulo %u)", m, v,
                     surf_get(SURF_READ), surf_get(SURF_WRITE), surf_get(SURF_MODULO));
@@ -391,7 +391,7 @@ static int kelvin(uint32_t m, uint32_t v)
         if (g_pb.report_inst) {
             uint32_t pa = dma_base(g_pb.report_inst) + (v & 0x00FFFFFFu);
             uint8_t *p = hle_pa_ptr(pa, 16);
-            static unsigned s_logged;
+            HLE_RUN_STATIC(unsigned, s_logged, 0)
             if (s_logged++ < 8) {
                 /* the guest stamped its report pending (-1 at +0xc) before this */
                 hle_log("xbased-hle-pb", "GET_REPORT %08x: object %05x base %08x -> pa %08x [%08x %08x "
@@ -406,6 +406,9 @@ static int kelvin(uint32_t m, uint32_t v)
                 uint64_t ts = (uint64_t)hle_now_ns();
                 memcpy(p, &ts, 8);
                 hle_stl_le(p + 8, hle_pbd_novis() ? 0x100000u : 0);  /* debug: all passed */
+#if defined(__aarch64__)
+                hle_smp_wmb();      /* the status last (this host reorders stores) */
+#endif
                 hle_stl_le(p + 12, 0);
                 hle_host_mem_set_dirty(pa, 16);
                 hle_barrier_report_written(pa);
@@ -429,7 +432,7 @@ static int kelvin(uint32_t m, uint32_t v)
         }
         if (g_pb.sem_inst) {
             uint32_t pa = dma_base(g_pb.sem_inst) + g_pb.sem_offset;
-            static unsigned s_logged;
+            HLE_RUN_STATIC(unsigned, s_logged, 0)
             if (s_logged++ < 8) {
                 hle_log("xbased-hle-pb", "semaphore release %08x at pa %08x (object %05x: %08x %08x "
                         "%08x, offset %08x)", v, pa, g_pb.sem_inst, pramin(g_pb.sem_inst),
@@ -437,6 +440,9 @@ static int kelvin(uint32_t m, uint32_t v)
             }
             uint8_t *p = hle_pa_ptr(pa, 4);
             if (p) {
+#if defined(__aarch64__)
+                hle_smp_wmb();      /* what came before it, seen first */
+#endif
                 hle_stl_le(p, v);
                 hle_host_mem_set_dirty(pa, 4);
                 g_pb.sem_releases++;
@@ -461,8 +467,8 @@ static __attribute__((unused)) void pblog_poll(void)
         const char *e = getenv("XBASED_HLE_PBLOG");
         g_pblog = e ? atoi(e) : 0;
     }
-    static HleProp prop;
-    static unsigned polls;
+    HLE_RUN_STATIC(HleProp, prop, {0})
+    HLE_RUN_STATIC(unsigned, polls, 0)
     char v[NC_PROP_VALUE_MAX];
     if ((polls++ & 255) == 0 && hle_prop_new(&prop, "debug.xbased.pblog", v)) {
         g_pblog = atoi(v);
@@ -578,7 +584,7 @@ static void blit(const uint32_t *r)
      * stayed black. */
     const uint32_t trows = bpp && dp && (ox + w) * bpp > dp ? hle_pbd_target_rows(dbase, dp) : 0;
     if (trows) {
-        static unsigned s_logged;
+        HLE_RUN_STATIC(unsigned, s_logged, 0)
         if (s_logged++ < 8) {
             hle_log("xbased-hle-pb", "blit %ux%u at %u,%u into the %ux%u target at %08x: clipped to it "
                     "(first 8 logged)", w, h, ox, oy, dp / bpp, trows, dbase);
@@ -994,7 +1000,7 @@ static int count_method(void *opaque, unsigned subch, uint32_t m, uint32_t v)
         /* a software trap: D3D's ISR does the work (state its own way,
          * callbacks) from the trap registers and the clear values, then
          * clears the interrupt, and the decoder goes on */
-        static unsigned s_logged;
+        HLE_RUN_STATIC(unsigned, s_logged, 0)
         if (s_logged++ < 64 || (g_pb.traps & 65535) == 0) {
             hle_log("xbased-hle-pb", "trap %03x (packet of %u%s, word %u): arg %08x color %08x "
                     "(flip read %u write %u)", v, g_pb.p.count, g_pb.p.noninc ? " non-incrementing" : "",
@@ -1032,7 +1038,7 @@ static int count_method(void *opaque, unsigned subch, uint32_t m, uint32_t v)
         g_pb.obj_inst[subch] = inst;
         g_pb.obj_class[subch] = inst ? (uint8_t)pramin(inst) : 0;
         g_pb.binds++;
-        static uint32_t s_seen[8];                  /* each class logged once */
+        HLE_RUN_ARRAY(uint32_t, s_seen, [8]) /* each class logged once */
         const uint8_t cls = g_pb.obj_class[subch];
         if (!(s_seen[cls >> 5] & (1u << (cls & 31)))) {
             s_seen[cls >> 5] |= 1u << (cls & 31);
@@ -1171,7 +1177,7 @@ static void pace_flip(void)
      * vblank of its own, a little before the grid's, loses no time) */
     if (g_pb.pace_slot - now > every / 8) {
         g_pb.pace_until = g_pb.pace_slot;
-        static int64_t s_logged;
+        HLE_RUN_STATIC(int64_t, s_logged, 0)
         if (s_logged != every) {
             s_logged = every;
             hle_log("xbased-hle-pb", "flips in a trap's handler (IMMEDIATE presents): at most %.1f a second",
@@ -1621,7 +1627,7 @@ static uint32_t scout_to(uint32_t put)
     }
     g_sc.at_trap = false;
     if (hle_pb_pusher_run(&g_sc.p, put, scout_fetch, NULL, &k_scout) == HLE_PB_ERR_LOOP) {
-        static unsigned logged;                 /* it syncs again at the next PUT */
+        HLE_RUN_STATIC(unsigned, logged, 0) /* it syncs again at the next PUT */
         if (logged++ < 8) {
             hle_log("xbased-hle-pb", "report scout: lost the stream at GET %08x (PUT %08x, %s)",
                     g_sc.p.error_get, put, g_sc.p.error_word ? "branches only" : "over its budget");
@@ -2383,16 +2389,17 @@ void hle_pb_diag(void)
         hle_host_gpu_trace_dump("flip stall over 100 ms", g_pb.flip_mark);
     }
     {   /* debug: a new value of debug.xbased.pbtrace dumps the last GPU events */
-        static HleProp prop;
+        HLE_RUN_STATIC(HleProp, prop, {0})
         char v[NC_PROP_VALUE_MAX];
         if (hle_prop_new(&prop, "debug.xbased.pbtrace", v)) {
             uint32_t now = hle_host_gpu_trace_mark();
             hle_host_gpu_trace_dump("on demand", now > 2000 ? now - 2000 + 150 : 0);
         }
     }
-    static uint32_t prev[8][PB_METHODS];
-    static uint64_t prev_words, prev_heads;
-    static uint32_t prev_kicks;
+    HLE_RUN_ARRAY(uint32_t, prev, [8][PB_METHODS])
+    HLE_RUN_STATIC(uint64_t, prev_words, 0)
+    HLE_RUN_STATIC(uint64_t, prev_heads, 0)
+    HLE_RUN_STATIC(uint32_t, prev_kicks, 0)
     struct { uint32_t n; uint16_t sm; } top[12] = { { 0 } };
     uint64_t total = 0;
     for (unsigned s = 0; s < 8; s++) {
@@ -2501,7 +2508,7 @@ void hle_pb_diag(void)
     prev_kicks = kicks;
     prev_words = words;
     prev_heads = heads;
-    static uint64_t prev_cu;
+    HLE_RUN_STATIC(uint64_t, prev_cu, 0)
     const uint64_t cu = __atomic_load_n(&g_cu.waits, __ATOMIC_RELAXED);
     if (cu != prev_cu) {
         prev_cu = cu;
@@ -2513,7 +2520,7 @@ void hle_pb_diag(void)
                 (unsigned long long)g_cu.gave_up[3], (unsigned long long)g_cu.timeouts,
                 (double)g_cu.ns / 1e6);
     }
-    static uint64_t prev_coh;
+    HLE_RUN_STATIC(uint64_t, prev_coh, 0)
     uint64_t lands, copies, cwaits, nbr, hot;
     hle_pbd_coh_counts(&lands, &copies, &cwaits);
     hle_barrier_guard_stats(&nbr, &hot);
@@ -2524,7 +2531,7 @@ void hle_pb_diag(void)
                 (unsigned long long)lands, (unsigned long long)copies, (unsigned long long)cwaits,
                 (unsigned long long)nbr, (unsigned long long)hot);
     }
-    static uint64_t prev_rw;
+    HLE_RUN_STATIC(uint64_t, prev_rw, 0)
     uint64_t rw, rns, rto, rheld;
     hle_barrier_report_stats(&rw, &rns, &rto, &rheld);
     if (rw != prev_rw) {
@@ -2535,4 +2542,31 @@ void hle_pb_diag(void)
         prev_rw = rw;
     }
     hle_back_draw_diag();               /* the back end's state recorded per draw (xbased-hle-emit) */
+}
+
+/* The run's end (nc_hle_end, the decoder joined by hle_pb_stop): the mode's
+ * state as a fresh process had it; the title's pacing (hle_pb_title) is
+ * told again by the next run's boot. */
+void hle_pb_end(void)
+{
+    memset(&g_pb, 0, sizeof(g_pb));     /* (its semaphores destroyed by hle_pb_stop) */
+    memset(&g_cu, 0, sizeof(g_cu));
+    g_fl_flips = 0;
+    g_trap_flip_ns = 0;
+    g_sc_gate = g_sc_on = false;
+    g_disp_mode = 0;
+    g_disp_modes = 0;
+    g_flip_stalls = 0;
+    g_flip_wait_cb = NULL;
+    g_pblog = -1;
+    g_bnd_req = 0;
+    memset(&g_trel, 0, sizeof(g_trel));
+    g_run_put = 0;
+    g_nb_hint = -1;
+    memset(&g_sc, 0, sizeof(g_sc));
+    memset(&g_fl, 0, sizeof(g_fl));
+    g_fl_flip_ns = g_fl_every_ns = g_fl_end_ns = g_fl_work_ns = 0;
+    g_fl_lag = 0;
+    memset(&g_flc, 0, sizeof(g_flc));
+    memset(&g_park, 0, sizeof(g_park));
 }

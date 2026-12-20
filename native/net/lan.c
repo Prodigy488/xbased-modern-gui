@@ -56,6 +56,8 @@ static struct {
     Station st[MACS];
     time_t hello;                       /* the last hello sent */
     uint64_t flooded, unicast, dropped_own;
+    unsigned send_logged;               /* sends that failed, logged (the first few) */
+    uint32_t twin_self, twin_told;      /* twin(): our broadcasts' source; the one logged */
 } g_lan = { .fd = -1 };
 
 static bool lan_init(void)
@@ -148,8 +150,7 @@ static void send_to(const struct sockaddr_in *to, const uint8_t *frame, size_t l
 {
     if (sendto(g_lan.fd, (const void *)frame, len, 0, (const struct sockaddr *)to, sizeof(*to)) < 0 &&
         nc_net_errno() != EAGAIN) {
-        static unsigned s_logged;
-        if (s_logged++ < 8) {
+        if (g_lan.send_logged++ < 8) {
             nc_log("xbased-native-net", "lan: send: %s", strerror(nc_net_errno()));
         }
     }
@@ -325,15 +326,14 @@ static bool local_address(const struct sockaddr_in *a)
  * EEPROM (a hard disk's copy restored on two), which neither hears. */
 static void twin(const struct sockaddr_in *from)
 {
-    static uint32_t s_self, s_told;     /* our broadcasts' source; the one logged */
-    if (from->sin_addr.s_addr == s_self || from->sin_addr.s_addr == s_told) {
+    if (from->sin_addr.s_addr == g_lan.twin_self || from->sin_addr.s_addr == g_lan.twin_told) {
         return;
     }
     if (local_address(from)) {
-        s_self = from->sin_addr.s_addr;
+        g_lan.twin_self = from->sin_addr.s_addr;
         return;
     }
-    s_told = from->sin_addr.s_addr;
+    g_lan.twin_told = from->sin_addr.s_addr;
     char a[INET_ADDRSTRLEN];
     inet_ntop(AF_INET, &from->sin_addr, a, sizeof(a));
     nc_log("xbased-native-net", "lan: the console at %s has this one's MAC (its EEPROM a copy of this one's): "
@@ -371,10 +371,20 @@ static void lan_poll(struct pollfd *fds, int n)
     }
 }
 
+static void lan_end(void)
+{
+    if (g_lan.fd >= 0) {
+        nc_net_close(g_lan.fd);
+    }
+    memset(&g_lan, 0, sizeof(g_lan));
+    g_lan.fd = -1;
+}
+
 const NcNetBackend nc_net_lan = {
     .name = "lan",
     .init = lan_init,
     .input = lan_input,
     .fill = lan_fill,
     .poll = lan_poll,
+    .end = lan_end,
 };

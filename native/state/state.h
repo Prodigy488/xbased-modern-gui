@@ -185,6 +185,11 @@ void nc_state_fail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 /* Field-level logs (NC_STATE_TRACE=1). */
 bool nc_state_trace(void);
 
+/* nc_state_end's parts: a load's reason and the trace switch (state.c, read
+ * again by the next run), the blob store's index (cache.c). */
+void nc_state_reset(void);
+void nc_cache_end(void);
+
 #ifdef __cplusplus
 }
 #endif

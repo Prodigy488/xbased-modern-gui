@@ -46,6 +46,11 @@ void hle_disp_present_late(bool on);
  * and submitted its last read of: the render thread may write it again (the
  * one queue puts the write after the read). */
 void hle_disp_release(int slot);
+/* Render thread, the run's end (nc_hle_end): the front picture kept on
+ * screen as swap 0, the other slots free. */
+void hle_disp_run_end(void);
+/* Between runs (the app's thread): no picture, black from the next refresh. */
+void hle_disp_blank(void);
 
 typedef struct HleDispStats {
     uint64_t written, presented, dropped, write_waits;
@@ -65,6 +70,8 @@ void hle_disp_set_gamma(const uint8_t rgb[3][256], bool identity);
 bool hle_disp_gamma(uint8_t rgb[3][256], bool *identity, uint32_t *gen);
 /* The ramp's sequence number now (what *gen becomes): a look, no copy. */
 uint32_t hle_disp_gamma_seq(void);
+/* Identity again (between runs) */
+void hle_disp_gamma_reset(void);
 /* The front frame's generation and swap id, without taking it (the
  * presenter's look for a new frame); false: none. */
 bool hle_disp_front(uint32_t *gen, uint32_t *swap_id);

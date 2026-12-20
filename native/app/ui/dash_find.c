@@ -438,6 +438,9 @@ static void edit(bool on)
     F.editing = on;
     D.typing = on;
     if (on) {
+#ifdef __ANDROID__
+        dash_phone_keyboard(true);  /* (a finger's: the phone's keyboard) */
+#endif
         SDL_StartTextInput(SDL_GetKeyboardFocus());
     } else {
         SDL_StopTextInput(SDL_GetKeyboardFocus());

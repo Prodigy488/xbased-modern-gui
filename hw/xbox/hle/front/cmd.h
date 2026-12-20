@@ -32,6 +32,7 @@ enum HleOp {
     HLE_OP_ZREAD = 23,          /* HleCmdZRead: a depth-stencil surface read as colour */
     HLE_OP_UPLOAD = 25,         /* HleCmdUpload: guest-memory texels into a surface */
     HLE_OP_ZWRITE = 26,         /* HleCmdZWrite: a colour surface's words as depth */
+    HLE_OP_RUN_END = 27,        /* HleCmdRunEnd: the run's end (vk/back.c hle_back_run_stop / _end) */
 };
 
 /* Colour surface dst gets depth-stencil surface src (same size) as the
@@ -231,6 +232,16 @@ typedef struct HleCmdSwap {
 typedef struct HleCmdFence {
     uint64_t value;
 } HleCmdFence;
+
+/* The run's end, sent by the app's thread once the decoder is gone: stage 0
+ * (nc_hle_stop) submits what is recorded with value and waits for the GPU
+ * and its landings; stage 1 (nc_hle_end) lets go of the run's objects. The
+ * render thread posts done when it is through. */
+typedef struct HleCmdRunEnd {
+    uint64_t value;
+    uint32_t stage;
+    uint32_t pad;
+} HleCmdRunEnd;
 
 typedef struct HleCmdReadback {
     uint64_t value;                 /* 0: no submission of its own */

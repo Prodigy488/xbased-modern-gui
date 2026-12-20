@@ -36,6 +36,7 @@ static __attribute__((format(printf, 2, 3))) void put(Buf *b, const char *fmt, .
 }
 
 bool g_hle_push_ssbo;                   /* ff.h */
+bool g_hle_glsl_zw;                     /* ff.h */
 bool g_hle_glsl_zclamp;                 /* ff.h */
 bool g_hle_glsl_fixed;                  /* ff.h */
 
@@ -328,6 +329,9 @@ size_t hle_ff_vs_glsl(const HleFfVsKey *k, char *buf, size_t cap)
     if (k->zclamp && g_hle_glsl_zclamp) {
         put(&b, HLE_ZCLAMP_GLSL);
     }
+    if (g_hle_glsl_zw) {
+        put(&b, HLE_ZW_NUDGE_GLSL);
+    }
     put(&b, "%s}\n", k->wbuf ? "  vW = gl_Position.w;\n" : "");
     return b.overflow ? 0 : b.len;
 }
@@ -505,9 +509,12 @@ size_t hle_ff_ps_glsl(const HleFfPsKey *k, char *buf, size_t cap)
         put(&b, HLE_WBUF_IN_GLSL);
     }
     put(&b, "layout(location = 0) out vec4 oColor;\n" HLE_NVPROJ_GLSL HLE_NEAREST_DIR_GLSL "%s", k->two_d ? HLE_UNSNAP_GLSL : "");
-    if (k->sblend == 1 || k->sblend == 2 || k->fbfetch) {
+    if (k->sblend == 1 || k->sblend == 2 || (k->fbfetch & ~HLE_FB_ZEQ)) {
         put(&b, "layout(input_attachment_index = 0, set = 2, binding = 0) "
                 "uniform subpassInput uFb;\n");
+    }
+    if (k->fbfetch & HLE_FB_ZEQ) {
+        put(&b, HLE_ZEQ_DECL_GLSL);
     }
     put(&b, "void main() {\n  vec4 cur = vDiffuse, tmp = vec4(0.0), r;\n");
     /* a 2D draw's coordinates where the vertices were, read at the console
@@ -603,6 +610,9 @@ size_t hle_ff_ps_glsl(const HleFfPsKey *k, char *buf, size_t cap)
         put(&b, "  { float a = floor(cur.a * 255.0 + 0.5), r = floor(pc.alpha_ref * 255.0 + 0.5);\n"
                 "    if (!(%s)) discard; }\n",
             k_cmp[k->alpha_func]);
+    }
+    if (k->fbfetch & HLE_FB_ZEQ) {
+        put(&b, "%s", HLE_ZEQ_TEST_GLSL(k->fbfetch));
     }
     put(&b, "  oColor = %s;\n", k->out_bgra ? "cur.bgra" : "cur");
     if (k->sblend >= 3) {

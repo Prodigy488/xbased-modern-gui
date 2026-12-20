@@ -30,14 +30,21 @@ void nc_state_fail(const char *fmt, ...)
     va_end(ap);
 }
 
+static int g_trace = -1;
+
 bool nc_state_trace(void)
 {
-    static int on = -1;
-    if (on < 0) {
+    if (g_trace < 0) {
         const char *e = getenv("NC_STATE_TRACE");
-        on = e && atoi(e) != 0;
+        g_trace = e && atoi(e) != 0;
     }
-    return on;
+    return g_trace;
+}
+
+void nc_state_reset(void)
+{
+    g_fail[0] = 0;
+    g_trace = -1;
 }
 
 /* ---- buffers -------------------------------------------------------------- */

@@ -18,6 +18,8 @@
  * model hands its push buffer to the HLE from now on). */
 void hle_pb_start(void);
 void hle_pb_stop(void);
+/* The run's end, after hle_pb_stop: every static of the mode reset */
+void hle_pb_end(void);
 bool hle_pb_active(void);
 /* The host: the guest wrote channel 0's DMA_PUT (any thread). */
 void hle_pb_kick(void);

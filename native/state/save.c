@@ -414,3 +414,23 @@ const char *nc_state_load(const char *path)
            (mono_ns() - t0) / 1e6, info.core_version, info.core_git, info.guest_ns / 1e9);
     return err;
 }
+
+void nc_state_end(void)
+{
+    if (g_img) {
+        nc_state_save_finish();
+    }
+    g_core = NULL;
+    g_path[0] = 0;
+    g_img_path[0] = 0;
+    pthread_mutex_lock(&g_req.mu);
+    g_req.pending = false;
+    g_req.taking = false;
+    g_req.done = false;
+    g_req.result = NULL;
+    g_req.path[0] = 0;
+    g_req.why[0] = 0;
+    pthread_mutex_unlock(&g_req.mu);
+    nc_cache_end();
+    nc_state_reset();
+}

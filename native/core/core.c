@@ -11,8 +11,13 @@ void (*nc_crash_hook)(void);
 #include "native/core/mmio.h"
 #include "native/core/mods.h"
 #include "native/core/xcheat.h"
+#include "hw/xbox/hle/prop.h"
 #include "native/net/net.h"
 #include "native/state/save.h"
+#include "native/core/cheats.h"
+#include "native/core/debugopts.h"
+#include "native/core/props.h"
+#include "native/core/nbd_image.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -62,6 +67,15 @@ void nc_core_set_loadstate(const char *path)
     snprintf(g_loadstate, sizeof(g_loadstate), "%s", path ? path : "");
 }
 static bool core_hook_query(void *opaque, uint32_t eip);
+
+/* Spin-waits wait for interrupts on the host (kernel/ke.c nc_ke_spin);
+ * debug.xbased.spinwait=0 leaves them spinning (A/B). */
+static bool spin_waits_on(void)
+{
+    char v[NC_PROP_VALUE_MAX] = "";
+    hle_prop_get("debug.xbased.spinwait", v);
+    return strcmp(v, "0") != 0;
+}
 static void core_code_page(void *opaque, uint32_t va);
 
 /* An XBE header's certificate: the title ID and version. */
@@ -226,6 +240,9 @@ bool nc_core_boot(NcCore *c, int disc_fd)
      * moved the pool's first range) */
     nc_kernel_pool_for(g_loadstate[0] ? nc_kern_state_kprocess(g_loadstate) : 0);
     if (!nc_vm_init(&c->vm, ram) || !nc_kernel_init(&c->kernel, &c->vm)) {
+        if (disc_fd >= 0) {
+            close(disc_fd);     /* (the disc's, taken: nothing else closes it) */
+        }
         return boot_failed(nc_vm_why ? nc_vm_why : "The emulated console couldn't be set up.");
     }
     if (g_relaunch) {
@@ -292,14 +309,12 @@ bool nc_core_boot(NcCore *c, int disc_fd)
         }
         nc_log("xbased-native", "savestate: booting %s for %s", xbe_path, g_loadstate);
     } else if (g_relaunch) {
-        char file[512];
-        nc_kernel_relaunch_file(file, sizeof(file));
-        FILE *fp = fopen(file, "rb");
-        if (fp) {
-            have_page = fread(page, 1, NC_LAUNCH_PAGE, fp) == NC_LAUNCH_PAGE;
-            nc_chihiro_set_test_run(have_page && fgetc(fp) == 1);   /* a Chihiro's test mode (ex.c) */
-            fclose(fp);
-            unlink(file);
+        /* the page the run before handed over (ex.c), taken: a boot after
+         * this one doesn't see it again */
+        bool test_run = false;
+        have_page = nc_kernel_relaunch_take(page, &test_run);
+        if (have_page) {
+            nc_chihiro_set_test_run(test_run);  /* a Chihiro's test mode (ex.c) */
         }
         if (have_page && nc_kernel_launch_xbe(page, xbe_path, sizeof(xbe_path))) {
             snprintf(c->kernel.image_path, sizeof(c->kernel.image_path), "%s", xbe_path);
@@ -379,6 +394,10 @@ bool nc_core_boot(NcCore *c, int disc_fd)
         .idt_limit = 0x7FF,
         .gdt_base = c->kernel.gdt_va,
         .gdt_limit = NC_GDT_LIMIT,
+        .spin_waits = spin_waits_on(),
+#if defined(__aarch64__)
+        .grp_win = nc_vm_grp_win(),
+#endif
     };
     c->cpu = nc_cpu_create(&cfg, c->kernel.kpcr_va);
     if (!c->cpu) {
@@ -661,6 +680,26 @@ bool nc_core_fault(NcCore *c, int sig, siginfo_t *info, void *ucontext)
         }
         return fault_report(c, pc, 0, "divide error");
     }
+#if defined(__aarch64__)
+    /* host pages larger than the guest's: a neighbour's protection's fault
+     * made by the host, or taken as that guest page's own (vm.c) */
+    siginfo_t grp_si;
+    uint32_t grp_at;
+    switch (nc_vm_grp_fault(&c->vm, info, ucontext, nc_hle_guest_stored, &grp_at)) {
+    case 1:
+        if (nc_vm_grp_win_at(nc_vm_guest_of(&c->vm, info->si_addr))) {
+            nc_cpu_grp_slow(c->cpu, pc);    /* (a page with a view: its block may take it) */
+        }
+        return true;
+    case 2:
+        grp_si = *info;
+        grp_si.si_addr = c->vm.base + grp_at;
+        info = &grp_si;
+        break;
+    default:
+        break;
+    }
+#endif
     {   /* NC_WATCHPA: a guest store to the watched RAM, with its EIP */
         const uint64_t gva = nc_vm_guest_of(&c->vm, info->si_addr);
         const uint32_t gpa = gva != UINT64_MAX ? nc_vm_phys(&c->vm, (uint32_t)gva) : UINT32_MAX;
@@ -755,4 +794,64 @@ bool nc_core_fault(NcCore *c, int sig, siginfo_t *info, void *ucontext)
     }
     nc_cpu_fault_resume(c->cpu, ucontext);
     return true;
+}
+
+void nc_core_stop(NcCore *c, const char *why)
+{
+    nc_kernel_stop_guest(&c->kernel, why);     /* (asked before the boot: at its first kernel entry) */
+    nc_disc_abort();    /* (a boot reading the whole disc into memory, a read on the network) */
+}
+
+const char *volatile nc_core_end_step;
+
+void nc_core_end(NcCore *c, bool relaunch)
+{
+    /* every thread that calls into the guest, the kernel or the devices
+     * stopped first, then each part reset as a new process has it */
+    nc_core_end_step = "the GPU's stop";
+    nc_hle_stop();
+    nc_core_end_step = "the devices' stop";
+    nc_dev_stop();
+    nc_core_end_step = "the kernel's stop";
+    nc_kernel_stop(&c->kernel);
+    nc_core_end_step = "the GPU's reset";
+    nc_hle_end();
+    nc_core_end_step = "the devices' reset";
+    nc_dev_end();
+    nc_core_end_step = "the kernel's reset";
+    nc_kernel_end(&c->kernel);
+    nc_core_end_step = "the core's reset";
+    if (!relaunch) {
+        nc_kernel_handoff_drop();
+    }
+    nc_core_fault_install(NULL);
+    nc_state_end();
+    nc_mods_end();
+    nc_xcheat_end();
+    nc_debug_reset();
+    nc_props_reset();
+    nc_cpu_destroy(c->cpu);
+    c->cpu = NULL;
+    nc_disc_close(&c->disc);
+    nc_disc_end();
+    free(g_code_va);
+    free(g_code_hits);
+    free(g_code_t0);
+    g_code_va = NULL;
+    g_code_hits = NULL;
+    g_code_t0 = NULL;
+    g_code_k = NULL;
+    memset(g_mfs, 0, sizeof(g_mfs));
+    __atomic_store_n(&g_nc_faults_dirty, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_nc_faults_mmio, 0, __ATOMIC_RELAXED);
+    nc_vm_end(&c->vm);  /* (last: nothing maps the guest's memory after it) */
+    g_boot = NULL;
+    g_loaded = false;
+    g_relaunch = false;
+    g_dashboard = false;
+    g_loadstate[0] = 0;
+    g_boot_xbe[0] = 0;
+    memset(c, 0, sizeof(*c));
+    c->disc.fd = -1;
+    nc_core_end_step = NULL;
 }

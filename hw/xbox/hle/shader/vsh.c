@@ -733,6 +733,9 @@ static void tail(Buf *bp, const HleVshKey *k, bool fogw, bool carry, bool points
     if (k->zclamp && g_hle_glsl_zclamp) {
         put(&b, HLE_ZCLAMP_GLSL);
     }
+    if (g_hle_glsl_zw) {
+        put(&b, HLE_ZW_NUDGE_GLSL);
+    }
     put(&b, "%s}\n", k->wbuf ? "  vW = w;\n" : "");
     *bp = b;
 }

@@ -216,8 +216,11 @@ static void test_gates(void)
     b.shadow = 0x41;                            /* a shadow buffer on stage 0 */
     b.compare |= HLE_PSH_TKIND_BIT(2);
     HT_CHECK(hle_uber_ps_ok(&b));
-    b.compare |= 1u << 20;                      /* past the base's bits */
+    b.compare |= 1u << 25;                      /* past the base's bits */
     HT_CHECK(!hle_uber_ps_ok(&b));
+    b = pk;
+    b.compare |= 1u << 24 | 1u << 20;           /* in YCbCr, stage 0's texture YUY2 (HLE_PSH_YUV) */
+    HT_CHECK(hle_uber_ps_ok(&b));
     b = pk;
     b.vol |= HLE_PSH_RECT;
     HT_CHECK(hle_uber_ps_ok(&b));

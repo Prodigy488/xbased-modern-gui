@@ -45,9 +45,13 @@ static struct {
     HleSem go;
     HleMutex wmu;                   /* one write at a time: the worker's, the app's at the end */
     bool started, busy, stop;       /* busy: a write in flight */
+    bool inited;                    /* (hle_pcache_init) */
+    bool on;                        /* the run's title reads and writes the disk caches */
 } g_pc;
 
+static void spv_packs_init(void);
 static void spv_packs_open(void);
+static void spv_title_pack_close(void);
 
 static uint64_t fnv64(const void *p, size_t n, uint64_t h)
 {
@@ -58,14 +62,33 @@ static uint64_t fnv64(const void *p, size_t n, uint64_t h)
     return h;
 }
 
+/* Once a process (the back end's start): the locks. The save worker, the
+ * SPIR-V of every title (legacy.pack) and its directory are the process's,
+ * kept on purpose from title to title. */
 void hle_pcache_init(void)
 {
+    if (g_pc.inited) {
+        return;
+    }
+    g_pc.inited = true;
+    hle_mutex_init(&g_pc.wmu);
+    spv_packs_init();
+}
+
+/* A run's title (hle_back_start, before its prebuild): its pipeline cache
+ * from disk (empty if none or rejected) and its SPIR-V pack. */
+void hle_pcache_title(void)
+{
+    hle_pcache_init();
     const char *base = hle_host_base_path();
     gchar *data = NULL;
     gsize len = 0;
-    if (!hle_pipe_nocache()) {      /* else neither read nor written (pipeasync.h) */
+    g_pc.on = !hle_pipe_nocache();
+    if (g_pc.on) {                  /* else neither read nor written (pipeasync.h) */
         /* SPIR-V 1.3 for a device below Vulkan 1.3 apart */
-        g_pc.dir = g_strdup_printf("%shle_spirv%s", base, g_hle_glsl_vk11 ? "-vk11" : "");
+        if (!g_pc.dir) {
+            g_pc.dir = g_strdup_printf("%shle_spirv%s", base, g_hle_glsl_vk11 ? "-vk11" : "");
+        }
         g_autofree char *pdir = g_strdup_printf("%shle_pipeline_cache", base);
         g_pc.blob = g_strdup_printf("%s/%08x.bin", pdir, g_hle.title.xbe.title_id);
         g_mkdir_with_parents(g_pc.dir, 0700);
@@ -80,7 +103,6 @@ void hle_pcache_init(void)
                     "title now", (long long)sb.st_size);
         }
     }
-    hle_mutex_init(&g_pc.wmu);
     VkPipelineCacheCreateInfo ci = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
         .initialDataSize = data ? len : 0, .pInitialData = data };
@@ -94,6 +116,26 @@ void hle_pcache_init(void)
     g_free(data);
     g_pc.last_save = g_get_monotonic_time();
     spv_packs_open();
+}
+
+/* The run's end (nc_hle_end: nothing builds pipelines or compiles shaders
+ * any more): what the title's cache holds written, after any write of the
+ * worker's, then the cache and the title's pack let go of. */
+void hle_pcache_title_end(void)
+{
+    while (hle_atomic_read(&g_pc.busy)) {
+        g_usleep(1000);                 /* (the worker's write of this title's blob) */
+    }
+    hle_pcache_save(true);
+    if (g_pc.cache) {
+        T.vkDestroyPipelineCache(g_hvk.dev, g_pc.cache, NULL);
+        g_pc.cache = VK_NULL_HANDLE;
+    }
+    g_free(g_pc.blob);
+    g_pc.blob = NULL;
+    g_pc.added = g_pc.saved = 0;
+    g_pc.spv_hits = g_pc.spv_misses = 0;
+    spv_title_pack_close();
 }
 
 VkPipelineCache hle_pcache_get(void)
@@ -403,17 +445,45 @@ static void spv_migrate(const char *dir)
     }
 }
 
-static void spv_packs_open(void)
+static void pack_close(Pack *p)
+{
+    if (p->f) {
+        fclose(p->f);
+    }
+    g_free(p->data);
+    g_free(p->keys);
+    g_free(p->offs);
+    g_free(p->path);
+    memset(p, 0, sizeof(*p));
+}
+
+static void spv_packs_init(void)
 {
     hle_mutex_init(&g_pack_mx);
-    if (!g_pc.dir) {
+}
+
+static void spv_title_pack_close(void)
+{
+    hle_mutex_lock(&g_pack_mx);
+    pack_close(&g_title_pack);
+    g_pc.on = false;
+    hle_mutex_unlock(&g_pack_mx);
+}
+
+static void spv_packs_open(void)
+{
+    if (!g_pc.on || !g_pc.dir) {
         return;
     }
-    g_autofree char *legacy = g_strdup_printf("%s/legacy.pack", g_pc.dir);
     g_autofree char *title = g_strdup_printf("%s/%08x.pack", g_pc.dir, g_hle.title.xbe.title_id);
-    pack_open(&g_legacy_pack, legacy);
-    spv_migrate(g_pc.dir);
+    hle_mutex_lock(&g_pack_mx);
+    if (!g_legacy_pack.path) {      /* (every title's: once a process) */
+        g_autofree char *legacy = g_strdup_printf("%s/legacy.pack", g_pc.dir);
+        pack_open(&g_legacy_pack, legacy);
+        spv_migrate(g_pc.dir);
+    }
     pack_open(&g_title_pack, title);
+    hle_mutex_unlock(&g_pack_mx);
     hle_log("xbased-hle-pipe", "spirv packs: %s %zu shaders, legacy %zu", title, g_title_pack.n,
             g_legacy_pack.n);
 }
@@ -430,7 +500,7 @@ static uint32_t *spv_read(HleShaderStage stage, const char *src, size_t *nwords,
     uint32_t *spv = NULL;
     hle_mutex_lock(&g_pack_mx);
     const Pack *packs[2] = { &g_title_pack, &g_legacy_pack };
-    for (unsigned i = 0; i < 2 && !spv; i++) {
+    for (unsigned i = 0; i < 2 && !spv && g_pc.on; i++) {
         const PackRec *r = pack_find(packs[i], key);
         if (r && r->src_len == len && r->check == check) {   /* else a collision: a miss */
             spv = g_malloc(4ull * r->nwords);

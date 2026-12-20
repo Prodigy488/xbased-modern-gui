@@ -16,6 +16,22 @@ typedef struct {
 } CfgDoc;
 
 static const CfgDoc k_docs[] = {
+    /* the debug options (native/core/debugopts.h, #794): only in the files */
+    {"debug.nocache", "Debug: 1 builds every shader and pipeline again instead of using the saved ones"},
+    {"debug.interpreters", "Debug: the shader interpreters, 0 off, 1 only while a draw's own shader is built, 2 for "
+                           "every draw they can take"},
+    {"debug.asyncbuild", "Debug: 0 builds each pipeline before its draw instead of in the background"},
+    {"debug.caps", "Debug: GPU features taken as missing, each with a minus, like -bc,-eds2 (bc 4444 d24s8 v3 vids "
+                   "eds1 eds2 push pushdesc bindless cbc dclamp dynrender sync2 fbfetch fbloop vk13)"},
+    {"debug.quirks", "Debug: driver workarounds on with a plus or off with a minus, like -present_cpu_wait,+no_gpl "
+                     "(no_gpl vb_align present_cpu_wait state_after_pipeline vi_after_pipeline eq_depth_step "
+                     "lrz_clear blend_const_reset no_push_desc ds_same_load z_eq_w fresh_clear swap_w32 "
+                     "no_timestamps no_wbuf no_sem_wait, all for every one)"},
+    {"debug.gpu", "Debug: the graphics card by its number (0, 1...), as the log's \"vk: GPU\" lines list them"},
+    {"debug.gamma", "Debug: 0 leaves out the game's own gamma ramp"},
+    {"debug.visible", "Debug: 1 makes every visibility test pass"},
+    {"debug.dsprec", "Debug: 0 runs the audio DSP on its interpreter instead of the recompiler"},
+    {"debug.audiostats", "Debug: 1 writes the audio's stats to the log"},
     /* display */
     {"fullscreen", "Fullscreen: 1 plays games full screen, 0 in a window"},
     {"fsrate", "Full screen refresh: desktop keeps the display's mode, 60 switches to its highest multiple of 60 Hz"},
@@ -45,7 +61,7 @@ static const CfgDoc k_docs[] = {
                 "sync (waited for)"},
     {"prebuild", "Build cached shaders first: 1 builds the game's known shaders before it starts, 0 when it needs "
                  "them"},
-    {"shaders.reset", "Mark of the settings' shader migrations, leave it as it is"},
+    {"shaders.reset", "Mark of the settings' one-time migrations, leave it as it is"},
     /* audio */
     {"audio", "Audio output: stereo, or 5.1 for Dolby Digital games"},
     {"volume", "Volume: percent, 0 to 200"},
@@ -53,8 +69,8 @@ static const CfgDoc k_docs[] = {
     {"mutebg", "Mute in background: 1 silences the game while its window isn't in front, 0 doesn't"},
     {"soundtracks", "Custom soundtracks: a folder of music the games get as the console's soundtracks (empty: off)"},
     /* controls */
-    {"pad.p#", "Player's controller (pad.p1 player 1): auto, keyboard, padN (the Nth controller), wheelN, or none "
-               "(no controller at all)"},
+    {"pad.p#", "Player's controller (pad.p1 player 1): auto, keyboard, padN (the Nth controller), wheelN, touch "
+               "(Android's touch screen controller), or none (no controller at all)"},
     {"kind.p#", "What the console sees in this player's port: pad, wheel, sbc (Steel Battalion) or gun (no line: "
                 "the controller's own)"},
     {"map.custom", "1: this game has its own controls (the map., mode., whl., sbc., gun. and wheel. lines here)"},
@@ -67,10 +83,12 @@ static const CfgDoc k_docs[] = {
                 "one, hN and u/r/d/l a hat, - none"},
     {"sbc.p#.*", "Steel Battalion controller input from a controller or keys: <key>|<controller part>"},
     {"gun.p#.*", "Light gun input from a controller or keys: <key>|<controller part>"},
-    {"stick.*deadzone", "Stick dead zone (l left, r right): percent a stick moves before the game notices, 0 to 50"},
+    {"stick.*deadzone", "Stick dead zone (l left, r right): percent a stick moves before the game notices, 0 to 50 "
+                        "(5 by default)"},
     {"stick.*antidz", "Stick anti dead zone: percent a stick gives as soon as it's out of its dead zone, 0 to 50"},
     {"stick.*range", "Stick range: percent, 50 to 150"},
-    {"stick.*shape", "Stick shape: square like the original controller, or round"},
+    {"stick.*shape", "Stick shape: round (the default, the stick's own circle) or square (full on both axes on a "
+                     "diagonal)"},
     {"stick.*curve", "Response curve: linear, relaxed, aggressive, strong or custom (the cp1 to cp4 lines)"},
     {"stick.*cp#", "Custom response curve: percent out at 20, 40, 60 and 80% of the travel (cp1 to cp4)"},
     {"stick.*invert", "Invert stick: off, y, x or xy"},
@@ -81,6 +99,18 @@ static const CfgDoc k_docs[] = {
     {"pad.dcpause", "Pause when a controller disconnects: 1 opens the menu until Resume, 0 doesn't"},
     {"pad.bgignore", "Ignore controllers in background: 1 the game doesn't take them while its window isn't in front"},
     {"pad.face", "Face buttons: xbox, or nintendo (A and B, X and Y swapped)"},
+#ifdef __ANDROID__
+    {"touch", "Touch controller: auto (in the games and the menus), game (the games only), menus (the menus only) or off; "
+              "it goes away while a controller is connected, unless a player is set to it (pad.p1=touch)"},
+    {"gpu.driver", "GPU driver: system (the phone's own) or the folder of one installed from Settings, "
+                   "Graphics (Adreno GPUs only; xbased.ini only, read as xbased starts; the phone's own when it "
+                   "can't start)"},
+    {"touch.opacity", "Touch controller opacity: percent 10 to 100"},
+    {"touch.vibrate", "Vibrate the phone with the game's rumble while the touch controller plays: 1 or 0"},
+    {"android.refresh", "Screen refresh rate: auto (the fastest multiple of 60 Hz) or system (as the phone sets it), from the next start"},
+    {"android.sustained", "Steady performance: 1 keeps the clocks the phone can hold for long (where it offers it), from the next start"},
+    {"touch.layout", "Touch controller layout: the editor's moves and sizes, name:x,y,size;... (Reset in the editor clears it)"},
+#endif
     {"mouse.stick", "Player 1's mouse moves a stick: off, right or left"},
     {"mouse.sens", "Mouse sensitivity: percent, 10 to 400"},
     {"gun.sight", "Light gun sight: on, stick (only guns aimed with a stick) or off"},

@@ -206,3 +206,15 @@ int nc_prop_get(const char *name, char *value)
     snprintf(value, NC_PROP_VALUE_MAX, "%s", e);
     return (int)strlen(value);
 }
+
+void nc_props_reset(void)
+{
+    pthread_mutex_lock(&g_lock);
+    memset(g_set, 0, sizeof(g_set));
+    free(g_text);
+    g_text = NULL;
+    g_len = 0;
+    g_stamp = 0;
+    g_checked_ms = 0;
+    pthread_mutex_unlock(&g_lock);
+}

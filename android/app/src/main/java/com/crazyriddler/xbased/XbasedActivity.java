@@ -1,0 +1,360 @@
+package com.crazyriddler.xbased;
+
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.media.AudioAttributes;
+import android.net.wifi.WifiManager;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.PowerManager;
+import android.os.VibrationAttributes;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.os.VibratorManager;
+import android.view.Display;
+import android.view.Window;
+import android.view.WindowManager;
+
+import org.libsdl.app.SDLActivity;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
+/** xbased: SDL's activity running libmain.so's main (win_main.c): the
+ *  dashboard and every game in this one process (compat/android/android_app.c:
+ *  exitApp). */
+public class XbasedActivity extends SDLActivity {
+    /** a game's system link: the Wi-Fi lets broadcasts and multicasts in */
+    private WifiManager.MulticastLock multicast;
+
+    @Override
+    protected void onCreate(Bundle saved) {
+        XbasedPaths.dataDir(this).mkdirs();     /* (main asks for it: xbasedDataDir) */
+        /* started straight from Recents after an update: XbasedSetup's copy
+         * here (the new version's mods and cheats) */
+        XbasedSetup.copyAssets(this);
+        /* the display's mode before SDL's surface reads its rate */
+        displayPrefs();
+        super.onCreate(saved);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        try {
+            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+            multicast = wm.createMulticastLock("xbased");
+            multicast.setReferenceCounted(false);
+            multicast.acquire();
+        } catch (RuntimeException e) {
+            multicast = null;
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (multicast != null && multicast.isHeld()) {
+            multicast.release();
+        }
+        super.onDestroy();
+    }
+
+    /** Before SDL reads the display (its refresh, for the frames' pace): the
+     *  settings android.refresh (auto: the screen's fastest mode that is a
+     *  whole multiple of 60 Hz, at its size; system: as the phone sets it)
+     *  and android.sustained (1: the clocks kept to what the phone holds for
+     *  long, the throttling's drops left out). xbased.ini's, as this start
+     *  found it: a change counts from the next. */
+    private void displayPrefs() {
+        final Window w = getWindow();
+        try {
+            final PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            if (pm != null && pm.isSustainedPerformanceModeSupported()) {
+                w.setSustainedPerformanceMode("1".equals(XbasedPaths.setting(this, "android.sustained", "0")));
+            }
+            if ("system".equals(XbasedPaths.setting(this, "android.refresh", "auto"))) {
+                return;
+            }
+            final Display d = getWindowManager().getDefaultDisplay();
+            final Display.Mode cur = d.getMode();
+            int pick = 0;
+            float best = 0;
+            for (Display.Mode m : d.getSupportedModes()) {
+                if (m.getPhysicalWidth() != cur.getPhysicalWidth() || m.getPhysicalHeight() != cur.getPhysicalHeight()) {
+                    continue;
+                }
+                final float hz = m.getRefreshRate();
+                final int k = Math.round(hz / 60f);
+                if (k >= 1 && Math.abs(hz - 60f * k) <= 0.6f * k && hz > best) {
+                    best = hz;
+                    pick = m.getModeId();
+                }
+            }
+            final WindowManager.LayoutParams lp = w.getAttributes();
+            if (pick != 0 && lp.preferredDisplayModeId != pick) {
+                lp.preferredDisplayModeId = pick;
+                w.setAttributes(lp);
+            }
+        } catch (RuntimeException e) {
+            /* (as the phone has it) */
+        }
+    }
+
+    /** native (win_main.c): the display's modes and the one in use, for the log */
+    public String displayModes() {
+        try {
+            final Display d = getWindowManager().getDefaultDisplay();
+            final StringBuilder s = new StringBuilder();
+            s.append(String.format(java.util.Locale.ROOT, "%dx%d %.2f Hz of", d.getMode().getPhysicalWidth(),
+                    d.getMode().getPhysicalHeight(), d.getMode().getRefreshRate()));
+            for (Display.Mode m : d.getSupportedModes()) {
+                s.append(String.format(java.util.Locale.ROOT, " %dx%d@%.2f", m.getPhysicalWidth(),
+                        m.getPhysicalHeight(), m.getRefreshRate()));
+            }
+            final PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            s.append(pm != null && pm.isSustainedPerformanceModeSupported() ? "; sustained mode there" : "; no sustained mode");
+            return s.toString();
+        } catch (RuntimeException e) {
+            return "";
+        }
+    }
+
+    private Vibrator mVibrator;
+
+    /** native (touch.c): the phone shaken at strength 1..255 for ms (0: stopped),
+     *  as a game's (the media's vibration setting, not the touch feedback's) */
+    public boolean rumble(int strength, int ms) {
+        try {
+            if (mVibrator == null) {
+                final Vibrator v = Build.VERSION.SDK_INT >= 31
+                        ? ((VibratorManager) getSystemService(VIBRATOR_MANAGER_SERVICE)).getDefaultVibrator()
+                        : (Vibrator) getSystemService(VIBRATOR_SERVICE);
+                if (v == null || !v.hasVibrator()) {
+                    return false;
+                }
+                mVibrator = v;
+            }
+            if (strength <= 0) {
+                mVibrator.cancel();
+                return true;
+            }
+            final VibrationEffect e = VibrationEffect.createOneShot(Math.max(1, ms),
+                    mVibrator.hasAmplitudeControl() ? Math.min(255, strength) : VibrationEffect.DEFAULT_AMPLITUDE);
+            if (Build.VERSION.SDK_INT >= 33) {
+                mVibrator.vibrate(e, VibrationAttributes.createForUsage(VibrationAttributes.USAGE_MEDIA));
+            } else {
+                mVibrator.vibrate(e, new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_GAME).build());
+            }
+            return true;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    /** native (update.c): the folder whose files other apps may be handed, a separator at its end */
+    public String xbasedSharedDir() {
+        return XbasedFiles.sharedDir(this).getAbsolutePath() + "/";
+    }
+
+    /** native (config.c cfg_fetch): url's body into the file to; an HTTP 2xx
+     *  answer within maxSeconds, redirects followed. accept: a header, or null */
+    public boolean xbasedFetch(String url, String to, String accept, int maxSeconds) {
+        final long deadline = System.currentTimeMillis() + Math.max(1, maxSeconds) * 1000L;
+        final File out = new File(to);
+        HttpURLConnection c = null;
+        try {
+            URL u = new URL(url);
+            for (int hop = 0; hop < 8; hop++) {
+                final int left = (int) Math.max(1000, deadline - System.currentTimeMillis());
+                c = (HttpURLConnection) u.openConnection();
+                c.setInstanceFollowRedirects(false);
+                c.setConnectTimeout(Math.min(left, 15000));
+                c.setReadTimeout(Math.min(left, 30000));
+                c.setRequestProperty("User-Agent", "xbased");
+                if (accept != null) {
+                    c.setRequestProperty("Accept", accept);
+                }
+                final int code = c.getResponseCode();
+                if (code >= 300 && code < 400) {
+                    final String to2 = c.getHeaderField("Location");
+                    c.disconnect();
+                    c = null;
+                    if (to2 == null) {
+                        return false;
+                    }
+                    u = new URL(u, to2);
+                    continue;
+                }
+                if (code < 200 || code >= 300) {
+                    return false;
+                }
+                try (InputStream in = c.getInputStream(); OutputStream os = new FileOutputStream(out)) {
+                    final byte[] buf = new byte[1 << 16];
+                    for (int n; (n = in.read(buf)) > 0; ) {
+                        if (System.currentTimeMillis() > deadline) {
+                            throw new IOException("out of time");
+                        }
+                        os.write(buf, 0, n);
+                    }
+                }
+                return true;
+            }
+            return false;
+        } catch (IOException | RuntimeException e) {
+            out.delete();
+            return false;
+        } finally {
+            if (c != null) {
+                c.disconnect();
+            }
+        }
+    }
+
+    /** native (update.c): the APK at path, in the shared folder, to the system's installer */
+    public boolean installApk(String path) {
+        final File f = new File(path);
+        if (!f.isFile() || !f.getParentFile().equals(XbasedFiles.sharedDir(this))) {
+            return false;
+        }
+        final Intent i = new Intent(Intent.ACTION_VIEW);
+        i.setDataAndType(XbasedFiles.uriFor(this, f), "application/vnd.android.package-archive");
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+        final boolean[] failed = {false};
+        final boolean ran = onUi(() -> {
+            try {
+                startActivity(i);
+            } catch (RuntimeException e) {
+                failed[0] = true;
+            }
+        });
+        return !ran || !failed[0];     /* (still on its way: the installer comes up) */
+    }
+
+    /** native (dash): a copy of the file at path shared with an app the user picks */
+    public boolean shareFile(String path, String title) {
+        final File from = new File(path);
+        final File copy = new File(XbasedFiles.sharedDir(this), from.getName());
+        if (!copy.equals(from)) {
+            try (InputStream in = new FileInputStream(from); OutputStream os = new FileOutputStream(copy)) {
+                final byte[] buf = new byte[1 << 16];
+                for (int n; (n = in.read(buf)) > 0; ) {
+                    os.write(buf, 0, n);
+                }
+            } catch (IOException e) {
+                return false;
+            }
+        }
+        final Intent send = new Intent(Intent.ACTION_SEND);
+        send.setType(copy.getName().endsWith(".zip") ? "application/zip" : "text/plain");
+        send.putExtra(Intent.EXTRA_STREAM, XbasedFiles.uriFor(this, copy));
+        send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        final Intent pick = Intent.createChooser(send, title);
+        pick.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        final boolean[] failed = {false};
+        final boolean ran = onUi(() -> {
+            try {
+                startActivity(pick);
+            } catch (RuntimeException e) {
+                failed[0] = true;
+            }
+        });
+        return !ran || !failed[0];
+    }
+
+    /** native (gpu_driver.c): the installed GPU drivers' folder, each in a
+     *  folder of its own, a separator at its end */
+    public String xbasedDriversDir() {
+        return XbasedDrivers.root(this).getAbsolutePath() + "/";
+    }
+
+    /** native (gpu_driver.c): the driver package at zip installed: "ok
+     *  <folder>" or "err <why>" (XbasedDrivers.install) */
+    public String installDriver(String zip) {
+        return XbasedDrivers.install(this, zip);
+    }
+
+    /** native (gpu_driver.c): an installed driver's folder taken away */
+    public boolean uninstallDriver(String folder) {
+        return XbasedDrivers.uninstall(this, folder);
+    }
+
+    /** native (config.c): the user's folder, a separator at its end */
+    public String xbasedDataDir() {
+        return XbasedPaths.dataDir(this).getAbsolutePath() + "/";
+    }
+
+    /** native (config.c): the APK's files copied out, a separator at its end */
+    public String xbasedAppDir() {
+        return XbasedPaths.appDir(this).getAbsolutePath() + "/";
+    }
+
+    @Override
+    protected String[] getLibraries() {
+        return new String[] {"main"};   /* SDL3 is inside it */
+    }
+
+    /** the dev app's (res bool dev_native, false in xbased): a libmain.so the dev tools sent
+     *  (files/dev/libmain.so) in place of the APK's, a native build tried without installing */
+    private File devNative() {
+        if (!getResources().getBoolean(R.bool.dev_native)) {
+            return null;
+        }
+        final File f = new File(getFilesDir(), "dev/libmain.so");
+        if (!f.isFile()) {
+            return null;
+        }
+        try {
+            /* one sent before this APK was installed is older than the APK's own: gone */
+            if (f.lastModified() < getPackageManager().getPackageInfo(getPackageName(), 0).lastUpdateTime) {
+                f.delete();
+                return null;
+            }
+        } catch (PackageManager.NameNotFoundException e) {
+            return null;
+        }
+        return f;
+    }
+
+    @Override
+    public void loadLibraries() {
+        final File f = devNative();
+        if (f == null) {
+            super.loadLibraries();
+        } else {
+            System.load(f.getAbsolutePath());
+        }
+    }
+
+    @Override
+    protected String getMainSharedObject() {
+        final File f = devNative();
+        return f != null ? f.getAbsolutePath() : super.getMainSharedObject();
+    }
+
+    /** on the UI thread, waited for (at most 2 s); false if it hadn't run by then */
+    private boolean onUi(Runnable r) {
+        CountDownLatch done = new CountDownLatch(1);
+        runOnUiThread(() -> {
+            try {
+                r.run();
+            } finally {
+                done.countDown();
+            }
+        });
+        try {
+            return done.await(2, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    /** native: xbased closes; this process ends right after */
+    public void exitApp() {
+        onUi(this::finishAndRemoveTask);
+    }
+}

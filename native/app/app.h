@@ -15,6 +15,12 @@ typedef struct HleWindow HleWindow;
 
 /* present.c — on the window's thread. */
 bool nc_present_init(void);
+/* A game's run starting: the picture's settings back to their defaults
+ * (each run sets its own), no frame of it shown yet, its counts afresh */
+void nc_present_run_reset(void);
+/* A game's run over: the overlay's changes no longer held for its next frame
+ * (none comes: the way back to the dashboard stood still 50 ms) */
+void nc_present_run_end(void);
 /* Once per display refresh: the newest frame (or the last one) letterboxed
  * into win, waiting for the panel; false when nothing could be presented
  * (the HLE GPU not up yet, no window). */

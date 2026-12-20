@@ -19,6 +19,11 @@
 #include <dlfcn.h>
 #include <limits.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#define LIBRA_FILE "librashader.dylib"  /* (macOS: beside the program in the app's MacOS) */
+#else
+#define LIBRA_FILE "librashader.so"
+#endif
 static void *slang_dlopen(void)
 {
     char p[PATH_MAX];
@@ -27,14 +32,14 @@ static void *slang_dlopen(void)
         p[n] = 0;
         char *s = strrchr(p, '/');
         if (s) {
-            strcpy(s + 1, "librashader.so");
+            strcpy(s + 1, LIBRA_FILE);
             void *h = dlopen(p, RTLD_LAZY);
             if (h) {
                 return h;
             }
         }
     }
-    return dlopen("librashader.so", RTLD_LAZY);
+    return dlopen(LIBRA_FILE, RTLD_LAZY);
 }
 #define _LIBRASHADER_LOAD slang_dlopen()
 #endif

@@ -111,6 +111,8 @@ void nc_win_thread_name(const char *name);  /* the calling thread's */
  * gave none): the thread's handle, duplicated (still good once it ends; 0
  * none), and its time so far (ns; 0 none). */
 uintptr_t nc_thread_cpu_clock(pthread_t t);
+/* the clock done with (its thread's handle closed; 0 nothing) */
+void nc_thread_cpu_clock_close(uintptr_t clk);
 uint64_t nc_thread_cpu_ns(uintptr_t clk);
 
 /* POSIX's open: a file open here can be renamed or deleted meanwhile, as on

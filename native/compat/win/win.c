@@ -372,6 +372,13 @@ uintptr_t nc_thread_cpu_clock(pthread_t t)
     return (uintptr_t)d;
 }
 
+void nc_thread_cpu_clock_close(uintptr_t clk)
+{
+    if (clk) {
+        CloseHandle((HANDLE)clk);
+    }
+}
+
 uint64_t nc_thread_cpu_ns(uintptr_t clk)
 {
     FILETIME c, e, k, u;
@@ -668,14 +675,39 @@ int nc_stat_ns(const char *path, uint64_t *mtime_ns, uint64_t *ctime_ns)
 
 /* One high-resolution waitable timer per thread (Windows 10 1803 up): waits
  * end within a few tens of microseconds of their time, where Sleep rounds to
- * the 1 ms tick at best. */
+ * the 1 ms tick at best. Closed as its thread ends (a fiber local's
+ * callback): a game's threads end with its run, and the process goes on. */
+static void NTAPI thread_timer_gone(void *t)
+{
+    if (t) {
+        CloseHandle((HANDLE)t);
+    }
+}
+
 static HANDLE thread_timer(void)
 {
     static __thread HANDLE t;
+    static volatile LONG fls = -1;  /* -1 not yet, -2 none */
     if (!t) {
         t = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
         if (!t) {
             t = CreateWaitableTimerExW(NULL, NULL, 0, TIMER_ALL_ACCESS);
+        }
+        LONG i = fls;
+        if (i == -1) {
+            const DWORD n = FlsAlloc(thread_timer_gone);
+            const LONG want = n == FLS_OUT_OF_INDEXES ? -2 : (LONG)n;
+            i = InterlockedCompareExchange(&fls, want, -1);
+            if (i != -1) {
+                if (want >= 0) {
+                    FlsFree((DWORD)want);   /* (another thread's won) */
+                }
+            } else {
+                i = want;
+            }
+        }
+        if (t && i >= 0) {
+            FlsSetValue((DWORD)i, t);
         }
     }
     return t;

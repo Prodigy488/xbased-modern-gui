@@ -15,6 +15,11 @@ const char *cfg_data_dir(void) { return "cover_test/"; }
 bool cfg_run(const char *const *args) { (void)args; return false; }
 int nc_arc_key(const char *path, NcGdrom *g, NcArcKey *out) { (void)path; (void)g; (void)out; return 0; }
 bool nc_cci_later_part(const char *name) { (void)name; return false; }
+bool nc_cci_part_name(const char *path, unsigned n, char *out, size_t cap)
+{
+    (void)path, (void)n, (void)out, (void)cap;
+    return false;
+}
 bool nc_fatx_image_name(const char *path) { (void)path; return false; }
 bool nc_fold_attached_image(const char *path, char *out, size_t cap) { (void)path; (void)out; (void)cap; return false; }
 bool nc_fold_xbe_path(const char *path, char *out, size_t cap) { (void)path; (void)out; (void)cap; return false; }

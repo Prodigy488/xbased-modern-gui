@@ -993,8 +993,21 @@ bool lib_locked(const LibGame *g)
     return xd_is_arcade(&g->g) && g->arc_key && g->arc_key != 1 + NC_ARC_KEY_OK;
 }
 
-static void add_game(const char *path, const SDL_PathInfo *pi)
+static void add_game(const char *path, const SDL_PathInfo *file)
 {
+    /* a split CCI (name.1.cci on): its size all its parts', the newest
+     * one's time (#785: the list showed the first part's alone) */
+    SDL_PathInfo whole = *file;
+    const SDL_PathInfo *pi = &whole;
+    char part[1200];
+    SDL_PathInfo pp;
+    for (unsigned n = 2; nc_cci_part_name(path, n, part, sizeof(part)); n++) {
+        if (!SDL_GetPathInfo(part, &pp) || pp.type != SDL_PATHTYPE_FILE) {
+            break;
+        }
+        whole.size += pp.size;
+        whole.modify_time = SDL_max(whole.modify_time, pp.modify_time);
+    }
     SDL_LockMutex(L.mu);
     LibGame *e = by_path(path);
     if (e && e->g.size == (int64_t)pi->size && e->mtime == (int64_t)pi->modify_time) {
@@ -1373,13 +1386,13 @@ UiTex *lib_load_png(const char *path)
     return t;
 }
 
-#ifdef XBASED_UWP
 /* ------------------------------------------------------------ pictures
  * The games' icons and covers read and decoded on a thread of their own,
  * the textures made on the UI's (lib_poll): on the Xbox a file on the USB
  * drive is the broker's quarter second to open, and a screen of covers read
- * on the UI's thread stood the menu still. The newest asked are read first
- * (those on the screen now, scrolled to). */
+ * on the UI's thread stood the menu still (on a PC the Games screen's first
+ * frame, 155 ms for 14 covers, its turn in held up). The newest asked are
+ * read first (those on the screen now, scrolled to). */
 typedef struct PicJob {
     LibGame *g;
     bool cover;
@@ -1540,32 +1553,12 @@ UiTex *lib_icon(LibGame *g)
         g->icon_tried = pic_ask(g, false);
     }
     return g->icon_tex;
-#else
-UiTex *lib_icon(LibGame *g)
-{
-    if (!g->icon_tex) {
-        char p[1200];
-        icon_path(&g->g, p, sizeof(p));
-        g->icon_tex = lib_load_png(p);
-        if (!g->icon_tex) {
-            g->icon_tex = (UiTex *)1;    /* none: not looked for again */
-        }
-    }
-    return g->icon_tex == (UiTex *)1 ? NULL : g->icon_tex;
-#endif
 }
 
 UiTex *lib_cover(LibGame *g)
 {
     if (!g->cover_tex && !g->cover_tried) {
-#ifdef XBASED_UWP
         g->cover_tried = pic_ask(g, true);
-#else
-        char p[1200];
-        cover_path(g, p, sizeof(p));
-        g->cover_tex = lib_load_png(p);
-        g->cover_tried = true;
-#endif
     }
     return g->cover_tex;
 }
@@ -2087,7 +2080,7 @@ bool lib_icon_files(const LibGame *g, char *png, size_t pn, char *ico, size_t in
 
 /* ------------------------------------------------------------ box art */
 
-#ifdef XBASED_UWP
+#if defined(XBASED_UWP) || defined(__ANDROID__)
 static bool download(const char *url, const char *to)
 {
     char tmp[1200];
@@ -2986,9 +2979,7 @@ const char *lib_fetch_status(void)
 void lib_poll(void)
 {
     /* covers fetched: their textures reload (cover_tried cleared) */
-#ifdef XBASED_UWP
     pic_poll();
-#endif
     if (!L.mu) {
         return;
     }
@@ -3012,16 +3003,10 @@ void lib_shutdown(void)
     if (L.fetch) {
         SDL_WaitThread(L.fetch, NULL);
     }
-#ifdef XBASED_UWP
     pic_shutdown();
     for (int i = 0; i < L.n; i++) {
         LibGame *g = L.games[i];
         if (g->icon_tex) {
-#else
-    for (int i = 0; i < L.n; i++) {
-        LibGame *g = L.games[i];
-        if (g->icon_tex && g->icon_tex != (UiTex *)1) {
-#endif
             ui_texture_free(g->icon_tex);
         }
         if (g->cover_tex) {

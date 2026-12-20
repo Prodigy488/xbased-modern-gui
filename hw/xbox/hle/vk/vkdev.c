@@ -17,6 +17,7 @@
 #include "hw/xbox/hle/vk/drvcrash.h"
 
 #include "native/core/props.h"
+#include "native/core/debugopts.h"
 #include "hw/xbox/hle/prop.h"
 
 HleVk g_hvk;
@@ -70,7 +71,7 @@ bool hle_vk_check(VkResult r, const char *what)
         hle_vk_lose(r, what);
         return false;
     }
-    static unsigned s_said;
+    HLE_RUN_STATIC(unsigned, s_said, 0);
     if (__atomic_fetch_add(&s_said, 1, __ATOMIC_RELAXED) < 16) {
         hle_log("xbased-hle-back", "vk: %s: %s", what, hle_vk_result_text(r));
     }
@@ -146,7 +147,8 @@ typedef struct HleLegacyVattrFeatures {
 #define HLE_STYPE_LEGACY_VATTR_FEATURES ((VkStructureType)1000495000)
 #define HLE_LEGACY_VATTR_EXT "VK_EXT_legacy_vertex_attributes"
 
-/* debug.xbased.caps (else XBASED_HLE_CAPS), read at device creation: "-name"
+/* debug.xbased.caps (else XBASED_HLE_CAPS, else the ini's debug.caps, #794),
+ * read at device creation: "-name"
  * turns a capability off, so its substitute runs (what other vendors'
  * drivers lack), e.g. "-bc,-vids,-push"; "-vk13" makes a 1.3 device a 1.1 one
  * (an instance of 1.1) */
@@ -158,6 +160,9 @@ static void caps_read(void)
     hle_prop_get("debug.xbased.caps", g_caps_v);
     if (!g_caps_v[0] && getenv("XBASED_HLE_CAPS")) {
         snprintf(g_caps_v, sizeof(g_caps_v), "%s", getenv("XBASED_HLE_CAPS"));
+    }
+    if (!g_caps_v[0] && nc_debug_get("caps")) {
+        snprintf(g_caps_v, sizeof(g_caps_v), "%s", nc_debug_get("caps"));
     }
 }
 
@@ -189,6 +194,7 @@ static void caps_override(HleCaps *c)
         { "fbfetch", offsetof(HleCaps, fbfetch) },   { "vk13", offsetof(HleCaps, vk13) },
         { "dynrender", offsetof(HleCaps, dyn_render) }, { "sync2", offsetof(HleCaps, sync2) },
         { "eds1", offsetof(HleCaps, eds1) },         { "eds2", offsetof(HleCaps, eds2) },
+        { "fbloop", offsetof(HleCaps, fbloop) },
     };
     for (char *save = NULL, *t = strtok_r(v, ", ", &save); t; t = strtok_r(NULL, ", ", &save)) {
         const char *name = *t == '-' ? t + 1 : t;
@@ -223,7 +229,31 @@ static const char k_no_vulkan[] =
     "No graphics card with a Vulkan driver was found, so the game can't be shown. xbased needs "
     "Vulkan 1.1 or newer: update your graphics driver from your GPU maker's site.";
 
+static int vk_init_one(void);
+
 int hle_vk_init(void)
+{
+    int r = vk_init_one();
+    if (r != 0 && hle_host_vk_custom()) {
+        /* a GPU driver of the user's own (Android) that gave no instance, no
+         * device or not enough of one: the system's driver instead, from the
+         * system's loader (hle_host_vk_loader gives none from now on) */
+        HleVk *v = &g_hvk;
+        if (v->inst) {
+            vkDestroyInstance(v->inst, NULL);
+            v->inst = VK_NULL_HANDLE;
+        }
+        memset(&v->caps, 0, sizeof(v->caps));
+        g_hle_unavailable[0] = 0;
+        hle_host_vk_custom_failed();
+        if (volkInitialize() == VK_SUCCESS) {
+            r = vk_init_one();
+        }
+    }
+    return r;
+}
+
+static int vk_init_one(void)
 {
     HleVk *v = &g_hvk;
     HleCaps *c = &v->caps;
@@ -275,8 +305,17 @@ int hle_vk_init(void)
         iexts[nix++] = VK_KHR_WIN32_SURFACE_EXTENSION_NAME;
     }
 #endif
+    VkInstanceCreateFlags iflags = 0;
+#ifdef __APPLE__
+    /* MoltenVK: a portability driver, listed through a loader only when asked */
+    if (has_ext(iext, nie, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME)) {
+        iexts[nix++] = VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME;
+        iflags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+    }
+#endif
     VkInstanceCreateInfo ici = {
         .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        .flags = iflags,
         .pApplicationInfo = &app,
         .enabledExtensionCount = nix, .ppEnabledExtensionNames = iexts,
     };
@@ -287,7 +326,7 @@ int hle_vk_init(void)
     }
     volkLoadInstanceOnly(v->inst);
     /* a PC may have several: a discrete GPU first, then an integrated one
-     * (XBASED_GPU=N picks the Nth as the loader lists them) */
+     * (XBASED_GPU=N, or the ini's debug.gpu=N, picks the Nth as the loader lists them) */
     uint32_t n = 0;
     vkEnumeratePhysicalDevices(v->inst, &n, NULL);
     if (!n) {
@@ -300,7 +339,7 @@ int hle_vk_init(void)
         uint32_t na = n > 16 ? 16 : n;
         vkEnumeratePhysicalDevices(v->inst, &na, all);
         int best = -1, best_rank = -1;
-        const char *pick = getenv("XBASED_GPU");
+        const char *pick = getenv("XBASED_GPU") ? getenv("XBASED_GPU") : nc_debug_get("gpu");
         for (uint32_t i = 0; i < na; i++) {
             VkPhysicalDeviceProperties p;
             vkGetPhysicalDeviceProperties(all[i], &p);
@@ -525,6 +564,11 @@ int hle_vk_init(void)
     c->bindless = ok_rda && ok_pb && ok_uab && ok_nui &&
                   l_img >= 3 * HLE_MAX_IMAGES && l_set_img >= 3 * HLE_MAX_IMAGES &&
                   l_smp >= HLE_MAX_SAMPLERS && l_set_smp >= HLE_MAX_SAMPLERS;
+#ifdef __APPLE__
+    if (v13 && p12.driverID == VK_DRIVER_ID_MOLTENVK) {
+        c->bindless = false;    /* (MoltenVK's update-after-bind sets: the plain ones) */
+    }
+#endif
     need(c, v->props.limits.maxBoundDescriptorSets >= 4, "4 descriptor sets");
     if (v13) {                          /* both required of a 1.3 driver */
         need(c, q13.synchronization2, "synchronization2");
@@ -602,17 +646,6 @@ int hle_vk_init(void)
     c->swapchain = nix && has_ext(ext, ne, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
 #ifdef __linux__
     c->present_wait = c->swapchain && e_pw && q_pid.presentId && q_pw.presentWait && !getenv("XBASED_HLE_NO_PRESENT_WAIT");
-#endif
-#ifdef _WIN32
-    c->share = e_tl && has_ext(ext, ne, VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME) &&
-               has_ext(ext, ne, VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME);
-    {
-        VkPhysicalDeviceIDProperties idp = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
-        VkPhysicalDeviceProperties2 ip2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &idp };
-        vkGetPhysicalDeviceProperties2(v->phys, &ip2);
-        memcpy(c->luid, idp.deviceLUID, 8);
-        c->luid_valid = idp.deviceLUIDValid != 0;
-    }
 #endif
     VkFormatProperties fp;
     vkGetPhysicalDeviceFormatProperties(v->phys, VK_FORMAT_R16G16_SSCALED, &fp);
@@ -812,10 +845,10 @@ int hle_vk_init(void)
         exts[nx++] = VK_KHR_PRESENT_WAIT_EXTENSION_NAME;
     }
 #endif
-#ifdef _WIN32
-    if (c->share) {
-        exts[nx++] = VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME;
-        exts[nx++] = VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME;
+#ifdef __APPLE__
+    /* a device that lists it must have it enabled (MoltenVK) */
+    if (has_ext(ext, ne, VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME)) {
+        exts[nx++] = VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME;
     }
 #endif
     float prio = 1.0f;

@@ -16,6 +16,10 @@
 #include "native/app/presets.h"
 #include "native/app/win_mods.h"
 #include "native/core/xcheat.h"
+#ifdef __ANDROID__
+#include "native/app/gpu_driver.h"
+#include "native/compat/android/android_app.h"
+#endif
 /* (a state's JPEG thumbnail, load_thumb) */
 #define STB_IMAGE_IMPLEMENTATION
 #define STB_IMAGE_STATIC
@@ -261,9 +265,43 @@ static void row_signal(List *l)
 
 /* player 1's mouse moving a stick (#255) and how fast. The Xbox has no
  * keyboard or mouse rows (a controller's only there). */
+#ifdef __ANDROID__
+/* The run before's log (xbased.old.log: a game's, its app gone) and this
+ * one's, in one file in the shared folder, to the app the user picks. */
+static bool share_log(void)
+{
+    char dir[1100], to[1200];
+    if (!nc_android_string("xbasedSharedDir", dir, sizeof(dir))) {
+        return false;
+    }
+    snprintf(to, sizeof(to), "%sxbased-log.txt", dir);
+    FILE *out = fopen(to, "wb");
+    if (!out) {
+        return false;
+    }
+    static const char *const k_part[2] = {"xbased.old.log", "xbased.log"};
+    for (int i = 0; i < 2; i++) {
+        char from[1100];
+        snprintf(from, sizeof(from), "%s%s", cfg_data_dir(), k_part[i]);
+        FILE *in = fopen(from, "rb");
+        if (!in) {
+            continue;
+        }
+        fprintf(out, "==== %s\n", k_part[i]);
+        char buf[16384];
+        for (size_t n; (n = fread(buf, 1, sizeof(buf), in)) > 0;) {
+            fwrite(buf, 1, n, out);
+        }
+        fclose(in);
+    }
+    fclose(out);
+    return nc_android_share(to, T(S_SHARE_LOG));
+}
+#endif
+
 static void mouse_rows(List *l)
 {
-#ifdef XBASED_UWP
+#if defined(XBASED_UWP) || defined(__ANDROID__)
     (void)l;
 #else
     static const char *const mv[] = {"off", "right", "left"};
@@ -299,6 +337,96 @@ static void opt_vsync(List *l)
 /* What the picture looks like: the render scale, its filtering and scaling,
  * the CRT filter and video signal and the rows they turn off, black frame
  * insertion (its beam a CRT's); the Graphics tab, global or a game's (#787) */
+#ifdef __ANDROID__
+/* The GPU driver (gpu_driver.h): the phone's or one installed, for every
+ * game or a game's own, from the game's next start; X takes the installed one
+ * chosen away (the global settings), the row after installs one from its
+ * .zip. Only where the GPU takes them (an Adreno). */
+static GpuDriver g_drv[24];
+static int g_ndrv = -1;                 /* -1: to be listed again */
+static char g_drv_gone[96], g_drv_ask[400];
+static bool g_drv_removable;            /* the selected row's X takes a driver away */
+
+static void driver_removed(Dash *d)
+{
+    (void)d;
+    if (gpu_driver_remove(g_drv_gone)) {
+        const char *v = cfg_get(&D.global, "gpu.driver");
+        if (v && !strcmp(v, g_drv_gone)) {
+            cfg_unset(&D.global, "gpu.driver");     /* the phone's again */
+            cfg_save(&D.global);
+        }
+    }
+    g_ndrv = -1;
+}
+
+static void SDLCALL driver_zip_chosen(void *ud, const char *const *list, int filter)
+{
+    (void)ud;
+    (void)filter;
+    if (!list || !list[0] || !list[0][0]) {
+        return;
+    }
+    char folder[96];
+    const int r = gpu_driver_install(list[0], folder, sizeof(folder));
+    g_ndrv = -1;
+    GpuDriver d;
+    if (r == GPU_INSTALL_OK && gpu_driver_get(folder, &d)) {
+        char label[200], msg[300];
+        gpu_driver_label(&d, label, sizeof(label));
+        snprintf(msg, sizeof(msg), T(S_GPU_DRIVER_INSTALLED), label);
+        dash_toast(msg);
+    } else {
+        dash_toast(T(r == GPU_INSTALL_NOT_PACKAGE ? S_GPU_DRIVER_NOT_PACKAGE
+                     : r == GPU_INSTALL_NEEDS_API ? S_GPU_DRIVER_NEEDS_API
+                                                  : S_GPU_DRIVER_FAILED));
+    }
+}
+
+/* the driver xbased's GPU device is made with, once, as it starts (one
+ * for every game: no game's own) */
+static void rows_gpu_driver(List *l)
+{
+    g_drv_removable = false;
+    if (!gpu_driver_supported() || D.editing_game) {
+        return;
+    }
+    if (g_ndrv < 0) {
+        g_ndrv = gpu_driver_list(g_drv, 24);
+    }
+    static char labels[24][200];
+    const char *vals[25], *names[25];
+    vals[0] = "system";
+    names[0] = T(S_GPU_DRIVER_SYSTEM);
+    for (int i = 0; i < g_ndrv; i++) {
+        gpu_driver_label(&g_drv[i], labels[i], sizeof(labels[i]));
+        vals[i + 1] = g_drv[i].folder;
+        names[i + 1] = labels[i];
+    }
+    opt_choice(l, S_GPU_DRIVER, "gpu.driver", vals, names, g_ndrv + 1, "system");
+    if (list_selected(l)) {
+        const char *v = cfg_get(&D.global, "gpu.driver");
+        GpuDriver d;
+        if (v && strcmp(v, "system") && gpu_driver_get(v, &d)) {
+            g_drv_removable = true;
+            if (D.in.x) {
+                char label[200];
+                gpu_driver_label(&d, label, sizeof(label));
+                snprintf(g_drv_gone, sizeof(g_drv_gone), "%s", d.folder);
+                snprintf(g_drv_ask, sizeof(g_drv_ask), T(S_GPU_DRIVER_REMOVE_ASK), label);
+                dash_ask(g_drv_ask, driver_removed);
+            }
+        }
+    }
+    if (list_row(l, T(S_GPU_DRIVER_INSTALL), NULL, NULL)) {
+        dash_browse_file(T(S_GPU_DRIVER_INSTALL), "zip", driver_zip_chosen, NULL);
+    }
+    if (list_selected(l)) {
+        dash_help(T(S_H_GPU_DRIVER_INSTALL), HELP_NOW);
+    }
+}
+#endif
+
 static void rows_graphics(List *l)
 {
     static const char *const sv[] = {"1", "2", "3", "4", "5", "6", "7", "8"};
@@ -345,6 +473,9 @@ static void rows_graphics(List *l)
     row_bfi(l);         /* (the Xbox: its compositor's vsyncs are 60 Hz whatever the TV's) */
 #endif
     row_signal(l);
+#ifdef __ANDROID__
+    rows_gpu_driver(l);
+#endif
 }
 
 /* The picture on the display: full screen or a window, full screen at the
@@ -356,11 +487,21 @@ static void rows_graphics(List *l)
  * always the whole screen, the TV's mode. */
 static void rows_display(List *l)
 {
-#ifndef XBASED_UWP
+#if !defined(XBASED_UWP) && !defined(__ANDROID__)   /* (Android: always the whole screen) */
     opt_bool(l, S_FULLSCREEN, "fullscreen", true, true);
     static const char *const fv[] = {"desktop", "60"};
     const char *fn[] = {T(S_FSRATE_DESKTOP), T(S_FSRATE_60)};
     opt_choice(l, S_FSRATE, "fsrate", fv, fn, 2, "desktop");
+#endif
+#ifdef __ANDROID__
+    if (!D.editing_game) {
+        /* the screen's mode and the clocks (XbasedActivity.displayPrefs, at
+         * its start: the global settings only) */
+        static const char *const rv[] = {"auto", "system"};
+        const char *rn[] = {T(S_PHONE_REFRESH_AUTO), T(S_PHONE_REFRESH_SYSTEM)};
+        opt_choice(l, S_PHONE_REFRESH, "android.refresh", rv, rn, 2, "auto");
+        opt_bool(l, S_PHONE_SUSTAINED, "android.sustained", false, true);
+    }
 #endif
     opt_vsync(l);
 #ifdef XBASED_UWP
@@ -383,20 +524,72 @@ static void rows_display(List *l)
     static const char *const ov[] = {"-10", "-5", "-3", "-2", "-1", "0", "1", "2", "3", "5", "7", "10", "15", "20"};
     const char *on[] = {"-10%", "-5%", "-3%", "-2%", "-1%", T(S_OFF), "1%", "2%", "3%", "5%", "7%", "10%", "15%", "20%"};
     opt_choice(l, S_OVERSCAN, "overscan", ov, on, 14, "0");
-    /* a game's black borders cut off, each side on its own (in console
-     * pixels, of 640x480): what overscan, the same all round, doesn't fit;
-     * from 1 px, and one edge alone (#756: Tomb Raider's bottom edge) */
-    static const char *const crv[] = {"0", "1", "2", "3", "4", "6", "8", "12", "16", "24", "32", "48"};
-    const char *crn[] = {T(S_OFF), "1 px", "2 px", "3 px", "4 px", "6 px", "8 px", "12 px", "16 px", "24 px", "32 px", "48 px"};
-    opt_choice(l, S_CROP_LEFT, "cropl", crv, crn, 12, "0");
-    opt_choice(l, S_CROP_RIGHT, "cropr", crv, crn, 12, "0");
-    opt_choice(l, S_CROP_TOP, "cropt", crv, crn, 12, "0");
-    opt_choice(l, S_CROP_BOTTOM, "cropb", crv, crn, 12, "0");
+    opt_crop(l);            /* the four sides' crops, on a screen of their own */
     opt_calib(l);           /* the picture's calibration, the global or the game's own (#692) */
     /* the frame rate's counter, by levels (#690 #699; osd.c) */
     static const char *const sv[] = {"0", "1", "2", "3", "4"};
     const char *sn[] = {T(S_OFF), T(S_FPS_ONLY), T(S_FPS_TIMES), T(S_FPS_GRAPH), T(S_FPS_FULL)};
     opt_choice(l, S_SHOW_FPS, "showfps", sv, sn, 5, "0");
+}
+
+/* A game's black borders cut off, each side on its own (in console pixels,
+ * of 640x480): what overscan, the same all round, doesn't fit; from 1 px,
+ * and one edge alone (#756: Tomb Raider's bottom edge). One row, Off or
+ * Custom (a game's: the global one's unless it has its own), the four sides
+ * on their screen. */
+static const char *const k_crop_key[4] = {"cropl", "cropr", "cropt", "cropb"};
+
+void opt_crop(List *l)
+{
+    bool any = false, own = false;
+    for (int i = 0; i < 4; i++) {
+        const char *g = D.editing_game ? cfg_get(&D.game, k_crop_key[i]) : NULL;
+        const char *v = g ? g : cfg_get(&D.global, k_crop_key[i]);
+        own |= g != NULL;
+        any |= v && atoi(v) != 0;
+    }
+    const char *name = T(any ? S_CROP_CUSTOM : S_OFF);
+    char text[128];
+    if (D.editing_game && !own) {
+        snprintf(text, sizeof(text), "%s (%s)", T(S_DEFAULT_GLOBAL), name);
+    } else {
+        snprintf(text, sizeof(text), "%s", name);
+    }
+    const bool go = list_row(l, T(S_CROP), text, NULL);
+    if (list_selected(l)) {
+        dash_help(T(S_H_CROP), HELP_NOW);
+    }
+    if (go) {
+        D.sel[SCR_CROP] = 0;
+        D.scroll[SCR_CROP] = 0;
+        dash_push(SCR_CROP);
+    }
+}
+
+void scr_crop(void)
+{
+    draw_header(T(S_CROP), D.editing_game && D.cur ? D.cur->g.title : NULL);
+    const float ly = 190;
+    List l;
+    list_begin(&l, 74, ly, ui_w() - 148, dash_list_h(ly, 58), 58);
+    l.focused = !D.ask;
+    static const char *const crv[] = {"0", "1", "2", "3", "4", "6", "8", "12", "16", "24", "32", "48"};
+    const char *crn[] = {T(S_OFF), "1 px", "2 px", "3 px", "4 px", "6 px", "8 px", "12 px", "16 px", "24 px", "32 px", "48 px"};
+    static const enum UiStr label[4] = {S_CROP_LEFT, S_CROP_RIGHT, S_CROP_TOP, S_CROP_BOTTOM};
+    for (int i = 0; i < 4; i++) {
+        opt_choice(&l, label[i], k_crop_key[i], crv, crn, 12, "0");
+        if (list_selected(&l)) {
+            dash_help(T(S_H_CROP), HELP_NOW);
+        }
+    }
+    list_end(&l);
+    dash_help_draw();
+    if (D.in.back && !D.ask) {
+        dash_save_cfg();
+        dash_pop();
+        return;
+    }
+    draw_hints(T(S_CHANGE), T(S_BACK), NULL, NULL);
 }
 
 /* PAL games at 60 Hz, as a PAL console with PAL-60 on runs them, or 50 Hz */
@@ -511,9 +704,8 @@ static void tab_bar(const enum UiStr *tabs, int n)
             D.tab = i;
             D.sel[dash_top()] = 0;
         }
-        ui_round(x, 124, w, 44, 22, s ? (UiColor){0x3C, 0x9A, 0x12, 0xFF} : (UiColor){0x10, 0x2C, 0x07, 0xE0});
-        ui_round_outline(x, 124, w, 44, 22, s ? 2 : 1, s ? UI_GREEN_HI : UI_GREEN_DIM);
-        ui_text(x + w / 2, 146 - fs * 0.58f, t, fs, UI_FONT_BOLD, s ? UI_WHITE : UI_GREY, UI_ALIGN_CENTER);
+        ui_capsule(x, 124, w, 44, s, 1);
+        ui_capsule_text(x + w / 2, 146 - fs * 0.58f, t, fs, UI_FONT_BOLD, s ? UI_WHITE : UI_GREY, UI_ALIGN_CENTER, w);
         x += w + gap;
     }
     x += 12 - gap;
@@ -598,7 +790,7 @@ static int stick_int(int s, int what, int def)
 static bool stick_round(int s)
 {
     const char *v = im_stick_value(D.editing_game ? &D.game : NULL, &D.global, s, IM_SK_SHAPE);
-    return v && !strcmp(v, "round");
+    return !v || strcmp(v, "square");
 }
 
 /* "10%" when both sticks have it, "10% / 20%" (left / right) when not */
@@ -680,6 +872,9 @@ void scr_settings(void)
         break;
     case TAB_GRAPHICS:
         rows_graphics(&l);
+#ifdef __ANDROID__
+        removable = g_drv_removable;
+#endif
         break;
     case TAB_AUDIO: {
         /* the console's audio setting and the speakers it plays on: stereo,
@@ -689,7 +884,7 @@ void scr_settings(void)
         opt_choice(&l, S_AUDIO_OUTPUT, "audio", av, an, 2, "stereo");
         opt_int(&l, S_VOLUME, "volume", 0, 200, 5, 100, "%");
         opt_bool(&l, S_HRTF, "hrtf", true, false);
-#ifndef XBASED_UWP
+#if !defined(XBASED_UWP) && !defined(__ANDROID__)   /* (Android: a game behind another app waits) */
         opt_bool(&l, S_MUTE_BG, "mutebg", true, false);
 #endif
         {
@@ -742,9 +937,12 @@ void scr_settings(void)
             opt_choice(&l, S_HDD_E, "hdde", ev, en, 4, "0");
         }
 #ifndef XBASED_UWP
+#ifndef __ANDROID__
         /* the game's image read into memory before it boots (#696; the
-         * Xbox: its app's 5 GB don't hold one) */
+         * Xbox: its app's 5 GB don't hold one; Android: a phone's memory is
+         * the system's to share out) */
         opt_bool(&l, S_LOAD_RAM, "loadram", false, false);
+#endif
         {
             /* new shaders (shaders=, native/core/options.h): the interpreters'
              * meanwhile, their draws skipped meanwhile, or waited for (the
@@ -779,6 +977,16 @@ void scr_settings(void)
             }
 #endif
         }
+#ifdef __ANDROID__
+        /* the log handed to another app (a report's attachment): a phone
+         * has no file manager to find it with */
+        if (list_row(&l, T(S_SHARE_LOG), NULL, NULL) && !share_log()) {
+            dash_toast(T(S_SHARE_LOG_FAILED));
+        }
+        if (list_selected(&l)) {
+            dash_help(T(S_H_SHARE_LOG), HELP_NOW);
+        }
+#endif
         break;
     }
     case TAB_INTERFACE: {
@@ -804,7 +1012,7 @@ void scr_settings(void)
         opt_bool(&l, S_TRANSITIONS, "ui.fx", true, false);
         opt_bool(&l, S_UI_43, "ui.43", false, false);   /* menus in a centered 4:3 area (ui_set_frame43) */
         opt_bool(&l, S_UI_SOUNDS, "ui.sounds", true, false);
-#ifndef XBASED_UWP
+#if !defined(XBASED_UWP) && !defined(__ANDROID__)
         {
             /* the game menu's last option: back to the dashboard, xbased
              * closed (a launcher like LaunchBox started the game, #502; the
@@ -905,7 +1113,7 @@ void scr_settings(void)
         {
             /* the dead zone of both sticks at once; each one's on the
              * sticks' screen (#404) */
-            const int dl = stick_int(0, IM_SK_DEADZONE, 10), dr = stick_int(1, IM_SK_DEADZONE, 10);
+            const int dl = stick_int(0, IM_SK_DEADZONE, 5), dr = stick_int(1, IM_SK_DEADZONE, 5);
             char val[64];
             stick_pair(val, sizeof(val), dl, dr);
             int delta = 0;
@@ -957,8 +1165,19 @@ void scr_settings(void)
         opt_int(&l, S_PRESS_AMOUNT, "press.amount", 10, 90, 5, 50, "%");   /* the pressure modifier's (#420) */
         row_rumble(&l);
         opt_bool(&l, S_PAUSE_DC, "pad.dcpause", true, false);  /* the game's menu as a player's pad goes (win_main.c) */
-#ifndef XBASED_UWP
+#if !defined(XBASED_UWP) && !defined(__ANDROID__)
         opt_bool(&l, S_PAD_BG, "pad.bgignore", false, false);  /* another program's while the game is behind it (#592) */
+#endif
+#ifdef __ANDROID__
+        if (!D.editing_game) {
+            /* the controller over the game (touch.h): its layout from the in-game
+             * menu; the global settings only (win_main.c touch_reload) */
+            static const char *const tv[] = {"auto", "game", "menus", "off"};
+            const char *tn[] = {T(S_TOUCH_ALL), T(S_TOUCH_GAME), T(S_TOUCH_MENUS), T(S_OFF)};
+            opt_choice(&l, S_TOUCH_PAD, "touch", tv, tn, 4, "auto");
+            opt_int(&l, S_TOUCH_OPACITY, "touch.opacity", 10, 100, 10, 60, "%");
+            opt_bool(&l, S_TOUCH_VIBRATE, "touch.vibrate", true, false);
+        }
 #endif
         {
             /* the face buttons as the controller prints them: a Nintendo
@@ -1008,6 +1227,10 @@ void scr_settings(void)
             if (h == IM_HK_FULL || h == IM_HK_SHOT) {
                 continue;   /* (the Xbox: always the whole screen; its own
                              * captures, on the controller's Share button) */
+            }
+#elif defined(__ANDROID__)
+            if (h == IM_HK_FULL) {
+                continue;   /* (always the whole screen) */
             }
 #endif
             static const char *const k_names[IM_HOTKEYS] = {"menu", "save", "load",    "turbo",     "turbotoggle", "pause",
@@ -1123,7 +1346,7 @@ static void rows_game_console(List *l)
         }
         opt_choice(l, S_DISC_SPEED, "devtime", dv, dn, 2, "2");
     }
-#ifndef XBASED_UWP
+#if !defined(XBASED_UWP) && !defined(__ANDROID__)   /* (Android: a phone's memory is the system's to share out) */
     if (!dash_disc_is(D.cur) && !dash_real_drive()) {
         opt_bool(l, S_LOAD_RAM, "loadram", false, false);     /* (#696) */
     }
@@ -1174,7 +1397,7 @@ static void rows_game_controls(List *l)
                 own |= cfg_get(&D.game, im_stick_key(s, w)) != NULL;
             }
         }
-        stick_pair(dz, sizeof(dz), stick_int(0, IM_SK_DEADZONE, 10), stick_int(1, IM_SK_DEADZONE, 10));
+        stick_pair(dz, sizeof(dz), stick_int(0, IM_SK_DEADZONE, 5), stick_int(1, IM_SK_DEADZONE, 5));
         stick_pair(adz, sizeof(adz), stick_int(0, IM_SK_ANTIDZ, 0), stick_int(1, IM_SK_ANTIDZ, 0));
         snprintf(both, sizeof(both), "%s  ·  %s", dz, adz);
         if (own) {
@@ -1246,7 +1469,7 @@ void scr_game_settings(void)
         opt_choice(&l, S_AUDIO_OUTPUT, "audio", av, an, 2, "stereo");
         opt_int(&l, S_VOLUME, "volume", 0, 200, 5, 100, "%");
         opt_bool(&l, S_HRTF, "hrtf", true, false);
-#ifndef XBASED_UWP
+#if !defined(XBASED_UWP) && !defined(__ANDROID__)
         opt_bool(&l, S_MUTE_BG, "mutebg", true, false);
 #endif
         break;
@@ -1892,8 +2115,8 @@ static void del_state(Dash *d)
     g_thumb_key[0] = 0;
 }
 
-/* a picture the game wrote of its frame (a BMP: the in-game menu's frame) */
-UiTex *load_bmp(const char *path)
+/* a state slot's picture (a BMP the save wrote of the frame) */
+static UiTex *load_bmp(const char *path)
 {
     SDL_Surface *s = SDL_LoadBMP(path);
     if (!s) {
@@ -1955,9 +2178,9 @@ void scr_states(void)
         }
         snprintf(g_thumb_key, sizeof(g_thumb_key), "%s", D.cur->g.key);
     }
-    /* A slot's picture read again when its file changed: the game runs
-     * apart from the dashboard (a process of its own), and a state it saved
-     * kept the picture the list had read before, another place's (#439) */
+    /* A slot's picture read again when its file changed: a state the game
+     * saved since the list read it kept the picture from before, another
+     * place's (#439) */
     for (int i = 1; i <= 10; i++) {
         const SDL_Time at = thumb_time(dir, i);
         if (at != g_thumb_at[i]) {
@@ -2041,9 +2264,15 @@ static void stick_box(int s, SDL_Gamepad *pad, float bx, float by, float S, floa
     if (on) {
         ui_round_outline(bx - 12, by - 12, S + 24, S + 24, 12, 2, UI_GREEN_HI);
     }
-    /* the range the games expect: the Duke's, the whole square */
-    ui_rect(bx, by, S, S, ui_alpha(UI_GREEN, 0.07f));
-    ui_round_outline(bx, by, S, S, 2, 2, UI_GREEN);
+    /* the whole range, as its shape gives it at full deflection: the circle
+     * (round), the square's corners (square) */
+    if (round) {
+        ui_circle(cx, cy, h, ui_alpha(UI_GREEN, 0.07f));
+        ui_ring(cx, cy, h, h, 0, 2, UI_GREEN);
+    } else {
+        ui_rect(bx, by, S, S, ui_alpha(UI_GREEN, 0.07f));
+        ui_round_outline(bx, by, S, S, 2, 2, UI_GREEN);
+    }
     ui_line(cx, by, cx, by + S, 1, ui_alpha(UI_GREEN, 0.18f));
     ui_line(bx, cy, bx + S, cy, 1, ui_alpha(UI_GREEN, 0.18f));
     if (dz > 0) {
@@ -2120,8 +2349,9 @@ static void stick_box(int s, SDL_Gamepad *pad, float bx, float by, float S, floa
         const float qx = cx + ox * h, qy = cy - oy * h;
         if (i < STICK_DIRS) {
             ui_line(cx, cy, qx, qy, 4, ui_alpha(UI_WHITE, 0.10f));
-            /* against the square's edge in that direction */
-            const float m = fmaxf(fabsf(ox), fabsf(oy));
+            /* against the full range's edge in that direction: the
+             * circle's (round), the square's */
+            const float m = round ? sqrtf(ox * ox + oy * oy) : fmaxf(fabsf(ox), fabsf(oy));
             reach += m > 1 ? 1 : m;
         }
         if (prev) {
@@ -2167,7 +2397,7 @@ void scr_sticks(void)
     bool round[2];
     for (int s = 0; s < 2; s++) {
         range[s] = stick_int(s, IM_SK_RANGE, 100) / 100.0f;
-        dz[s] = stick_int(s, IM_SK_DEADZONE, 10) / 100.0f;
+        dz[s] = stick_int(s, IM_SK_DEADZONE, 5) / 100.0f;
         adz[s] = stick_int(s, IM_SK_ANTIDZ, 0) / 100.0f;
         round[s] = stick_round(s);
     }
@@ -2185,7 +2415,9 @@ void scr_sticks(void)
         if (i) {
             lx += 30;
         }
-        if (i == 0) {
+        if (i == 0 && round[g_stick_on]) {
+            ui_ring(lx + 8, ly + 10, 8, 8, 0, 2, UI_GREEN);
+        } else if (i == 0) {
             ui_round_outline(lx, ly + 2, 16, 16, 2, 2, UI_GREEN);
         } else if (i == 1) {
             ui_line(lx, ly + 10, lx + 18, ly + 10, 2.5f, UI_WHITE);
@@ -2232,10 +2464,10 @@ void scr_sticks(void)
     list_begin(&l, 74, by + S + 96, W - 148, rows * 44, 44);
     const int s = g_stick_on;
     opt_int(&l, S_STICK_RANGE, im_stick_key(s, IM_SK_RANGE), 50, 150, 5, 100, "%");
-    static const char *const sv[] = {"square", "round"};
-    const char *sn[] = {T(S_SHAPE_SQUARE), T(S_SHAPE_ROUND)};
-    opt_choice(&l, S_STICK_SHAPE, im_stick_key(s, IM_SK_SHAPE), sv, sn, 2, "square");
-    opt_int(&l, S_DEADZONE, im_stick_key(s, IM_SK_DEADZONE), 0, 50, 5, 10, "%");
+    static const char *const sv[] = {"round", "square"};
+    const char *sn[] = {T(S_SHAPE_ROUND), T(S_SHAPE_SQUARE)};
+    opt_choice(&l, S_STICK_SHAPE, im_stick_key(s, IM_SK_SHAPE), sv, sn, 2, "round");
+    opt_int(&l, S_DEADZONE, im_stick_key(s, IM_SK_DEADZONE), 0, 50, 5, 5, "%");
     opt_int(&l, S_ANTI_DEADZONE, im_stick_key(s, IM_SK_ANTIDZ), 0, 50, 5, 0, "%");
     /* the response curve (#356): presets, or four points of its own */
     static const char *const cv[] = {"linear", "relaxed", "aggressive", "strong", "custom"};
@@ -2414,8 +2646,10 @@ void scr_remap(void)
     }
     /* (the keyboard's keys too where there's one: not on an Xbox without) */
     const bool kb = im_keyboard();
-    ui_text(W / 2, H * 0.55f, T(wk >= 0 ? S_W_PRESS : kb ? S_PRESS_INPUT : S_PRESS_BUTTON), 28, UI_FONT_REGULAR,
-            UI_WHITE, UI_ALIGN_CENTER);
+    /* (a second button of the controller's: its buttons alone, #760) */
+    const bool second = !hotkey && !wset && !sset && !gset && D.remap_second;
+    ui_text(W / 2, H * 0.55f, T(second ? S_PRESS_SECOND : wk >= 0 ? S_W_PRESS : kb ? S_PRESS_INPUT : S_PRESS_BUTTON),
+            28, UI_FONT_REGULAR, UI_WHITE, UI_ALIGN_CENTER);
     ui_text(W / 2, H * 0.62f, what, 40, UI_FONT_BOLD, UI_GREEN_HI, UI_ALIGN_CENTER);
     const float left = 6 - (float)(ui_time() - D.remap_since);
     char t[48];
@@ -2460,7 +2694,7 @@ void scr_remap(void)
         done = true;
     } else if (hotkey && modifier) {
         /* Ctrl, Alt or Shift: the key that goes with them still to come */
-    } else if (k && !(run && k == D.remap_last_key)) {
+    } else if (k && !second && !(run && k == D.remap_last_key)) {
         if (hotkey) {
             im_set_hotkey(dash_pad_edit(), D.remap_target - 1000, k, D.in.mod);
         } else {
@@ -2484,13 +2718,15 @@ void scr_remap(void)
             im_sbind_button(dash_pad_edit(), D.player, D.remap_target, D.in.pad_button);
         } else if (gset) {
             im_gbind_button(dash_pad_edit(), D.player, D.remap_target, D.in.pad_button);
+        } else if (second) {
+            im_bind_button2(dash_pad_edit(), D.player, D.remap_target, D.in.pad_button);
         } else {
             im_bind_button(dash_pad_edit(), D.player, D.remap_target, D.in.pad_button);
         }
         D.remap_last_pad = 1 + D.in.pad_button;
         D.remap_last_key = 0;
         done = true;
-    } else if (!hotkey && mbutton >= SDL_BUTTON_LEFT && mbutton <= SDL_BUTTON_X2) {
+    } else if (!hotkey && !second && mbutton >= SDL_BUTTON_LEFT && mbutton <= SDL_BUTTON_X2) {
         /* a mouse button, in the key's place (#255) */
         const SDL_Keycode mk = (SDL_Keycode)(IM_KEY_MOUSE | (unsigned)mbutton);
         if (!(run && mk == D.remap_last_key)) {
@@ -2514,6 +2750,8 @@ void scr_remap(void)
             im_sbind_axis(dash_pad_edit(), D.player, D.remap_target, D.in.pad_axis);
         } else if (gset) {
             im_gbind_axis(dash_pad_edit(), D.player, D.remap_target, D.in.pad_axis);
+        } else if (second) {
+            im_bind_axis2(dash_pad_edit(), D.player, D.remap_target, D.in.pad_axis);
         } else {
             im_bind_axis(dash_pad_edit(), D.player, D.remap_target, D.in.pad_axis);
         }

@@ -2741,15 +2741,16 @@ struct CompileTimer {
  * off): a new program's ~600 blocks took 11 ms of one 0.67 ms frame (Black);
  * past it the interpreter runs those words (exact) and the next frames
  * compile the rest */
+int64_t g_compile_cap = -1;     /* read at a run's first compile (-1) */
+
 static uint64_t compile_cap_ns()
 {
-    static int64_t cap = -1;
-    if (cap < 0) {
+    if (g_compile_cap < 0) {
         const char *e = getenv("XBASED_DSP_COMPILE_CAP_US");
-        cap = (e && *e ? strtoll(e, nullptr, 10) : 250) * 1000;
-        if (cap < 0) cap = 0;
+        g_compile_cap = (e && *e ? strtoll(e, nullptr, 10) : 250) * 1000;
+        if (g_compile_cap < 0) g_compile_cap = 0;
     }
-    return (uint64_t)cap;
+    return (uint64_t)g_compile_cap;
 }
 
 #ifdef XBASED_UWP
@@ -2993,6 +2994,12 @@ extern "C" void dsp_rec_frame_stats(DSPState *dsp)
     r->st_enter = r->st_jit = r->st_interp = r->st_fallback = 0;
     memset(r->st_unclean, 0, sizeof(r->st_unclean));
     memset(r->st_fb_pc, 0, sizeof(r->st_fb_pc));
+}
+
+/* the run ended (dsp_end_run): its environment read again by the next */
+extern "C" void dsp_rec_end_run(void)
+{
+    g_compile_cap = -1;
 }
 
 extern "C" bool dsp_rec_available(DSPState *dsp)

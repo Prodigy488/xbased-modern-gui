@@ -53,6 +53,10 @@ bool nc_chihiro_on(void);
  * the game's own XBE in its test mode) */
 void nc_chihiro_set_test_run(bool on);
 bool nc_chihiro_test_run(void);
+/* The run ended (native/dev nc_dev_end, after the USB devices are let go
+ * of): the boards freed, the JVS I/O, the card reader and the media board
+ * as before the first run. */
+void nc_arc_end(void);
 const NcChihiroBootId *nc_chihiro_game(void);
 /* What the game's settings and cards are kept as (its id and its name,
  * "SBKD MAXIMUM TUNE 2 Ver.B EXP"), NULL with no game. */

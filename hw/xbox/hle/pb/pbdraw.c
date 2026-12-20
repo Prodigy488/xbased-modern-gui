@@ -468,21 +468,30 @@ static void ff_regs_init(void)
 
 bool hle_pbd_start(void)
 {
+    /* The draw buffers (indices, immediate vertices, inline words, the
+     * texture slots: ~28 MiB) are big fixed ones, made once and kept for the
+     * process on purpose; every run starts with them as made (the slots
+     * zeroed, the others written before they are read). */
+    uint32_t *idx = g_pd.idx, *inl = g_pd.inl;
+    uint16_t *idx16 = g_pd.idx16;
+    PbTex *tex = g_pd.tex;
+    float *imm = g_pd.imm;
     memset(&g_pd, 0, sizeof(g_pd));
     g_pd.start_ns = hle_now_ns();
     ff_regs_init();
     vsh_forget();                           /* program memory starts empty */
     g_pd.next_id = 1;
-    g_pd.idx = g_new(uint32_t, MAX_INDICES);
-    g_pd.idx16 = g_new(uint16_t, MAX_INDICES * 3 / 2 + 8);
+    g_pd.idx = idx ? idx : g_new(uint32_t, MAX_INDICES);
+    g_pd.idx16 = idx16 ? idx16 : g_new(uint16_t, MAX_INDICES * 3 / 2 + 8);
     g_pd.cap = MAX_INDICES;
-    g_pd.tex = g_new0(PbTex, TEX_SLOTS);
-    g_pd.imm = g_new(float, (size_t)MAX_IMM * ATTRS * 4);
-    g_pd.inl = g_new(uint32_t, MAX_INLINE);
+    g_pd.tex = tex ? tex : g_new0(PbTex, TEX_SLOTS);
+    memset(g_pd.tex, 0, sizeof(PbTex) * TEX_SLOTS);
+    g_pd.imm = imm ? imm : g_new(float, (size_t)MAX_IMM * ATTRS * 4);
+    g_pd.inl = inl ? inl : g_new(uint32_t, MAX_INLINE);
     for (unsigned a = 0; a < ATTRS; a++) {
         g_pd.cur[a][3] = 1.0f;
     }
-    if (!hle_back_running() && hle_back_start() != 0) {
+    if (hle_back_start() != 0) {            /* (the device once a process, the title's part once a run) */
         hle_log("xbased-hle-pb", "no back end: push-buffer mode draws nothing");
         return false;
     }
@@ -708,7 +717,7 @@ static void linear_size(uint32_t pitch, uint32_t xfmt, uint32_t sx, uint32_t sy,
      * strip at the right (DOA3, NGB too), and its minimap pass (the clip a
      * 128 x 128 window low in it) made a 768 x 451 object of its own, drawn
      * and never shown */
-    static int tilew = -1;                  /* debug: XBASED_HLE_PB_TILEW=0, the pitch's width (A/B) */
+    HLE_RUN_STATIC(int, tilew, -1) /* debug: XBASED_HLE_PB_TILEW=0, the pitch's width (A/B) */
     if (tilew < 0) {
         const char *e = getenv("XBASED_HLE_PB_TILEW");
         tilew = !e || strcmp(e, "0");
@@ -917,7 +926,7 @@ static void cube_face_join(PbObj *o)
         if (c && c->faces == 6) {
             o->d.parent = v->d.parent;
             o->d.face = v->d.face;
-            static unsigned s_logged;
+            HLE_RUN_STATIC(unsigned, s_logged, 0)
             if (s_logged++ < 16) {
                 hle_log("xbased-hle-pb", "surface %u (%08x format %02x): a view of face %u of cube %u (first 16 "
                         "logged)", o->id, o->d.pa, o->d.xfmt, o->d.face, o->d.parent);
@@ -987,7 +996,7 @@ static uint32_t object(uint32_t pa, uint32_t xfmt, uint32_t pitch, uint32_t w, u
     } else {
         o = evict_slot(0, 0);
         if (!o) {
-            static unsigned s_full;
+            HLE_RUN_STATIC(unsigned, s_full, 0)
             if (s_full++ < 8) {
                 hle_log("xbased-hle-pb", "surface %08x: all %u objects in use (first 8 logged)", pa, g_pd.nobjs);
             }
@@ -1023,7 +1032,7 @@ static uint32_t object(uint32_t pa, uint32_t xfmt, uint32_t pitch, uint32_t w, u
         if (!o->d.native) {
             o->d.native = true;
             native_key_add(&o->d);
-            static unsigned s_twins;
+            HLE_RUN_STATIC(unsigned, s_twins, 0)
             if (s_twins++ < 8) {
                 hle_log("xbased-hle-pb", "surface %u (%08x %ux%u fmt %02x): surface %u's bytes (%ux%u fmt %02x), "
                         "at guest resolution", o->id, pa, w, h, xfmt, twin->id, twin->d.w, twin->d.h, twin->d.xfmt);
@@ -1043,7 +1052,7 @@ static uint32_t object(uint32_t pa, uint32_t xfmt, uint32_t pitch, uint32_t w, u
         obj_edges_set(o);
         restored_pixels(o);
     }
-    static unsigned s_logged;
+    HLE_RUN_STATIC(unsigned, s_logged, 0)
     if (s_logged++ < 32) {
         hle_log("xbased-hle-pb", "surface %u: %08x format %02x %ux%u pitch %u", o->id, pa, xfmt, w, h,
                 pitch);
@@ -1127,7 +1136,7 @@ static void span_edges_set(uint32_t lo, uint32_t len, uint64_t h[2])
 static bool span_written(uint32_t lo, uint32_t len, const uint64_t h[2])
 {
     const uint32_t hi = lo + len, p0 = lo & ~4095u, pl = (hi - 1) & ~4095u;
-    static int whole = -1;                  /* debug: XBASED_HLE_PB_RTEDGE=0, every page by its bit (A/B) */
+    HLE_RUN_STATIC(int, whole, -1) /* debug: XBASED_HLE_PB_RTEDGE=0, every page by its bit (A/B) */
     if (whole < 0) {
         const char *e = getenv("XBASED_HLE_PB_RTEDGE");
         whole = e && !strcmp(e, "0");
@@ -1200,7 +1209,7 @@ static void obj_owns(PbObj *o)
 {
     const uint32_t head = hle_barrier_frees(o->d.pa, 1);
     if (head != o->frees_head && o->gpu_rows) {
-        static unsigned s_logged;
+        HLE_RUN_STATIC(unsigned, s_logged, 0)
         if (s_logged++ < 4) {
             hle_log("xbased-hle-pb", "target %u (%08x %ux%u): named again over a freed block: its rows drawn "
                     "counted from its next draw", o->id, o->d.pa, o->d.w, o->d.h);
@@ -1225,7 +1234,7 @@ static bool obj_freed(const PbObj *o)
     if (hle_barrier_frees(o->d.pa, obj_bytes(o)) == o->frees) {
         return false;
     }
-    static unsigned s_logged;
+    HLE_RUN_STATIC(unsigned, s_logged, 0)
     if (s_logged < 8) {
         s_logged++;
         hle_log("xbased-hle-pb", "surface %u (%08x %ux%u): its memory was freed since it was bound, its "
@@ -1310,7 +1319,7 @@ static uint32_t land_rows(const PbObj *o)
  * swaps and display starts around them */
 static bool rtlog_on(void)
 {
-    static int on = -1;
+    HLE_RUN_STATIC(int, on, -1)
     if (on < 0) {
         on = getenv("XBASED_HLE_PB_RTLOG") != NULL;
     }
@@ -1478,7 +1487,7 @@ static void writeback(uint32_t id)
  * only its stores (the barrier) */
 static void writeback_reads(uint32_t id, bool reads)
 {
-    static int cpu_wb = -1;
+    HLE_RUN_STATIC(int, cpu_wb, -1)
     if (cpu_wb < 0) {
         const char *e = getenv("XBASED_HLE_PB_CPUWB");
         cpu_wb = !(e && !strcmp(e, "0"));
@@ -1539,18 +1548,36 @@ static void writeback_reads(uint32_t id, bool reads)
  * against the corner of the main depth buffer as the frame's first draws
  * leave it; the corner kept what a pass drawn once as the race loaded had
  * written there, and each car lost its shadow's middle where that pass had
- * been nearer (#719). */
+ * been nearer (#719).
+ *
+ * Written there since some other way (another pitch or format, a texture's
+ * faces, a view), the one bound is left as before, unless one of these that
+ * covers its whole corner wrote after that: what was written before it is
+ * in it. Midtown Madness 3 at night draws small swizzled targets with depth
+ * buffers at that memory before the scene, then its 48 x 30 brightness
+ * sample with the scene's depth buffer: the 48 x 30 one never took the
+ * scene's corner, and the scene's took it back stale after the sample, a
+ * black square in the picture's corner wherever the depth was read (#789). */
 static void ds_shared_corner(void)
 {
     PbObj *x = g_pd.ds_obj;
     if (!x || x->id != g_pd.ds || !x->d.pitch || x->owner || x->d.parent) {
         return;
     }
+    /* the newest of these covering the whole corner: what is older is in it */
+    uint64_t base = 0;
+    for (unsigned i = 0; i < g_pd.nobjs; i++) {
+        const PbObj *o = &g_pd.objs[i];
+        if (o != x && o->d.pa == x->d.pa && o->written > MAX(x->written, base) && !o->owner && !o->d.parent &&
+            o->d.pitch == x->d.pitch && o->d.xfmt == x->d.xfmt && o->d.w >= x->d.w && o->d.h >= x->d.h) {
+            base = o->written;
+        }
+    }
     const PbObj *newer[8];
     unsigned n = 0;
     for (unsigned i = 0; i < g_pd.nobjs; i++) {
         const PbObj *o = &g_pd.objs[i];
-        if (o == x || o->d.pa != x->d.pa || o->written <= x->written) {
+        if (o == x || o->d.pa != x->d.pa || o->written <= MAX(x->written, base ? base - 1 : 0)) {
             continue;
         }
         if (o->owner || o->d.parent || o->d.pitch != x->d.pitch || o->d.xfmt != x->d.xfmt || n == 8) {
@@ -1648,7 +1675,7 @@ static void zalias(void)
     hle_fe_commit();
     g_pd.za_rt = ro->id;
     g_pd.za_ds = zo->id;
-    static unsigned s_logged;
+    HLE_RUN_STATIC(unsigned, s_logged, 0)
     if (s_logged++ < 4) {
         hle_log("xbased-hle-pb", "colour target %u over depth buffer %u (%08x %ux%u): its blue is the "
                 "stencil", ro->id, zo->id, zo->d.pa, zo->d.w, zo->d.h);
@@ -1928,7 +1955,7 @@ static void obj_native(uint32_t id)
         g_native[g_nnative].h = o->d.h;
         g_nnative++;
     }
-    static unsigned s_logged;
+    HLE_RUN_STATIC(unsigned, s_logged, 0)
     if (s_logged++ < 16) {
         hle_log("xbased-hle-pb", "surface %u (%08x %ux%u fmt %02x): a filter's taps read it, at guest resolution",
                 o->id, o->d.pa, o->d.w, o->d.h, o->d.xfmt);
@@ -2126,7 +2153,7 @@ static void sync_rt(void)
                 v->xclip = 1;
                 v->xn = k;
             } else {
-                static unsigned s_logged;
+                HLE_RUN_STATIC(unsigned, s_logged, 0)
                 if (s_logged++ < 4) {
                     hle_log("xbased-hle-pb", "window clip: %u exclusive rectangles leave more than %u parts, "
                             "not clipped", nex, HLE_XCLIP_MAX);
@@ -2457,7 +2484,7 @@ static void swap(void)
         PbObj *f = obj_of(g_pd.frame_rt);
         const uint32_t so = f && f->written > g_pd.swap_wseq ? 0 : scanout_object(fo->d.pa);
         if (so) {
-            static bool s_logged;
+            HLE_RUN_STATIC(bool, s_logged, 0)
             if (!s_logged) {
                 s_logged = true;
                 hle_log("xbased-hle-pb", "swap: frame buffer %08x shown as the video mode lays it out "
@@ -2477,7 +2504,7 @@ static void swap(void)
      * frame buffer itself) */
     PbObj *fb = ax == 1 && ay == 1 ? frame_after(fo) : NULL;
     if (fb) {
-        static bool s_logged;
+        HLE_RUN_STATIC(bool, s_logged, 0)
         if (!s_logged) {
             s_logged = true;
             hle_log("xbased-hle-pb", "swap: frame buffer %08x drawn after the target bound (%08x %ux%u): "
@@ -2549,8 +2576,10 @@ int64_t hle_pbd_frame_us(void)
  * left out). */
 static void fps_log(void)
 {
-    static int64_t s_t0, s_last;
-    static unsigned s_n, s_n0;
+    HLE_RUN_STATIC(int64_t, s_t0, 0)
+    HLE_RUN_STATIC(int64_t, s_last, 0)
+    HLE_RUN_STATIC(unsigned, s_n, 0)
+    HLE_RUN_STATIC(unsigned, s_n0, 0)
     const int64_t now = g_get_monotonic_time();
     if (s_last && now - s_last < 200000) {
         const int64_t f = __atomic_load_n(&g_frame_us, __ATOMIC_RELAXED);
@@ -2671,7 +2700,7 @@ void hle_pbd_display(uint32_t pa, bool flip)
     }
     uint32_t id = object_at(pa & 0x0FFFFFFFu);
     if (!id) {
-        static unsigned s_logged;
+        HLE_RUN_STATIC(unsigned, s_logged, 0)
         if (s_logged++ < 4) {
             hle_log("xbased-hle-pb", "display start %08x: no render target there (not shown)", pa);
         }
@@ -2758,7 +2787,7 @@ bool hle_pbd_scan_due(void)
 void hle_pbd_scanout(void)
 {
     if (rtlog_on() && g_pd.on) {
-        static int64_t s_logged_for;        /* once an idle period */
+        HLE_RUN_STATIC(int64_t, s_logged_for, 0) /* once an idle period */
         const PbObj *o = obj_of(g_pd.shown_id);
         if (s_logged_for != g_pd.shown_ns) {
             s_logged_for = g_pd.shown_ns;
@@ -2871,7 +2900,7 @@ void hle_pbd_gamma(const uint8_t rgb[3][256])
     c->immediate = 1;
     memcpy(c->rgb, rgb, sizeof(c->rgb));
     hle_fe_commit();
-    static unsigned s_logged;
+    HLE_RUN_STATIC(unsigned, s_logged, 0)
     if (s_logged++ < 4) {
         hle_log("xbased-hle-pb", "gamma ramp r=%u,%u,%u,%u g=%u,%u b=%u,%u", rgb[0][0], rgb[0][64],
                 rgb[0][128], rgb[0][255], rgb[1][128], rgb[1][255], rgb[2][128], rgb[2][255]);
@@ -2903,7 +2932,7 @@ static void overlay_key(HleCmdOverlay *c, const HleSurfDesc *sd)
         c->key[i] = (float)((k >> shift[i]) & ((1u << bits[i]) - 1)) / top;
         c->tol[i] = 0.5f / top;
     }
-    static uint32_t s_logged = UINT32_MAX;
+    HLE_RUN_STATIC(uint32_t, s_logged, UINT32_MAX)
     if (s_logged != k) {
         s_logged = k;
         hle_log("xbased-hle-pb", "overlay: colour key %08x (%u bits a pixel): shown only over the frame's "
@@ -3008,7 +3037,7 @@ void hle_pbd_overlay(bool show)
         fps_log();
         g_pd.epoch++;
     }
-    static unsigned s_logged;
+    HLE_RUN_STATIC(unsigned, s_logged, 0)
     if (s_logged++ < 4 || g_dlog_left > 0) {
         hle_log("xbased-hle-pb", "overlay %s: %ux%u -> %d,%d-%d,%d", on ? "on" : "off", w, h,
                 on ? dst[0] : 0, on ? dst[1] : 0, on ? dst[2] : 0, on ? dst[3] : 0);
@@ -3029,7 +3058,7 @@ void hle_pb_flipped(uint32_t start)
      * 9-14 ms on, and juddered). The swap that comes is marked flipped, for
      * when no flip follows it (hle_pbd_scanout). */
     const uint32_t pa = start & 0x0FFFFFFFu;
-    static unsigned s_next;
+    HLE_RUN_STATIC(unsigned, s_next, 0)
     if (pa && !display_start(pa)) {
         __atomic_store_n(&g_disp_starts[s_next++ % ARRAY_SIZE(g_disp_starts)], pa, __ATOMIC_RELEASE);
     }
@@ -3963,8 +3992,8 @@ static int cmp_u64(const void *a, const void *b)
  * its id. */
 static void tex_evict(void)
 {
-    static uint64_t when[TEX_SLOTS];
-    static PbTex keep[TEX_SLOTS];
+    HLE_RUN_ARRAY(uint64_t, when, [TEX_SLOTS])
+    HLE_RUN_ARRAY(PbTex, keep, [TEX_SLOTS])
     unsigned n = 0, nkeep = 0;
     for (unsigned i = 0; i < TEX_SLOTS; i++) {
         if (g_pd.tex[i].id) {
@@ -4326,7 +4355,7 @@ static uint32_t target_part(uint32_t pa, uint32_t code, const HleFmtInfo *fi, ui
     }
     const bool whole = w >= dst->d.w && h >= dst->d.h;
     if (ch < h) {
-        static unsigned s_told;
+        HLE_RUN_STATIC(unsigned, s_told, 0)
         if (s_told++ < 4) {
             hle_log("xbased-hle-pb", "texture %08x %ux%u: rows %u.. of target %u (%ux%u), %u of them past its end "
                     "(first 4 logged)", pa, w, h, y, src->id, src->d.w, src->d.h, h - ch);
@@ -4412,7 +4441,7 @@ static PbObj *grow_target(PbObj *o, uint32_t th)
         coh_drawn(t);
     }
     t->bound = ++g_pd.binds;                /* the one bound last there (object_at) */
-    static unsigned s_logged;
+    HLE_RUN_STATIC(unsigned, s_logged, 0)
     if (s_logged++ < 8) {
         hle_log("xbased-hle-pb", "surface %u (%08x %ux%u): sampled as %u rows, made that tall (%u)", oid,
                 t->d.pa, ow, oh, th, id);
@@ -4610,7 +4639,7 @@ static uint32_t texture(unsigned s, bool *unset, bool *lin, bool *zcol)
     /* signed channels (SET_TEXTURE_FILTER 31:28) in a format of 8-bit ones:
      * a texture of its own, its bytes flipped where defined (hle_tex_sign_xor),
      * so the host's filtering and mipmaps blend them as signed values */
-    static int nosign = -1;                 /* debug: XBASED_HLE_TEXSIGN=0 (vk/draw.c), as defined */
+    HLE_RUN_STATIC(int, nosign, -1) /* debug: XBASED_HLE_TEXSIGN=0 (vk/draw.c), as defined */
     if (nosign < 0) {
         const char *e = getenv("XBASED_HLE_TEXSIGN");
         nosign = e && !strcmp(e, "0");
@@ -4811,8 +4840,8 @@ static void state(void)
  * skinning mode and the first two attributes' formats (position, weights) */
 static void drawlog(const HleCmdDraw *d, bool ff)
 {
-    static HleProp prop;
-    static uint64_t polled_epoch = UINT64_MAX;
+    HLE_RUN_STATIC(HleProp, prop, {0})
+    HLE_RUN_STATIC(uint64_t, polled_epoch, UINT64_MAX)
     char v[NC_PROP_VALUE_MAX];
     /* looked at once a frame (or 4 ms of draws: a title that never flips
      * too): every 256 draws, the environment's lookup it comes to was 1% of
@@ -4874,7 +4903,7 @@ static void kick(void)
  * every visibility test reports all its pixels passed (pbmode.c) */
 bool hle_pbd_novis(void)
 {
-    static int off = -1;
+    HLE_RUN_STATIC(int, off, -1)
     if (off < 0) {
         const char *e = getenv("XBASED_HLE_PB_NOVIS");
         off = e && !strcmp(e, "1");
@@ -4886,7 +4915,7 @@ bool hle_pbd_novis(void)
  * (default 4; 0: none, a frame's swap submits) */
 static int64_t kick_interval_ns(void)
 {
-    static int64_t ns = -1;
+    HLE_RUN_STATIC(int64_t, ns, -1)
     if (ns < 0) {
         const char *e = getenv("XBASED_HLE_PB_KICK_MS");
         ns = e ? (int64_t)atoi(e) * 1000000 : 4000000;
@@ -5034,7 +5063,7 @@ static unsigned writeback_range(uint32_t pa, uint32_t end, bool gpu_newer, const
     if (gpu_newer) {
         /* (Tomb Raider: Legend writes its front buffer every frame: the first
          * few, then one in 1024, not 20 lines a second) */
-        static unsigned s_calls;
+        HLE_RUN_STATIC(unsigned, s_calls, 0)
         if (s_calls < 8 || s_calls % 1024 == 0) {
             hle_log("xbased-hle-pb", "%s: %u surfaces written back, %u whose memory is newer kept (%u so far)",
                     what, n, kept, s_calls + 1);
@@ -5409,22 +5438,85 @@ static void fogc_inputs(uint32_t p, uint32_t vsize, float in[ATTRS][4])
     }
 }
 
+/* Programs run on the CPU (nv2a_vsh_cpu): state programs, and a vertex's
+ * outputs for the fog carry-over. Its parser leaves ARL's output, A0, with
+ * an empty write mask, so A0 stayed 0 and every c[A0 + n] read c[n]: NBA
+ * Jam's shadow program picks its light's projection by A0 (c[A0 + 96..99],
+ * c30..c33 for the first light) and took a bone's rows instead, each
+ * player's shadow a long wedge across the court (#292, #753). Parsed here,
+ * ARL writes A0, and a relative read is held to the constants as the GPU's
+ * programs are (vsh.c): the constants run with VSH_PAD rows of room before
+ * and after them, copies of c0 and c191 once an ARL runs, and A0 kept
+ * within them. */
+#define VSH_PAD HLE_VSH_CONSTANTS
+
+static bool vsh_cpu_parse(Nv2aVshProgram *prog, const uint32_t *tokens, uint32_t n)
+{
+    if (nv2a_vsh_parse_program(prog, tokens, n) != NV2AVPR_SUCCESS) {
+        return false;
+    }
+    for (uint32_t s = 0; s < n; s++) {
+        if (prog->steps[s].mac.opcode == NV2AOP_ARL) {
+            prog->steps[s].mac.outputs[0].writemask = NV2AWM_X;
+        }
+    }
+    prog->steps[n - 1].is_final = true;     /* (a run never goes past the slots it was given) */
+    return true;
+}
+
+/* one run of prog, st's constants with VSH_PAD rows of room on each side;
+ * the constants it writes marked in wrote, when given */
+static void vsh_cpu_run(Nv2aVshExecutionState *st, const Nv2aVshProgram *prog, bool *wrote)
+{
+    float *const c = st->context_regs;
+    bool padded = false;
+    for (const Nv2aVshStep *s = prog->steps;; s++) {
+        nv2a_vsh_emu_apply(st, s);
+        bool edge = false;
+        const Nv2aVshOutput *outs[4] = { &s->mac.outputs[0], &s->mac.outputs[1], &s->ilu.outputs[0],
+                                         &s->ilu.outputs[1] };
+        for (unsigned o = 0; o < 4; o++) {
+            if (outs[o]->type == NV2ART_CONTEXT && outs[o]->index < HLE_VSH_CONSTANTS) {
+                if (wrote) {
+                    wrote[outs[o]->index] = true;
+                }
+                edge |= outs[o]->index == 0 || outs[o]->index == HLE_VSH_CONSTANTS - 1;
+            }
+        }
+        if (s->mac.opcode == NV2AOP_ARL) {
+            st->address_reg[0] = fminf(fmaxf(st->address_reg[0], -(float)VSH_PAD), (float)VSH_PAD);
+            edge |= !padded;
+            padded = true;
+        }
+        if (padded && edge) {
+            for (unsigned r = 1; r <= VSH_PAD; r++) {
+                memcpy(c - 4 * r, c, 16);
+                memcpy(c + 4 * (HLE_VSH_CONSTANTS - 1 + r), c + 4 * (HLE_VSH_CONSTANTS - 1), 16);
+            }
+        }
+        if (s->is_final) {
+            break;
+        }
+    }
+}
+
 /* program prog run for one vertex: the place's oFog.x what it leaves */
 static void fogc_exec(const Nv2aVshProgram *prog, float in[ATTRS][4], const uint32_t consts[HLE_VSH_CONSTANTS][4],
                       float *place)
 {
-    static Nv2aVshCPUFullExecutionState es;
-    _Static_assert(sizeof(es.context_regs) == sizeof(g_pd.consts), "constants");
+    HLE_RUN_STATIC(Nv2aVshCPUFullExecutionState, es, {0})
+    HLE_RUN_ARRAY(float, k, [(HLE_VSH_CONSTANTS + 2 * VSH_PAD) * 4])
     _Static_assert(sizeof(es.input_regs) == sizeof(g_pd.cur), "attributes");
     Nv2aVshExecutionState st = nv2a_vsh_emu_initialize_full_execution_state(&es);
+    st.context_regs = k + 4 * VSH_PAD;
     memcpy(es.input_regs, in, sizeof(es.input_regs));
-    memcpy(es.context_regs, consts, sizeof(es.context_regs));
+    memcpy(st.context_regs, consts, sizeof(g_pd.consts));
     for (unsigned o = 0; o < 13; o++) {
         es.output_regs[4 * o + 0] = es.output_regs[4 * o + 1] = es.output_regs[4 * o + 2] = 0.0f;
         es.output_regs[4 * o + 3] = 1.0f;
     }
     es.output_regs[4 * NV2AOR_FOG_COORD] = isnan(*place) ? 0.0f : *place;
-    nv2a_vsh_emu_execute(&st, (Nv2aVshProgram *)prog);
+    vsh_cpu_run(&st, prog, NULL);
     *place = es.output_regs[4 * NV2AOR_FOG_COORD];
 }
 
@@ -5460,7 +5552,7 @@ static unsigned fogc_prog(uint64_t h)
     while (start + ns < HLE_VSH_MAX_SLOTS && !(g_pd.pmem[start + ns++][3] & 1)) {
     }
     bool ok = start < HLE_VSH_MAX_SLOTS &&
-              nv2a_vsh_parse_program(&g_fogc.p[i].prog, g_pd.pmem[start], ns) == NV2AVPR_SUCCESS;
+              vsh_cpu_parse(&g_fogc.p[i].prog, g_pd.pmem[start], ns);
     bool writes = false;
     for (uint32_t s = 0; ok && s < ns; s++) {
         const Nv2aVshStep *st = &g_fogc.p[i].prog.steps[s];
@@ -5521,19 +5613,129 @@ static struct {
     uint32_t n, vsize;
 } g_inl;
 
+/* The vertices of the array draw being emitted: each binding's copy in the
+ * arena, from the vertex at index lo on (draw_arrays; NULL: not copied
+ * whole) */
+static struct {
+    bool on;
+    uint8_t *dst[HLE_DRAW_MAX_BIND];
+    uint32_t lo;
+} g_arr;
+
+/* The draw being emitted: its vertex count where its vertices were copied to
+ * the arena (inline or arrays, 0: neither), and vertex v's attribute a there
+ * (NULL: not there) */
+static uint32_t copy_nv(void)
+{
+    return g_inl.dst ? g_inl.n : g_arr.on ? g_pd.nidx : 0;
+}
+
+static uint8_t *copy_attr(const HleCmdDraw *d, uint32_t v, unsigned a)
+{
+    if (g_inl.dst) {
+        return g_inl.dst + (size_t)v * g_inl.vsize + (d->attr[a] >> 16);
+    }
+    const unsigned b = (d->attr[a] >> 8) & 0xFF;
+    if (!g_arr.on || !(d->attr[a] & 0xFF) || b >= d->nbind || !g_arr.dst[b] || g_pd.idx[v] == JOIN_SEP ||
+        g_pd.idx[v] < g_arr.lo) {
+        return NULL;
+    }
+    return g_arr.dst[b] + (size_t)(g_pd.idx[v] - g_arr.lo) * d->bind_stride[b] + (d->attr[a] >> 16);
+}
+
 /* program pr run for one vertex's inputs: its outputs (NV2AOR_*) */
 static void vtx_run(const Nv2aVshProgram *pr, float in[ATTRS][4], float out[13][4])
 {
-    static Nv2aVshCPUFullExecutionState es;
+    HLE_RUN_STATIC(Nv2aVshCPUFullExecutionState, es, {0})
+    HLE_RUN_ARRAY(float, k, [(HLE_VSH_CONSTANTS + 2 * VSH_PAD) * 4])
     Nv2aVshExecutionState st = nv2a_vsh_emu_initialize_full_execution_state(&es);
+    st.context_regs = k + 4 * VSH_PAD;
     memcpy(es.input_regs, in, sizeof(es.input_regs));
-    memcpy(es.context_regs, g_pd.consts, sizeof(es.context_regs));
+    memcpy(st.context_regs, g_pd.consts, sizeof(g_pd.consts));
     for (unsigned o = 0; o < 13; o++) {
         es.output_regs[4 * o + 0] = es.output_regs[4 * o + 1] = es.output_regs[4 * o + 2] = 0.0f;
         es.output_regs[4 * o + 3] = 1.0f;
     }
-    nv2a_vsh_emu_execute(&st, (Nv2aVshProgram *)pr);
+    vsh_cpu_run(&st, pr, NULL);
     memcpy(out, es.output_regs, 13 * 4 * sizeof(float));
+}
+
+/* A filter's pass of one quad over the whole target (size), its taps (the
+ * stages in taps) each moving a texel (unit, in its coordinates) a pixel:
+ * at[s], where the first pixel's centre reads along x and y (in texels, from
+ * the first texel's centre); in and out the corners' inputs and outputs, the
+ * program run on the CPU. False when the draw isn't such a pass. */
+static bool taps_quad(uint64_t prog, unsigned taps, const float size[2], const float unit[2], float at[4][2],
+                      float in[4][ATTRS][4], float out[4][13][4])
+{
+    const bool strip = g_pd.prim == NV2A_PRIM_TRIANGLE_STRIP;   /* or a quad, a fan (7) */
+    if (copy_nv() != 4 || (g_pd.prim != NV2A_PRIM_QUADS && g_pd.prim != 7u && !strip)) {
+        return false;
+    }
+    const unsigned pi = fogc_prog(prog);
+    if (!g_fogc.p[pi].ok) {
+        return false;
+    }
+    for (unsigned v = 0; v < 4; v++) {
+        fogc_inputs(v, g_inl.vsize, in[v]);
+        vtx_run(&g_fogc.p[pi].prog, in[v], out[v]);
+    }
+    /* the corners where they are drawn (the shaders' 1/32 back), one w, a
+     * rectangle over the whole target */
+    float lo[2] = { 1e30f, 1e30f }, hi[2] = { -1e30f, -1e30f };
+    for (unsigned v = 0; v < 4; v++) {
+        if (out[v][NV2AOR_POS][3] != out[0][NV2AOR_POS][3]) {
+            return false;
+        }
+        for (unsigned a = 0; a < 2; a++) {
+            lo[a] = MIN(lo[a], out[v][NV2AOR_POS][a] - 0.03125f);
+            hi[a] = MAX(hi[a], out[v][NV2AOR_POS][a] - 0.03125f);
+        }
+    }
+    for (unsigned a = 0; a < 2; a++) {
+        if (fabsf(lo[a]) > 0.0625f || fabsf(hi[a] - size[a]) > 0.0625f) {
+            return false;
+        }
+        for (unsigned v = 0; v < 4; v++) {
+            const float p = out[v][NV2AOR_POS][a] - 0.03125f;
+            if (p != lo[a] && p != hi[a]) {
+                return false;
+            }
+        }
+    }
+    unsigned corners = 0;
+    for (unsigned v = 0; v < 4; v++) {
+        const unsigned cx = out[v][NV2AOR_POS][0] - 0.03125f == hi[0];
+        const unsigned cy = out[v][NV2AOR_POS][1] - 0.03125f == hi[1];
+        corners |= 1u << (cx | cy << 1);
+    }
+    const unsigned far = strip ? 3u : 2u;   /* the corner across from the first: the quad covered */
+    if (corners != 0xFu || out[0][NV2AOR_POS][0] == out[far][NV2AOR_POS][0] ||
+        out[0][NV2AOR_POS][1] == out[far][NV2AOR_POS][1]) {
+        return false;
+    }
+    /* each tap along each axis: a texel a pixel, the same along the other
+     * axis, and where the first pixel's centre reads (from the first
+     * texel's centre, in texels) */
+    for (unsigned s = 0; s < 4; s++) {
+        for (unsigned a = 0; a < 2 && (taps >> s & 1); a++) {
+            float c_lo = NAN, c_hi = NAN;
+            for (unsigned v = 0; v < 4; v++) {
+                const float c = out[v][NV2AOR_TEX0 + s][a] * unit[a];
+                float *side = out[v][NV2AOR_POS][a] - 0.03125f == lo[a] ? &c_lo : &c_hi;
+                if (!isnan(*side) && *side != c) {
+                    return false;
+                }
+                *side = c;
+            }
+            const float rate = (c_hi - c_lo) / (hi[a] - lo[a]);
+            if (fabsf(rate - 1.0f) > 1e-4f) {
+                return false;
+            }
+            at[s][a] = c_lo + (0.5f - lo[a]) * rate - 0.5f;
+        }
+    }
+    return true;
 }
 
 /* A blur's pass over a target of its source's size whose taps (the stages
@@ -5566,72 +5768,11 @@ static void comb_taps(HleCmdDraw *d, uint64_t prog)
             return;                         /* one texture, bilinear (SET_TEXTURE_FILTER's MAG) */
         }
     }
-    const unsigned pi = fogc_prog(prog);
-    if (!g_fogc.p[pi].ok) {
-        return;
-    }
-    float in[4][ATTRS][4], out[4][13][4];
-    for (unsigned v = 0; v < 4; v++) {
-        fogc_inputs(v, g_inl.vsize, in[v]);
-        vtx_run(&g_fogc.p[pi].prog, in[v], out[v]);
-    }
-    /* the corners where they are drawn (the shaders' 1/32 back), one w, a
-     * rectangle over the whole target */
-    float lo[2] = { 1e30f, 1e30f }, hi[2] = { -1e30f, -1e30f };
-    for (unsigned v = 0; v < 4; v++) {
-        if (out[v][NV2AOR_POS][3] != out[0][NV2AOR_POS][3]) {
-            return;
-        }
-        for (unsigned a = 0; a < 2; a++) {
-            lo[a] = MIN(lo[a], out[v][NV2AOR_POS][a] - 0.03125f);
-            hi[a] = MAX(hi[a], out[v][NV2AOR_POS][a] - 0.03125f);
-        }
-    }
     const float size[2] = { (float)rt->d.w, (float)rt->d.h };
-    for (unsigned a = 0; a < 2; a++) {
-        if (fabsf(lo[a]) > 0.0625f || fabsf(hi[a] - size[a]) > 0.0625f) {
-            return;
-        }
-        for (unsigned v = 0; v < 4; v++) {
-            const float p = out[v][NV2AOR_POS][a] - 0.03125f;
-            if (p != lo[a] && p != hi[a]) {
-                return;
-            }
-        }
-    }
-    unsigned corners = 0;
-    for (unsigned v = 0; v < 4; v++) {
-        const unsigned cx = out[v][NV2AOR_POS][0] - 0.03125f == hi[0];
-        const unsigned cy = out[v][NV2AOR_POS][1] - 0.03125f == hi[1];
-        corners |= 1u << (cx | cy << 1);
-    }
-    const unsigned far = strip ? 3u : 2u;   /* the corner across from the first: the quad covered */
-    if (corners != 0xFu || out[0][NV2AOR_POS][0] == out[far][NV2AOR_POS][0] ||
-        out[0][NV2AOR_POS][1] == out[far][NV2AOR_POS][1]) {
-        return;
-    }
-    /* each tap along each axis: a texel a pixel, the same along the other
-     * axis, and where the first pixel's centre reads (from the first
-     * texel's centre, in texels) */
     const float unit[2] = { d->tex_lin >> s0 & 1 ? 1.0f : size[0], d->tex_lin >> s0 & 1 ? 1.0f : size[1] };
-    float at[4][2] = { { 0 } };
-    for (unsigned s = 0; s < 4; s++) {
-        for (unsigned a = 0; a < 2 && (taps >> s & 1); a++) {
-            float c_lo = NAN, c_hi = NAN;
-            for (unsigned v = 0; v < 4; v++) {
-                const float c = out[v][NV2AOR_TEX0 + s][a] * unit[a];
-                float *side = out[v][NV2AOR_POS][a] - 0.03125f == lo[a] ? &c_lo : &c_hi;
-                if (!isnan(*side) && *side != c) {
-                    return;
-                }
-                *side = c;
-            }
-            const float rate = (c_hi - c_lo) / (hi[a] - lo[a]);
-            if (fabsf(rate - 1.0f) > 1e-4f) {
-                return;
-            }
-            at[s][a] = c_lo + (0.5f - lo[a]) * rate - 0.5f;
-        }
+    float in[4][ATTRS][4], out[4][13][4], at[4][2] = { { 0 } };
+    if (!taps_quad(prog, taps, size, unit, at, in, out)) {
+        return;
     }
     /* the axis whose taps are at texel centres two texels apart, the other
      * axis the same for all of them */
@@ -5691,11 +5832,134 @@ static void comb_taps(HleCmdDraw *d, uint64_t prog)
             memcpy(p, &f, 4);
         }
     }
-    static unsigned s_told;
+    HLE_RUN_STATIC(unsigned, s_told, 0)
     if (s_told++ < 4) {
         hle_log("xbased-hle-pb", "blur pass into surface %u (%ux%u): its taps of surface %u two texels apart at "
                 "texel centres, moved half a texel %s (first 4 logged)", rt->id, rt->d.w, rt->d.h, src->id,
                 axis ? "down" : "right");
+    }
+}
+
+/* d's image at the resolution scale (vk/surf.c surf_scale): not a small
+ * swizzled one, a linear one of half a frame or less, nor one at guest
+ * resolution (obj_native) */
+static bool at_scale(const HleSurfDesc *d)
+{
+    const bool small = !d->role && !d->pitch && !d->parent && d->faces <= 1 && MAX(d->w, d->h) <= 128;
+    const bool half = d->pitch && !d->role && !d->parent && d->w <= 360 && d->h <= 288;
+    return !d->native && !small && !half && MAX(d->w, d->h) <= 2048;
+}
+
+/* A pass copying a target into another of its size, both at the resolution
+ * scale, whose taps (the stages reading the one texture, d->taps) read it
+ * point sampled a whole number of texels apart: each pixel a blend of guest
+ * pixels side by side. Blinx: The Time Sweeper softens its frame as it copies
+ * it to the frame buffer, each pixel half itself and half the one to its
+ * left: at 1x a slight blur, scaled two sharp copies of the scene a guest
+ * pixel apart, a second outline beside Blinx and everything round him
+ * (#799), where the Xbox One X shows the scene clean. Scaled, the taps come
+ * closer by the scale round their middle, a host pixel apart where the
+ * console's are a guest pixel apart. Quads whose texture coordinates the
+ * program passes on, their vertices copied to the arena (inline or arrays). */
+static void point_taps(HleCmdDraw *d, uint64_t prog)
+{
+    const PbObj *rt = g_pd.rt_obj;
+    const unsigned taps = d->taps & 0xFu;
+    const int scale = MIN(hle_host_render_scale(), 8);
+    if (scale <= 1 || !rt || __builtin_popcount(taps) < 2 || !copy_nv()) {
+        return;
+    }
+    const unsigned s0 = (unsigned)__builtin_ctz(taps);
+    const PbObj *src = obj_of(d->tex[s0]);
+    if (!src || src->d.w != rt->d.w || src->d.h != rt->d.h || !at_scale(&src->d) || !at_scale(&rt->d)) {
+        return;
+    }
+    for (unsigned s = 0; s < 4; s++) {
+        const uint32_t f = R(0x1B14 + 64 * s);
+        if ((taps >> s & 1) && (d->tex[s] != d->tex[s0] || ((f >> 24) & 0xF) != 1 || !((f >> 16) & 1))) {
+            return;                         /* one texture, point sampled (SET_TEXTURE_FILTER's MAG 1, MIN a box) */
+        }
+    }
+    const float size[2] = { (float)rt->d.w, (float)rt->d.h };
+    const float unit[2] = { d->tex_lin >> s0 & 1 ? 1.0f : size[0], d->tex_lin >> s0 & 1 ? 1.0f : size[1] };
+    float in[4][ATTRS][4], out[4][13][4], at[4][2] = { { 0 } };
+    if (!taps_quad(prog, taps, size, unit, at, in, out)) {
+        return;
+    }
+    /* whole texels apart, not all on one */
+    bool apart = false;
+    for (unsigned s = 0; s < 4; s++) {
+        for (unsigned a = 0; a < 2 && (taps >> s & 1); a++) {
+            const float o = at[s][a] - at[s0][a];
+            if (fabsf(o - roundf(o)) > 1e-3f) {
+                return;
+            }
+            apart |= fabsf(o) > 0.5f;
+        }
+    }
+    if (!apart) {
+        return;
+    }
+    /* the program passes each tap's coordinates on from a float attribute
+     * (v9 + stage, else the first that has them), each vertex's own bytes in
+     * the arena */
+    uint8_t *at_v[4][4] = { { NULL } };
+    for (unsigned s = 0; s < 4; s++) {
+        if (!(taps >> s & 1)) {
+            continue;
+        }
+        unsigned ai = ATTRS;
+        for (unsigned j = 0; j < ATTRS && ai == ATTRS; j++) {
+            const unsigned a = (9 + s + j) % ATTRS;
+            const uint32_t fmt = R(NV097_SET_VERTEX_DATA_ARRAY_FORMAT + 4 * a);
+            bool same = a && (fmt & 0xF) == 2 && ((fmt >> 4) & 0xF) >= 2;
+            for (unsigned v = 0; v < 4 && same; v++) {
+                same = out[v][NV2AOR_TEX0 + s][0] == in[v][a][0] && out[v][NV2AOR_TEX0 + s][1] == in[v][a][1];
+            }
+            ai = same ? a : ATTRS;
+        }
+        if (ai == ATTRS) {
+            return;
+        }
+        for (unsigned v = 0; v < 4; v++) {
+            if (!(at_v[v][s] = copy_attr(d, v, ai))) {
+                return;
+            }
+            for (unsigned w = 0; w <= v; w++) {
+                for (unsigned t2 = 0; t2 < 4; t2++) {
+                    const uint8_t *q = at_v[w][t2];
+                    if (q && (w != v || t2 != s) && q < at_v[v][s] + 8 && at_v[v][s] < q + 8) {
+                        return;             /* (bytes another tap or vertex has too) */
+                    }
+                }
+            }
+        }
+    }
+    const float k = 1.0f / (float)scale;
+    for (unsigned v = 0; v < 4; v++) {
+        float c[4][2], mid[2] = { 0.0f, 0.0f };
+        const float nt = (float)__builtin_popcount(taps);
+        for (unsigned s = 0; s < 4; s++) {
+            if (taps >> s & 1) {
+                memcpy(c[s], at_v[v][s], 8);
+                mid[0] += c[s][0] / nt;
+                mid[1] += c[s][1] / nt;
+            }
+        }
+        for (unsigned s = 0; s < 4; s++) {
+            if (taps >> s & 1) {
+                for (unsigned a = 0; a < 2; a++) {
+                    c[s][a] = mid[a] + (c[s][a] - mid[a]) * k;
+                }
+                memcpy(at_v[v][s], c[s], 8);
+            }
+        }
+    }
+    HLE_RUN_STATIC(unsigned, s_told, 0)
+    if (s_told++ < 4) {
+        hle_log("xbased-hle-pb", "copy into surface %u (%ux%u): its %d point taps of surface %u a guest pixel "
+                "apart or more, brought %dx closer (first 4 logged)", rt->id, rt->d.w, rt->d.h,
+                __builtin_popcount(taps), src->id, scale);
     }
 }
 
@@ -5897,7 +6161,7 @@ static void emit(HleCmdDraw *d)
          * writes between the GPU's passes (hle_pbd_idle) */
         if (!ro->cpu_between && ro->cpu_mid > g_pd.show_wseq) {
             ro->cpu_between = true;
-            static unsigned s_logged;
+            HLE_RUN_STATIC(unsigned, s_logged, 0)
             if (s_logged++ < 4) {
                 hle_log("xbased-hle-pb", "target %u (%08x %ux%u): the CPU writes rows the GPU drew between its passes: "
                         "its image lands at each pass's end", ro->id, ro->d.pa, ro->d.w, ro->d.h);
@@ -5949,6 +6213,7 @@ static void emit(HleCmdDraw *d)
     }
     if (!ff && d->taps) {
         comb_taps(d, prog);
+        point_taps(d, prog);
     }
     state();
     uint32_t zf = (R(NV097_SET_SURFACE_FORMAT) >> 4) & 0xF;
@@ -5992,7 +6257,7 @@ static void emit(HleCmdDraw *d)
         const float zs = d->zscale;
         const float zn = z * zs + z * (zs == 0x1p-24f || zs == 0x1p-16f ? zs * zs : 0.0f);
         d->zconst = zn >= 0.0f && zn <= 1.0f ? zn : -1.0f;  /* (past the planes: culled, as before) */
-        static bool said;
+        HLE_RUN_STATIC(bool, said, 0)
         if (!said && d->zconst >= 0.0f) {
             said = true;
             hle_log("xbased-hle-pb", "zconst: a program's draws at one depth (viewport MinZ = MaxZ, %g): that depth "
@@ -6115,7 +6380,7 @@ void hle_pbd_boundary(uint64_t value)
  * position moves the draw's depth. */
 static void vbrace(uint32_t from, uint32_t len, uint32_t stride, int posoff, const uint8_t *copy)
 {
-    static int on = -1;
+    HLE_RUN_STATIC(int, on, -1)
     if (on < 0) {
         const char *e = getenv("XBASED_HLE_PB_VBRACE");
         on = e && atoi(e) > 0;
@@ -6123,13 +6388,14 @@ static void vbrace(uint32_t from, uint32_t len, uint32_t stride, int posoff, con
     if (!on) {
         return;
     }
-    static struct {
+    typedef struct {
         uint32_t from, len;
         uint64_t swap, draw, h, hp;
         int64_t ns;
         uint32_t get, put;
-    } t[256];
-    static unsigned logged;
+    } Seen;
+    HLE_RUN_ARRAY(Seen, t, [256])
+    HLE_RUN_STATIC(unsigned, logged, 0)
     const int64_t now = hle_now_ns();
     uint32_t get, put;
     hle_pb_debug_pos(&get, &put);
@@ -6165,11 +6431,12 @@ static void vbrace(uint32_t from, uint32_t len, uint32_t stride, int posoff, con
  * until the decoder has read the draws pushed before the store. */
 static bool recopied(uint32_t from, uint32_t len)
 {
-    static struct {
+    typedef struct {
         uint32_t from, len;
         uint64_t swap;
         bool again;
-    } t[1024];
+    } Copied;
+    HLE_RUN_ARRAY(Copied, t, [1024])
     const unsigned i = (from ^ (from >> 12) ^ len * 31u) & 1023u;
     if (t[i].from != from || t[i].len != len) {
         t[i].from = from;
@@ -6260,7 +6527,7 @@ static bool vb_realign(HleCmdDraw *d, unsigned b, const uint8_t *src, uint32_t f
             memcpy(dst + v * ns + at[i].to, src + v * st + at[i].off, at[i].size);
         }
     }
-    static bool said;
+    HLE_RUN_STATIC(bool, said, 0)
     if (!said) {
         said = true;
         hle_log("xbased-hle-pb", "vb_align: a binding of stride %u at %08x copied with its attributes aligned "
@@ -6379,6 +6646,8 @@ static void draw_arrays(void)
         gat = !realign && end[b] <= d.bind_stride[b];
     }
     const uint32_t nu = gat ? gather_named(n, lo) : 0;
+    memset(g_arr.dst, 0, sizeof(g_arr.dst));
+    g_arr.lo = lo;
     for (unsigned b = 0; b < d.nbind; b++) {
         uint32_t st = d.bind_stride[b], from, len;
         if (!hle_vimm_span(base[b], st, lo, hi, end[b], hle_ram_size(), &from, &len)) {
@@ -6415,6 +6684,7 @@ static void draw_arrays(void)
             }
         } else {
             memcpy(dst, src, len);
+            g_arr.dst[b] = dst;             /* (point_taps) */
         }
         d.bind_off[b] = off;
         g_pd.vb_copied++;
@@ -6451,7 +6721,9 @@ static void draw_arrays(void)
             d.count = n;
             d.ib_off = UINT32_MAX;
             g_pd.seq_draws++;
+            g_arr.on = true;
             emit(&d);
+            g_arr.on = false;
             return;
         }
     }
@@ -6493,7 +6765,9 @@ static void draw_arrays(void)
     d.prim = hle_draw_prim_topology(pt);
     d.count = cnt;
     d.ib_off = ib_off;
+    g_arr.on = true;
     emit(&d);
+    g_arr.on = false;
 }
 
 static void draw_prim(void);
@@ -6891,6 +7165,8 @@ static int xf_slot(uint32_t m, unsigned *comp)
  * builds each object's transform so; ignored, its world drew nothing. */
 static void launch_state_program(uint32_t start)
 {
+    /* (kept from run to run on purpose: an entry is found by its words'
+     * hash, so one an earlier run parsed is the same program) */
     static struct {
         Nv2aVshProgram prog;
         uint64_t hash;                  /* its slots' (the program memory changes as the title
@@ -6909,24 +7185,29 @@ static void launch_state_program(uint32_t start)
         if (c->ok) {
             nv2a_vsh_program_destroy(&c->prog);
         }
-        c->ok = nv2a_vsh_parse_program(&c->prog, g_pd.pmem[start], n) == NV2AVPR_SUCCESS;
+        c->ok = vsh_cpu_parse(&c->prog, g_pd.pmem[start], n);
         c->parsed = true;
         c->hash = h;
         if (!c->ok) {
-            static unsigned logged;
+            HLE_RUN_STATIC(unsigned, logged, 0)
             if (logged++ < 4) {
                 hle_log("xbased-hle-pb", "state program at %u: not a program it can run", start);
             }
             return;
         }
     }
-    static float k[HLE_VSH_CONSTANTS * 4];
-    memcpy(k, g_pd.consts, sizeof(k));
-    Nv2aVshCPUXVSSExecutionState xs;
-    Nv2aVshExecutionState st = nv2a_vsh_emu_initialize_xss_execution_state(&xs, k);
-    memcpy(xs.input_regs, g_pd.xdata, sizeof(xs.input_regs));
+    HLE_RUN_ARRAY(float, kp, [(HLE_VSH_CONSTANTS + 2 * VSH_PAD) * 4])
+    float *const k = kp + 4 * VSH_PAD;
+    memcpy(k, g_pd.consts, sizeof(g_pd.consts));
+    /* the library's state for these has room for r0..r10, r11 falling past
+     * them onto A0: NBA Jam's shadow program keeps its camera's last row in
+     * r11, and the ARL after it wrote over half of it. The full state, r0..r11. */
+    HLE_RUN_STATIC(Nv2aVshCPUFullExecutionState, es, {0})
+    Nv2aVshExecutionState st = nv2a_vsh_emu_initialize_full_execution_state(&es);
+    st.context_regs = k;
+    memcpy(es.input_regs, g_pd.xdata, sizeof(g_pd.xdata));
     bool wrote[HLE_VSH_CONSTANTS] = { false };
-    nv2a_vsh_emu_execute_track_context_writes(&st, &c->prog, wrote);
+    vsh_cpu_run(&st, &c->prog, wrote);
     for (unsigned i = 0; i < HLE_VSH_CONSTANTS; i++) {
         if (wrote[i] && memcmp(g_pd.consts[i], &k[4 * i], 16)) {
             memcpy(g_pd.consts[i], &k[4 * i], 16);
@@ -7072,7 +7353,7 @@ void hle_pbd_method(uint32_t m, uint32_t v)
              * body, see-through to the inside, its tyres and the street
              * behind (#449). */
             if (g_pd.in_draw && (g_pd.nidx || g_pd.nimm || g_pd.ninl)) {
-                static unsigned s_told;
+                HLE_RUN_STATIC(unsigned, s_told, 0)
                 if (s_told++ < 4) {
                     hle_log("xbased-hle-pb", "a begin with no end before it: the %u indices begun drawn first "
                             "(first 4 logged)", g_pd.nidx);
@@ -7500,7 +7781,7 @@ static uint64_t coh_land(PbObj *o)
         fb = lpitch ? hle_res_rb_fb(len) : hle_res_land_alloc(len);
     }
     if (k < 0 || !fb) {
-        static unsigned s_logged;
+        HLE_RUN_STATIC(unsigned, s_logged, 0)
         if (s_logged++ < 8) {
             hle_log("xbased-hle-pb", "target %u (%08x): no room to land its image (%s)", o->id, o->d.pa,
                     k < 0 ? "landings" : "landing buffer");
@@ -7540,7 +7821,7 @@ static uint64_t coh_land(PbObj *o)
         /* of a linear target the rows the GPU drew (land_rows), as its
          * writebacks land: Top Spin's heap right after its 240 (#486) */
         const uint32_t clen = o->d.pitch ? MIN(len, o->d.pitch * land_rows(o)) : len;
-        static bool said;
+        HLE_RUN_STATIC(bool, said, 0)
         if (!said && clen < len) {
             said = true;
             hle_log("xbased-hle-pb", "target %u (%08x %ux%u): its landings land the %u rows the GPU drew", o->id,
@@ -8490,4 +8771,64 @@ bool hle_pbd_state_set(const HlePbdState *s, const float *imm, const uint32_t *i
     g_saved_disp.h = ok ? s->disp_h : 0;
     g_saved_disp.moded = ok && s->disp_moded;
     return true;
+}
+
+/* The run's end (nc_hle_end: the decoder joined, the GPU done with the run's
+ * work): every static here as a fresh process had it, but the draw buffers
+ * (kept for the process: hle_pbd_start). */
+void hle_pbd_end(void)
+{
+    uint32_t *idx = g_pd.idx, *inl = g_pd.inl;
+    uint16_t *idx16 = g_pd.idx16;
+    PbTex *tex = g_pd.tex;
+    float *imm = g_pd.imm;
+    memset(&g_pd, 0, sizeof(g_pd));
+    g_pd.idx = idx;
+    g_pd.idx16 = idx16;
+    g_pd.tex = tex;
+    g_pd.imm = imm;
+    g_pd.inl = inl;
+    g_coh_shows = 0;
+    memset(&g_coh_rows, 0, sizeof(g_coh_rows));
+    g_dlog_left = 0;
+    g_phase = 0;
+    memset(g_ff_regs, 0, sizeof(g_ff_regs));
+    g_disp_half = false;
+    g_mode_seen = 0;
+    g_disp_moded = false;
+    memset(&g_saved_disp, 0, sizeof(g_saved_disp));
+    g_restored_display = false;
+    g_disp_guess = false;
+    g_restored_until = 0;
+    memset(g_native, 0, sizeof(g_native));
+    g_nnative = 0;
+    memset(g_wbn, 0, sizeof(g_wbn));
+    g_wbn_next = 0;
+    memset(g_disp_starts, 0, sizeof(g_disp_starts));
+    g_frame_us = 33333;
+    memset(&g_vh_prog, 0, sizeof(g_vh_prog));
+    memset(&g_vh_ff, 0, sizeof(g_vh_ff));
+    memset(g_vuse, 0, sizeof(g_vuse));
+    memset(g_skips, 0, sizeof(g_skips));
+    memset(g_pal_hash, 0, sizeof(g_pal_hash));
+    memset(&g_keep, 0, sizeof(g_keep));
+    memset(&g_front, 0, sizeof(g_front));
+    memset(&g_carry, 0, sizeof(g_carry));
+    for (unsigned i = 0; i < FOGC_PROGS; i++) {
+        if (g_fogc.p[i].ok) {
+            nv2a_vsh_program_destroy(&g_fogc.p[i].prog);
+        }
+    }
+    memset(&g_fogc, 0, sizeof(g_fogc));
+    g_fogc_idle = false;
+    memset(&g_inl, 0, sizeof(g_inl));
+    memset(&g_arr, 0, sizeof(g_arr));
+    g_gat_gen = 0;
+    memset(g_gat_stamp, 0, sizeof(g_gat_stamp));
+    memset(g_gat_vert, 0, sizeof(g_gat_vert));
+    memset(g_gat_place, 0, sizeof(g_gat_place));
+    g_pbd_join_on = false;
+    memset(&g_coh, 0, sizeof(g_coh));
+    memset(&g_fill, 0, sizeof(g_fill));
+    memset(g_vb_drawn, 0, sizeof(g_vb_drawn));
 }

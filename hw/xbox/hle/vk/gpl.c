@@ -273,6 +273,30 @@ static bool side_start(uint64_t key, const VkGraphicsPipelineCreateInfo *ci, con
     return true;
 }
 
+/* The run's end (render thread, the device idle, no builder at work): the
+ * parts let go of, the table empty as at the start (the next title's are
+ * its own, out of its pipeline cache). */
+void hle_gpl_run_end(void)
+{
+    if (g_gl.on <= 0) {
+        return;
+    }
+    hle_mutex_lock(&g_gl.mu);
+    for (unsigned k = 0; k < PART_N; k++) {
+        for (unsigned i = 0; g_gl.tab[k] && i < PART_CAP; i++) {
+            const VkPipeline p = g_gl.tab[k][i].lib;
+            if (p && p != PART_BUILDING && p != PART_FAILED) {
+                T.vkDestroyPipeline(g_hvk.dev, p, NULL);
+            }
+        }
+        if (g_gl.tab[k]) {
+            memset(g_gl.tab[k], 0, sizeof(Part) * PART_CAP);
+        }
+        g_gl.n[k] = 0;
+    }
+    hle_mutex_unlock(&g_gl.mu);
+}
+
 HlePbResult hle_gpl_build(const HleGplDesc *d, bool cache_only, bool side, VkPipeline *out, double *built_ms)
 {
     *out = VK_NULL_HANDLE;

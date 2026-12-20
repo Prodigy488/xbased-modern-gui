@@ -39,7 +39,7 @@ typedef struct In {
 enum Screen {
     SCR_MAIN, SCR_GAMES, SCR_GAME, SCR_GAME_SETTINGS, SCR_MODS, SCR_STATES, SCR_SETTINGS,
     SCR_REMAP, SCR_MEMORY, SCR_MEMORY_TITLE, SCR_ONLINE, SCR_ABOUT, SCR_INGAME, SCR_INGAME_SLOTS, SCR_STICKS,
-    SCR_TRIGGERS, SCR_BROWSE, SCR_FIND, SCR_COVER, SCR_PADMAP, SCR_GAME_SAVES, SCR_CALIB, SCR_COUNT
+    SCR_TRIGGERS, SCR_BROWSE, SCR_FIND, SCR_COVER, SCR_PADMAP, SCR_GAME_SAVES, SCR_CALIB, SCR_CROP, SCR_COUNT
 };
 
 typedef struct Dash {
@@ -75,6 +75,7 @@ typedef struct Dash {
     int remap_queue[64], remap_qn, remap_qi;
     SDL_Keycode remap_last_key;
     int remap_last_pad;
+    bool remap_second;          /* the controller's second element for it (#760) */
     /* ... the inputs' set: 0 the Duke's, 1 a steering wheel's (IW_*, #556),
      * 2 Steel Battalion's controller's (ISB_*, #373), and the wheel whose
      * own elements they take (-1: a gamepad and keys) */
@@ -170,6 +171,8 @@ void opt_int(List *l, enum UiStr label, const char *key, int lo, int hi, int ste
 /* The picture's calibration (#692, dash_calib.c): its row in the settings
  * (the global ones, or a game's), and its screen of test patterns. */
 void opt_calib(List *l);
+void opt_crop(List *l);
+void scr_crop(void);
 void scr_calib(void);
 void opt_videoflag(List *l, enum UiStr label, unsigned bit);
 
@@ -183,6 +186,11 @@ float draw_hints(const char *a, const char *b, const char *x, const char *y);
 /* one more hint at px (which: as draw_button_glyph's); its end's x */
 float draw_hint_at(float px, int which, const char *text);
 float draw_hint_named(float px, const char *glyph, const char *text, float fill);
+/* a hint's width as drawn (glyph: a named one's, else which's), and the
+ * hints drawn smaller while their row's w would pass the right margin
+ * (draw_hints_fit(0): as they are again) */
+float hint_width(int which, const char *glyph, const char *text);
+void draw_hints_fit(float w);
 /* The controls' test (#475) on: the screen's presses aren't the menu's */
 bool pad_testing(void);
 /* 0 A, 1 B, 2 X, 3 Y, 4 the triggers (LT RT), 5 View */
@@ -251,6 +259,11 @@ void dash_text_rub_out(char *buf);
  * double click selecting: true when chosen (Enter). */
 void dash_edit_begin(const char *key, const char *text);
 void dash_edit_end(void);
+#ifdef __ANDROID__
+/* the phone's own keyboard for the next text input: a finger's (finger and
+ * the last input one), else the dashboard's */
+void dash_phone_keyboard(bool finger);
+#endif
 void dash_edit_type(const char *s);
 void dash_edit_rub_out(void);
 void dash_edit_left(void);

@@ -68,8 +68,8 @@ bool hle_probe_at(uint32_t va)
 void hle_probe_hit(const HleCpu *c)
 {
     const uint32_t va = c->eip;
-    static int stack = -1;
-    static uint32_t word_va;
+    HLE_RUN_STATIC(int, stack, -1)
+    HLE_RUN_STATIC(uint32_t, word_va, 0)
     if (stack < 0) {
         const char *e = getenv("XBASED_HLE_PROBE_STACK");
         stack = e && atoi(e) > 0;
@@ -79,8 +79,8 @@ void hle_probe_hit(const HleCpu *c)
     }
     /* debug.xbased.probe, a new value: each probe logs its first hits again
      * (a scene reached after the boot spent them) */
-    static HleProp prop;
-    static unsigned polls;
+    HLE_RUN_STATIC(HleProp, prop, {0})
+    HLE_RUN_STATIC(unsigned, polls, 0)
     char v[NC_PROP_VALUE_MAX];
     if ((polls++ & 1023) == 0 && hle_prop_new(&prop, "debug.xbased.probe", v)) {
         for (unsigned i = 0; i < MAX_PROBES; i++) {
@@ -113,6 +113,11 @@ void hle_probe_hit(const HleCpu *c)
         }
         break;
     }
+}
+
+void hle_probe_end(void)
+{
+    memset(g_probe, 0, sizeof(g_probe));
 }
 
 unsigned hle_probe_register(void)

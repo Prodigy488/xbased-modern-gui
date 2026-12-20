@@ -323,6 +323,10 @@ static void tween(float *sx, float *sy)
 
 static uint64_t g_presented_ns;     /* the last picture's present */
 static uint64_t g_fresh_ns;         /* the last one with a new frame of the game's */
+static bool g_run_over;             /* the game's run ended (nc_present_run_end): no frame of its to come */
+#ifdef XBASED_UWP
+static uint32_t g_fronts;           /* the game's frames seen (nc_vsync_presented) */
+#endif
 
 /* With nothing new to show, the refresh goes by: the panel keeps the image,
  * and the loop waits for the next vsync, as acquiring an image paced it. */
@@ -399,7 +403,7 @@ bool nc_present_frame(HleWindow *win)
     bool again = false;
     if (g_presented_ns && !fresh && !hle_present_each_refresh()) {
         const uint64_t now = now_ns(), next = nc_dev_nv2a_next_vsync(g_presented_ns);
-        again = now < (next ? next : g_presented_ns + 4000000ull) || now - g_fresh_ns < 50000000ull;
+        again = now < (next ? next : g_presented_ns + 4000000ull) || (!g_run_over && now - g_fresh_ns < 50000000ull);
     }
     if (again || (!g_tween_t0 && hle_present_unchanged(win, key))) {
         if (as_they_come) {
@@ -443,11 +447,39 @@ bool nc_present_frame(HleWindow *win)
         g_fresh_ns = g_presented_ns;
     }
 #ifdef XBASED_UWP
-    static uint32_t s_fronts;
-    if (fronts != s_fronts) {
-        s_fronts = fronts;
+    if (fronts != g_fronts) {
+        g_fronts = fronts;
         nc_vsync_presented(now_ns());   /* a new frame's (its lead after its vblank) */
     }
 #endif
     return true;
+}
+
+void nc_present_run_end(void)
+{
+    g_run_over = true;
+}
+
+void nc_present_run_reset(void)
+{
+    g_run_over = false;
+    g_aspect = NC_ASPECT_AUTO;
+    g_widescreen = g_ws_patch = false;
+    g_overscan = 0;
+    g_crop_l = g_crop_r = g_crop_t = g_crop_b = 0;
+    g_fxaa = false;
+    g_smooth2d = true;
+    g_upscale = NC_UPSCALE_BILINEAR;
+    g_down = 0;
+    __atomic_store_n(&g_shown, false, __ATOMIC_RELAXED);
+    g_win_presented = g_win_start_ns = g_last_present_ns = g_seen_presented = 0;
+    g_fps = g_avg_ms = g_last_ms = 0.0f;
+    g_cur_sx = -1.0f;
+    g_cur_sy = g_from_sx = g_from_sy = 0.0f;
+    g_tween_t0 = 0;
+    g_shape = ~0ull;
+    g_presented_ns = g_fresh_ns = 0;
+#ifdef XBASED_UWP
+    g_fronts = 0;
+#endif
 }

@@ -34,6 +34,7 @@ static struct {
     double until[32];       /* k_ctl's, held until then */
     float amount[32];       /* a stick's push, 0..1 ("LUP=0.3"): 1 unless given */
     void (*save)(int), (*load)(int);
+    void (*dash)(void);     /* "dash": back to the dashboard (nc_auto_set_dash) */
     bool menu;              /* the in-game menu asked for */
     bool sticks_set;        /* "STICKS lx ly rx ry": the sticks held there till the next (up positive) */
     int16_t sticks[4];
@@ -227,6 +228,13 @@ static void act(const char *a, const char *label)
         }
         return;
     }
+    if (!_stricmp(a, "dash")) {
+        nc_log("xbased-auto", "%.1f s: back to the dashboard", now_s() - g_auto.t0);
+        if (g_auto.dash) {
+            g_auto.dash();
+        }
+        return;
+    }
     if (!_stricmp(a, "quit")) {
         nc_log("xbased-auto", "%.1f s: quit", now_s() - g_auto.t0);
         nc_net_stop();
@@ -277,6 +285,11 @@ static int by_time(const void *x, const void *y)
 {
     const double a = ((const AutoEvent *)x)->at, b = ((const AutoEvent *)y)->at;
     return a < b ? -1 : a > b;
+}
+
+void nc_auto_set_dash(void (*dash)(void))
+{
+    g_auto.dash = dash;
 }
 
 void nc_auto_init(const char *exe_dir, void (*save)(int slot), void (*load)(int slot))

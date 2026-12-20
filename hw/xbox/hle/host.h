@@ -210,6 +210,11 @@ unsigned long long hle_host_mem_limit(void);
 /* vkGetInstanceProcAddr of the Vulkan driver to use (a custom driver's or
  * the system's), as a void pointer; NULL if none. */
 void *hle_host_vk_loader(void);
+/* The entry point hle_host_vk_loader gave is a driver of the user's own
+ * (not the system's); hle_host_vk_custom_failed: it gave no usable instance
+ * or device, the system's from then on (hle_host_vk_loader gives NULL). */
+bool hle_host_vk_custom(void);
+void hle_host_vk_custom_failed(void);
 
 
 #endif

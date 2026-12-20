@@ -262,6 +262,12 @@ extern bool g_hle_push_ssbo;
     "}\n" \
     "vec2 nvrect(vec2 uv, float e) { return nvrectr(uv, floatBitsToUint(pc.fog.w), e); }\n"
 
+/* Mali (vk/quirks.h HLE_QUIRK_Z_EQ_W, set with g_hle_push_ssbo): a clip-space
+ * z equal to w corrupts the depth buffer (PPSSPP's EQUAL_WZ_CORRUPTS_DEPTH,
+ * ARMSX2): the vertex shaders end by moving such a vertex a hair inside. */
+extern bool g_hle_glsl_zw;
+#define HLE_ZW_NUDGE_GLSL "  if (gl_Position.z == gl_Position.w) gl_Position.z *= 0.999999;\n"
+
 /* No depthClamp (vk/vkdev.h HleCaps.depth_clamp off): a
  * z-clamped draw's vertices (the key's zclamp) are clamped to the depth range
  * instead, so the near and far planes don't clip them; depth across a
@@ -360,6 +366,26 @@ static inline const char *hle_push_glsl(void)
     HLE_ZNORM_GLSL("wRaw", "wN") \
     "  float wDepth = clamp(wN, 0.0, 1.0);\n"
 #define HLE_WBUF_STORE_GLSL "  gl_FragDepth = wDepth;\n"
+
+/* EQUAL depth passes that do not write (vk/draw.c eq_band) test LESSEQUAL
+ * toward the eye, which passes everything in front of the stored depth too:
+ * under HLE_QUIRK_EQ_DEPTH_STEP these shaders discard what is more than a
+ * few steps in front of it, read as an input attachment (set 2, binding 1).
+ * Bits of the keys' fbfetch, by the depth buffer's step: D24, D16. The
+ * declaration's input attachment index (HLE_IA_DEPTH) is stripped from the
+ * SPIR-V (glsl_compile.c): one without an index reads the depth attachment
+ * (local read's default map). */
+#define HLE_FB_ZEQ24 0x20u
+#define HLE_FB_ZEQ16 0x40u
+#define HLE_FB_ZEQ (HLE_FB_ZEQ24 | HLE_FB_ZEQ16)
+#define HLE_IA_DEPTH 7
+#define HLE_ZEQ_DECL_GLSL \
+    "layout(input_attachment_index = 7, set = 2, binding = 1) uniform subpassInput uZ;\n"
+/* after the alpha test (the derivatives' neighbours are still running) */
+#define HLE_ZEQ_TEST_GLSL(fb) \
+    (((fb) & HLE_FB_ZEQ16) ? \
+     "  if (gl_FragCoord.z < subpassLoad(uZ).r - 2.0 / 65535.0) discard;\n" : \
+     "  if (gl_FragCoord.z < subpassLoad(uZ).r - 4.0 / 16777215.0) discard;\n")
 
 /* NV2A's projective texture division: coordinates times 1/q, with 1/0 the
  * largest float and 0 times it 0, so q = 0 projects (0, 0, 0) to 0, never

@@ -112,8 +112,8 @@ static void SDLCALL content_cb(void *ud, const char *const *files, int filter)
 }
 
 /* the choices asked (import_ask): xemu's disk, a folder, downloads and
- * updates; the Xbox has no xemu to take saves from */
-#ifdef XBASED_UWP
+ * updates; the Xbox and phones have no xemu to take saves from */
+#if defined(XBASED_UWP) || defined(__ANDROID__)
 static const int k_import_what[] = {1, 2};
 #else
 static const int k_import_what[] = {0, 1, 2};
@@ -134,8 +134,10 @@ static void import_from(Dash *d, int choice)
     g_from_folder = choice == 1;
     if (!xi_find_toml(g_xemu_toml, sizeof(g_xemu_toml))) {
         g_xemu_toml[0] = 0;
-#ifdef XBASED_UWP
-        /* no xemu here: another xbased's saves, as its Export saves wrote them */
+#if defined(XBASED_UWP) || defined(__ANDROID__)
+        /* no xemu here: another xbased's saves, as its Export saves wrote
+         * them (a phone: a console's or another emulator's too, its keys
+         * from a BIOS and MCPX ROM in the folder) */
         pick_folder();
         return;
 #endif
@@ -624,10 +626,28 @@ static void load_saves(void)
     SDL_free(names);
 }
 
+/* "block" or "blocks" for n of them, as the interface's language says it */
+static const char *blocks_word(long long n)
+{
+    const long long d = n % 10, h = n % 100;
+    const bool few = d >= 2 && d <= 4 && (h < 12 || h > 14);
+    switch (i18n_lang()) {
+    case L_RU:
+        return d == 1 && h != 11 ? T(S_BLOCK) : few ? T(S_BLOCKS_FEW) : T(S_BLOCKS);
+    case L_PL:
+        return n == 1 ? T(S_BLOCK) : few ? T(S_BLOCKS_FEW) : T(S_BLOCKS);
+    case L_FR:
+        return n <= 1 ? T(S_BLOCK) : T(S_BLOCKS);
+    default:
+        return n == 1 ? T(S_BLOCK) : T(S_BLOCKS);
+    }
+}
+
 static void size_text(int64_t bytes, char *out, size_t n)
 {
     /* the console counts 16 KiB blocks */
-    snprintf(out, n, "%lld %s", (long long)((bytes + 16383) / 16384), T(S_BLOCKS));
+    const long long b = (long long)((bytes + 16383) / 16384);
+    snprintf(out, n, "%lld %s", b, blocks_word(b));
 }
 
 /* X on a title (#468): its saves, or everything the emulator keeps of the
@@ -912,6 +932,10 @@ static void open_dir(const char *dir)
 {
     char p[1100];
     snprintf(p, sizeof(p), "%s", dir);
+#ifdef __ANDROID__
+    dash_toast(p);      /* (no file manager opens a path: where it is, or will be) */
+    return;
+#endif
     SDL_PathInfo pi;
     while (!SDL_GetPathInfo(p, &pi) || pi.type != SDL_PATHTYPE_DIRECTORY) {
         char *s = strrchr(p, '/'), *b = strrchr(p, '\\');
@@ -928,6 +952,12 @@ static void open_dir(const char *dir)
         dash_toast(SDL_GetError());
     }
 }
+
+#ifdef __ANDROID__
+#define S_H_FOLDER_ROW S_H_SHOW_FOLDER      /* (open_dir: its path shown) */
+#else
+#define S_H_FOLDER_ROW S_H_OPEN_FOLDER
+#endif
 
 /* a folder's last parts, the ones that tell it apart */
 static void dir_tail(const char *dir, char *out, size_t n)
@@ -990,7 +1020,7 @@ void scr_game_saves(void)
         open_dir(g_game.dir);
     }
     if (list_selected(&l)) {
-        dash_help(T(S_H_OPEN_FOLDER), HELP_NOW);
+        dash_help(T(S_H_FOLDER_ROW), HELP_NOW);
     }
     char sd[1100];
     states_dir(g, sd, sizeof(sd));
@@ -999,7 +1029,7 @@ void scr_game_saves(void)
         open_dir(sd);
     }
     if (list_selected(&l)) {
-        dash_help(T(S_H_OPEN_FOLDER), HELP_NOW);
+        dash_help(T(S_H_FOLDER_ROW), HELP_NOW);
     }
 #endif
     if (list_row(&l, T(S_IMPORT_SAVES_ROW), NULL, NULL)) {

@@ -14,8 +14,12 @@
 void nc_log(const char *tag, const char *fmt, ...); /* native/core/log.c: the log file */
 
 HleRuntime g_hle;
+/* Why the HLE GPU can't run here (no Vulkan device, the back end's setup
+ * failed): a fact of the host, kept for the process on purpose (the device
+ * is made once, hle_back_init) */
 char g_hle_unavailable[256];
 static HleTimer *g_diag_timer;
+uint32_t g_hle_run = 1;
 
 void hle_log(const char *tag, const char *fmt, ...)
 {
@@ -39,8 +43,8 @@ static void pch_tick(void *opaque)
     if (hle_host_cpu()) {
         uint32_t pc = hle_host_cpu()->eip;
         g_pch_samples++;
-        static int64_t s_reg_pc = -2;       /* XBASED_HLE_PCREG=<hex pc>: its EAX */
-        static unsigned s_reg_n;
+        HLE_RUN_STATIC(int64_t, s_reg_pc, -2)   /* XBASED_HLE_PCREG=<hex pc>: its EAX */
+        HLE_RUN_STATIC(unsigned, s_reg_n, 0)
         if (s_reg_pc == -2) {
             const char *e = getenv("XBASED_HLE_PCREG");
             s_reg_pc = e ? (int64_t)strtoul(e, NULL, 16) : -1;
@@ -144,7 +148,7 @@ static void diag_tick(void *opaque)
     hle_pb_diag();
     hle_prof_diag();
     /* XBASED_HLE_PCLOG=1: where the vCPU is (racy sample, debug only) */
-    static int pclog = -1;
+    HLE_RUN_STATIC(int, pclog, -1)
     if (pclog < 0) {
         pclog = getenv("XBASED_HLE_PCLOG") != NULL;
     }
@@ -183,18 +187,33 @@ double g_hle_prof_ns_per_tick = 1.0;
 void hle_prof_init(void)
 {
     g_hle_prof_on = getenv("XBASED_HLE_PROF") != NULL;
+    memset(g_hle_prof_ns, 0, sizeof(g_hle_prof_ns));
+    memset(g_hle_prof_cnt, 0, sizeof(g_hle_prof_cnt));
+    /* the counter's rate: the host's, measured once for the process */
+    static bool s_rated;
+    if (s_rated) {
+        return;
+    }
+    s_rated = true;
+#if defined(__aarch64__)
+    uint64_t f;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+    g_hle_prof_ns_per_tick = f ? 1e9 / (double)f : 1.0;
+#else
     /* the TSC's rate against the monotonic clock, over 20 ms */
     const int64_t t0 = hle_prof_now(), n0 = hle_now_ns();
     while (hle_now_ns() - n0 < 20000000) {
     }
     const int64_t t1 = hle_prof_now(), n1 = hle_now_ns();
     g_hle_prof_ns_per_tick = t1 > t0 ? (double)(n1 - n0) / (double)(t1 - t0) : 1.0;
+#endif
 }
 
 /* Per second: milliseconds of host time per bucket (calls). */
 void hle_prof_diag(void)
 {
-    static uint64_t ns0[HLE_PROF_N], n0[HLE_PROF_N];
+    HLE_RUN_ARRAY(uint64_t, ns0, [HLE_PROF_N])
+    HLE_RUN_ARRAY(uint64_t, n0, [HLE_PROF_N])
     if (!g_hle_prof_on) {
         return;
     }
@@ -229,4 +248,21 @@ void hle_init(void)
             hle_timer_mod(g_pch_timer, hle_now_ms() + 1);
         }
     }
+}
+
+void hle_end(void)
+{
+    hle_timer_free(g_pch_timer);        /* (first: it reads the vCPU's registers) */
+    g_pch_timer = NULL;
+    hle_timer_free(g_diag_timer);
+    g_diag_timer = NULL;
+    memset(g_pch, 0, sizeof(g_pch));
+    g_pch_samples = g_pch_other = 0;
+    hle_barrier_end();
+    memset(&g_hle, 0, sizeof(g_hle));
+}
+
+void hle_run_next(void)
+{
+    __atomic_add_fetch(&g_hle_run, 1, __ATOMIC_RELEASE);
 }

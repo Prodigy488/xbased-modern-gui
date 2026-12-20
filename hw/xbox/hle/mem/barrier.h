@@ -9,6 +9,8 @@
 #include <stdint.h>
 
 void hle_barrier_init(uint64_t ram_size, uint64_t reserve);
+/* The run's end (hle_end): its tables freed, every range and count reset */
+void hle_barrier_end(void);
 void hle_barrier_bound(uint64_t ram_size);
 /* GPU work up to `value` depends on [pa, pa+len): the first CPU write waits. */
 void hle_barrier_arm(uint32_t pa, uint32_t len, uint64_t value);

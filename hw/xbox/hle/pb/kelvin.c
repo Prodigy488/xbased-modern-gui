@@ -113,7 +113,7 @@ uint32_t hle_kelvin_depth_xfmt(bool z24, bool zfloat, bool swz)
 
 /* state_method && !state_unread by register (a bit each), made at the first
  * method (the decoder's thread): the two were ~15 comparisons at every
- * change of a register. */
+ * change of a register. Constant, so kept for the process on purpose. */
 static uint32_t g_state_read[KV_REGS / 32];
 static bool g_state_read_ready;
 
@@ -164,7 +164,7 @@ void hle_kelvin_method(uint32_t m, uint32_t v)
         return;
     }
     if (__builtin_expect(refused(m, v), 0)) {
-        static uint32_t s_told;             /* once a method: (m - 0x33C) / 4 < 32 */
+        HLE_RUN_STATIC(uint32_t, s_told, 0) /* once a method: (m - 0x33C) / 4 < 32 */
         const uint32_t bit = 1u << (((m - 0x033Cu) >> 2) & 31);
         if (!(s_told & bit)) {
             s_told |= bit;
@@ -267,6 +267,25 @@ void hle_kelvin_state(HleCmdState *st)
     }
     if (W(0x030C)) {                    /* W-buffering: Z_PERSPECTIVE_ENABLE */
         rs[RS_ZENABLE] = R(0x030C) ? ((R(0x0290) & 0x10000u) ? 2 : 1) : 0;
+    }
+    /* SET_CONTROL0 31:28, its colour-space conversion (D3DRS_YUVENABLE): the
+     * pixel stages work in YCbCr and their output is turned to RGB (psh.h
+     * HLE_PSH_YUV). Bit 4 that, bits 0-3 the stages whose texture is YUY2 or
+     * UYVY, which pbres.c yuv_define takes to RGB. WWF Raw draws its
+     * Titantron's video so, fogged with the arena's fog colour in YCbCr: as
+     * RGB its blue was green, and its white flash red (#761). */
+    {
+        uint32_t yuv = 0;
+        if (R(0x0290) >> 28) {
+            yuv = 0x10;
+            for (unsigned s = 0; s < 4; s++) {
+                const uint32_t f = (R(0x1B04 + 0x40 * s) >> 8) & 0xFF;
+                if ((R(0x1B0C + 0x40 * s) >> 30) & 1 && (f == 0x24 || f == 0x25)) {
+                    yuv |= 1u << s;
+                }
+            }
+        }
+        rs[HLE_RS_NV_YUV] = yuv;
     }
     if (W(0x0308) || W(0x039C) || W(0x03A0)) {
         /* CULLMODE is the winding culled: the front one for GL_FRONT */
@@ -378,6 +397,14 @@ void hle_kelvin_state(HleCmdState *st)
         rs[RS_ZENABLE] = 0;
         rs[RS_ZWRITEENABLE] = 0;
     }
+}
+
+/* The run's end: the registers as at power-on, the title's choices
+ * forgotten (hle_kelvin_title tells the next run's); the table of the
+ * registers hle_kelvin_state reads (g_state_read) is the chip's, kept. */
+void hle_kelvin_end(void)
+{
+    memset(&g_kv, 0, sizeof(g_kv));
 }
 
 void hle_kelvin_title(uint32_t title_id, const char *name)

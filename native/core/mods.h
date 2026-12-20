@@ -45,6 +45,11 @@ void nc_mods_poll(void);
  * code, the mods' space there is cleared and the memory its code of then
  * allocated freed. */
 void nc_mods_after_load(struct NcKernel *k, const char *image_path);
+/* The run's end (core.c nc_core_end), with the guest CPU's thread gone: the
+ * manifest, the patches remembered, a title update's and a savestate's, the
+ * XBE bound, and the cheats (nc_cheats_reset) and memory scans
+ * (nc_memscan_end) it ran, all as before the first run. */
+void nc_mods_end(void);
 
 #ifdef XBASED_DEVCTL
 /* (dev builds: the dev control, app/win_devctl.c) called at each vblank on the

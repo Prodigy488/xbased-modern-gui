@@ -29,7 +29,9 @@
 #include "native/core/vm.h"
 
 #include <pthread.h>
+#include <stddef.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 
 #define OHCI_BASE  0xFED00000u
@@ -155,6 +157,10 @@ static NcUsbDev *g_pad_hub[4];
 static bool g_front_hub;
 static bool g_chihiro;                  /* a Chihiro's base board on the ports, no controllers */
 static bool g_ready;                    /* nc_dev_ohci_init done */
+/* the run's frame thread, and its end asked for (under the lock) */
+static pthread_t g_frame_thread;
+static bool g_frame_on, g_stop;
+static uint64_t g_tds_logged;           /* the TDs at the last health log (frame) */
 
 /* The devices a title finds as its USB stack starts answer their control
  * reads late: from the first start after a controller reset (XInitDevices)
@@ -608,11 +614,10 @@ static void frame(Ohci *o)
     if (o->frames % 10000 == 0) {
         /* the stack's health every 10 s: a title whose USB stops polling
          * (a dead controller, a stalled endpoint) reads no input */
-        static uint64_t s_tds;
         nc_log("xbased-native-usb", "ohci: %llu TDs in 10 s, ctl %08x (lists %s%s%s), hcca %08x, intr %08x/%08x",
-               (unsigned long long)(o->tds - s_tds), o->ctl, o->ctl & CTL_PLE ? "P" : "-",
+               (unsigned long long)(o->tds - g_tds_logged), o->ctl, o->ctl & CTL_PLE ? "P" : "-",
                o->ctl & CTL_CLE ? "C" : "-", o->ctl & CTL_BLE ? "B" : "-", o->hcca, o->intr_status, o->intr);
-        s_tds = o->tds;
+        g_tds_logged = o->tds;
     }
     o->frame_number = (uint16_t)(o->frame_number + 1);
     uint8_t *hcca = phys(o, o->hcca, 256);
@@ -666,12 +671,13 @@ static void *frame_thread(void *arg)
     struct timespec next;
     clock_gettime(CLOCK_MONOTONIC, &next);
     pthread_mutex_lock(&o->lock);
-    for (;;) {
-        while ((o->ctl & CTL_HCFS) != HCFS_OPERATIONAL) {
+    while (!g_stop) {
+        if ((o->ctl & CTL_HCFS) != HCFS_OPERATIONAL) {
             nc_pause_idle(true);            /* nothing to do until the guest starts the controller */
             pthread_cond_wait(&o->run, &o->lock);
             nc_pause_idle(false);
             clock_gettime(CLOCK_MONOTONIC, &next);
+            continue;                       /* (the run's end, or not started yet) */
         }
         frame(o);
         pthread_mutex_unlock(&o->lock);
@@ -688,6 +694,8 @@ static void *frame_thread(void *arg)
         }
         pthread_mutex_lock(&o->lock);
     }
+    pthread_mutex_unlock(&o->lock);
+    nc_pause_idle(true);                    /* (gone: nothing waits for it to park) */
     return NULL;
 }
 
@@ -899,9 +907,8 @@ void nc_dev_ohci_init(struct NcVm *vm)
     };
     nc_mmio_register(&dev);
 
-    pthread_t t;
-    pthread_create(&t, NULL, frame_thread, o);
-    pthread_detach(t);
+    g_stop = false;
+    g_frame_on = pthread_create(&g_frame_thread, NULL, frame_thread, o) == 0;
     nc_log("xbased-native-usb", "ohci: %u controller(s) (players %s%s%s%s)%s", players, mask & 1 ? "1" : "",
            mask & 2 ? "2" : "", mask & 4 ? "3" : "", mask & 8 ? "4" : "",
            front_hub ? " behind the front panel hub" : "");
@@ -950,6 +957,49 @@ void nc_dev_ohci_set_pads(unsigned mask)
                mask & 1 ? "1" : "", mask & 2 ? "2" : "", mask & 4 ? "3" : "", mask & 8 ? "4" : "");
     }
     pthread_mutex_unlock(&o->lock);
+}
+
+/* The run's end, phase 1 (nc_dev_stop): the frame thread ends (within a
+ * frame, or at once from its wait for the controller to run) and is joined. */
+void nc_dev_ohci_stop(void)
+{
+    Ohci *o = &g_ohci;
+    pthread_mutex_lock(&o->lock);
+    g_stop = true;
+    pthread_cond_broadcast(&o->run);
+    pthread_mutex_unlock(&o->lock);
+    if (g_frame_on) {
+        pthread_join(g_frame_thread, NULL);
+        g_frame_on = false;
+    }
+}
+
+/* Phase 2 (nc_dev_end): the controller as before the first run, its
+ * devices freed (the communicators' streams closed at the stop; a
+ * Chihiro's boards are the arcade's, freed by nc_arc_end). The lock and the
+ * condition stay for the process (nc_dev_ohci_set_pads takes the lock
+ * between runs: before the next boot, its mask kept for it). */
+void nc_dev_ohci_end(void)
+{
+    Ohci *o = &g_ohci;
+    pthread_mutex_lock(&o->lock);
+    o->vm = NULL;
+    memset(&o->ctl, 0, sizeof(*o) - offsetof(Ohci, ctl));
+    memset(g_pad_hub, 0, sizeof(g_pad_hub));
+    g_trace = false;
+    g_front_hub = false;
+    g_chihiro = false;
+    g_ready = false;
+    g_hold_armed = false;
+    g_hold_until = 0;
+    g_early_mask = -1;
+    g_tds_logged = 0;
+    g_stop = false;
+    pthread_mutex_unlock(&o->lock);
+    nc_usb_hub_end();
+    nc_xid_end();
+    nc_comm_end();
+    nc_xmu_end();
 }
 
 /* ---------------------------------------------------------- savestates */

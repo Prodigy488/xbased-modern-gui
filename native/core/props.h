@@ -19,6 +19,10 @@ extern "C" {
 int nc_prop_get(const char *name, char *value);
 /* A value set while running, over props.ini's (NULL: unset). */
 void nc_prop_set(const char *name, const char *value);
+/* The run's end (core.c nc_core_end): the values set while running gone
+ * (the front end sets the next run's again) and props.ini read afresh when
+ * next asked. */
+void nc_props_reset(void);
 
 #ifdef __cplusplus
 }

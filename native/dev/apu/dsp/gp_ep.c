@@ -39,9 +39,11 @@ void mcpx_apu_dsp_reset_output(void)
     g_gp_unfinished = 0;
 }
 
+static int last_known_preference = -1;     /* the run's last (mcpx_apu_update_dsp_preference) */
+static int g_dsp_stats = -1;               /* XBASED_APU_STATS, read at a run's first frame (-1) */
+
 void mcpx_apu_update_dsp_preference(MCPXAPUState *d)
 {
-    static int last_known_preference = -1;
 
     /* xbased: the GP's output, as the console's, when it runs a program and
      * the recompiler (dsp_rec.cpp) runs it: its speaker outputs carry the
@@ -787,12 +789,11 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_
         if (shadow) {
             shadow_end(d);
         }
-        static int stats = -1;
-        if (stats < 0) {
+        if (g_dsp_stats < 0) {
             const char *e = getenv("XBASED_APU_STATS");
-            stats = e && e[0] == '1';
+            g_dsp_stats = e && e[0] == '1';
         }
-        if (stats) {
+        if (g_dsp_stats) {
             dsp_rec_frame_stats(d->gp.dsp);
         }
 
@@ -854,6 +855,33 @@ void mcpx_apu_dsp_frame(MCPXAPUState *d, float mixbins[NUM_MIXBINS][NUM_SAMPLES_
             } while (!d->ep.dsp->core.is_idle && d->ep.realtime);
         }
     }
+}
+
+/* The run's end (apu.c nc_dev_apu_end, the frame thread joined): both DSPs
+ * freed (the recompiler's code with them), the shadow's copies, and the
+ * statics here as a new process has them. */
+void mcpx_apu_dsp_end(MCPXAPUState *d)
+{
+    if (d->gp.dsp) {
+        dsp_destroy(d->gp.dsp);
+        d->gp.dsp = NULL;
+    }
+    if (d->ep.dsp) {
+        dsp_destroy(d->ep.dsp);
+        d->ep.dsp = NULL;
+    }
+    free(g_shadow.ref);
+    free(g_shadow.log[0]);
+    free(g_shadow.log[1]);
+    free(g_shadow.ov);
+    free(g_shadow.ovd);
+    free(g_shadow.rdd);
+    memset(&g_shadow, 0, sizeof(g_shadow));
+    g_shadow.on = -1;
+    mcpx_apu_dsp_reset_output();
+    last_known_preference = -1;
+    g_dsp_stats = -1;
+    dsp_end_run();
 }
 
 void mcpx_apu_dsp_init(MCPXAPUState *d)

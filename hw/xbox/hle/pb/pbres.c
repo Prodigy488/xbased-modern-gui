@@ -34,6 +34,12 @@
  * to the submission it went out in. */
 static uint64_t g_hold = UINT64_MAX, g_hold_made;
 
+void hle_res_end(void)
+{
+    g_hold = UINT64_MAX;
+    g_hold_made = 0;
+}
+
 void hle_draw_arena_hold(bool on)
 {
     if (on) {
@@ -334,7 +340,7 @@ static bool yuv_define(uint32_t id, const uint32_t h5[5], const HleResDesc *d)
     }
     yuv_convert(src, pitch, d->w, d->h, d->fmt == HLE_XFMT_UYVY, dst);
 #endif
-    static unsigned s_logged;
+    HLE_RUN_STATIC(unsigned, s_logged, 0)
     if (s_logged++ < 4) {               /* movies: when their frames start converting */
         hle_log("xbased-hle-front", "YUV texture %u: %ux%u %s converted (#%u of 4 logged)", id,
                 d->w, d->h, d->fmt == HLE_XFMT_UYVY ? "UYVY" : "YUY2", s_logged);
@@ -364,7 +370,7 @@ static bool tex_desc(const uint32_t h5[5], HleResDesc *dp, HleResInfo *rip)
     HleResDesc d;
     HleResInfo ri;
     if (!hle_res_from_header(h5[0], h5[3], h5[4], &d) || !hle_res_info(&d, &ri)) {
-        static unsigned s_logged;
+        HLE_RUN_STATIC(unsigned, s_logged, 0)
         if (s_logged++ < 8) {
             hle_log("xbased-hle-front", "texture header not understood: %08x %08x %08x %08x "
                     "%08x (not bound; first 8 logged)", h5[0], h5[1], h5[2], h5[3], h5[4]);
@@ -373,7 +379,7 @@ static bool tex_desc(const uint32_t h5[5], HleResDesc *dp, HleResInfo *rip)
     }
     if (d.kind != HLE_RK_TEXTURE && d.kind != HLE_RK_CUBE && d.kind != HLE_RK_SURFACE &&
         d.kind != HLE_RK_VOLUME) {
-        static uint32_t s_kinds;
+        HLE_RUN_STATIC(uint32_t, s_kinds, 0)
         if (!(s_kinds & (1u << (d.kind & 31)))) {
             s_kinds |= 1u << (d.kind & 31);
             hle_log("xbased-hle-front", "texture kind %u not bound (%08x %08x %08x %08x %08x)",
@@ -398,7 +404,7 @@ static bool tex_define(uint32_t id, const uint32_t h5[5], const HleResDesc *dp,
     bool p8 = d.fmt == HLE_XFMT_P8;
     if (!fi || (fi->flags & (HLE_FI_YUV | HLE_FI_DEPTH)) || (p8 && !npal)) {
         /* YUV / depth textures, P8 without a palette */
-        static uint32_t s_seen[8];
+        HLE_RUN_ARRAY(uint32_t, s_seen, [8])
         for (unsigned i = 0; i < 8; i++) {
             if (s_seen[i] == d.fmt + 1) {
                 break;
@@ -445,7 +451,7 @@ static bool tex_define(uint32_t id, const uint32_t h5[5], const HleResDesc *dp,
         dxt1_holds_dxt3(src, d.w, d.h, depth)) {
         vfmt = HLE_XFMT_DXT3;
         depth /= 2;
-        static unsigned s_logged;
+        HLE_RUN_STATIC(unsigned, s_logged, 0)
         if (s_logged++ < 8) {
             hle_log("xbased-hle-front", "texture %u: a %ux%ux%u DXT1 volume of DXT3 blocks, read as %ux%ux%u DXT3",
                     id, d.w, d.h, depth * 2, d.w, d.h, depth);
@@ -631,13 +637,13 @@ static bool tex_define(uint32_t id, const uint32_t h5[5], const HleResDesc *dp,
         }
     }
     {   /* debug: XBASED_HLE_TEXDUMP=<id>, that texture's linear texels once */
-        static int64_t want = -2;
+        HLE_RUN_STATIC(int64_t, want, -2)
         if (want == -2) {
             const char *e = getenv("XBASED_HLE_TEXDUMP");
             want = e ? atoll(e) : -1;
         }
         {   /* on demand: a new value of debug.xbased.texdump=<id>, its next upload */
-            static HleProp prop;
+            HLE_RUN_STATIC(HleProp, prop, {0})
             char v[NC_PROP_VALUE_MAX];
             if (hle_prop_new(&prop, "debug.xbased.texdump", v) && atoll(v) > 0) {
                 want = atoll(v);

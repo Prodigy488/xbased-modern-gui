@@ -118,7 +118,8 @@ void hle_hitch_thread(int slot)
     h->since = hle_prof_now();
     h->act = HLE_ACT_RUN;
 #ifdef _WIN32
-    /* (a slot's again, a restart's: its old handle left open, a reader may hold it) */
+    /* (a run's threads' closed at its end, hle_hitch_end; the render thread's
+     * is the process's) */
     __atomic_store_n(&g_h.wclk[slot], nc_thread_cpu_clock(pthread_self()), __ATOMIC_RELEASE);
 #else
     g_h.clk_ok[slot] = pthread_getcpuclockid(pthread_self(), &g_h.clk[slot]) == 0;
@@ -532,6 +533,64 @@ void hle_hitch_pb_swap(uint32_t id)
 {
     start();
     window(id);
+}
+
+/* The run's end: its windows, counts and frames forgotten, the limits read
+ * from the environment again; the monitor's thread and lock, and the
+ * process's threads' clocks, kept (the watchdog idles with no window). */
+/* the run's threads' clocks (their threads gone; the render thread's is the
+ * process's): the watchdog reads them under the lock only, the OSD on this
+ * thread */
+static void run_clocks_end(void)
+{
+#ifdef _WIN32
+    for (int k = 0; k < HLE_HT_N; k++) {
+        if (k != HLE_HT_RENDER) {
+            nc_thread_cpu_clock_close(__atomic_exchange_n(&g_h.wclk[k], 0, __ATOMIC_ACQ_REL));
+        }
+    }
+#else
+    g_h.clk_ok[HLE_HT_VCPU] = g_h.clk_ok[HLE_HT_DECODE] = false;
+#endif
+}
+
+void hle_hitch_end(void)
+{
+    if (!g_h.init) {
+        run_clocks_end();   /* (the threads take theirs with the monitor off too) */
+        return;
+    }
+    hle_mutex_lock(&g_h.mx);
+    run_clocks_end();
+    g_h.have_win = g_h.paused = g_h.live = false;
+    memset(&g_h.win, 0, sizeof(g_h.win));
+    g_h.win_id = 0;
+    memset(&g_h.eip, 0, sizeof(g_h.eip));
+    g_h.live_logged_us = 0;
+    g_h.live_reason[0] = 0;
+    g_h.stutters = g_h.hangs = 0;
+    memset(&g_h.last_hang, 0, sizeof(g_h.last_hang));
+    memset(&g_h.last_stutter, 0, sizeof(g_h.last_stutter));
+    g_h.swaps = 0;
+    g_h.swap_ms = 0;
+    g_h.gpu_done_t = 0;
+    memset(g_h.fr, 0, sizeof(g_h.fr));
+    memset(g_h.gw_ring, 0, sizeof(g_h.gw_ring));
+    g_h.gw_next = 0;
+    g_h.shown_id = 0;
+    g_h.shown_front = g_h.shown_us = g_h.shown_comp = 0;
+    g_h.shown_gmark = 0;
+    g_h.dropped = 0;
+    memset(g_h.cad, 0, sizeof(g_h.cad));
+    g_h.ncad = 0;
+    g_h.last_fint = 0;
+    const char *e = getenv("XBASED_HLE_HITCH_MS");
+    g_h.stutter_ms_env = e ? atof(e) : 0.0f;
+    e = getenv("XBASED_HLE_HANG_MS");
+    g_h.hang_ms = e && atof(e) > 0 ? atof(e) : 500.0f;
+    e = getenv("XBASED_HLE_HITCH_GTRACE");
+    g_h.gtrace_left = e ? (unsigned)atoi(e) : 0;
+    hle_mutex_unlock(&g_h.mx);
 }
 
 void hle_hitch_pause(void)

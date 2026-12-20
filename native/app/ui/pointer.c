@@ -82,13 +82,16 @@ static int margin(float s)
     return (int)ceilf((EDGE + GLOW) * s) + 1;
 }
 
-int ptr_art_size(float scale)
+/* The pointer's picture for a scale (1 at 96 dpi): *size by *size pixels,
+ * 0xAARRGGBB, straight alpha, in a buffer of the caller's (ptr_art_size's
+ * pixels at least); its tip, the hot spot, at (*hot, *hot). */
+static int ptr_art_size(float scale)
 {
     const float s = scale < 1 ? 1 : scale > 4 ? 4 : scale;
     return (int)ceilf(0.88f * BODY_H * s) + 2 * margin(s);
 }
 
-void ptr_art(float scale, uint32_t *argb, int *size, int *hot)
+static void ptr_art(float scale, uint32_t *argb, int *size, int *hot)
 {
     const float s = scale < 1 ? 1 : scale > 4 ? 4 : scale;
     const float h = BODY_H * s, edge = EDGE * s, glow = GLOW * s;

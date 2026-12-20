@@ -84,6 +84,14 @@ bool nc_net_in_play(void);
  * neither atexit's handlers nor the network thread's last turn): the backend
  * says goodbye to the far end, once. */
 void nc_net_stop(void);
+/* A run ending in the process (native/dev nc_dev_stop, after the NIC's
+ * thread): the network thread ends and is joined, the backend says goodbye
+ * (nc_net_stop), the link goes down. nc_net_run_end (nc_dev_end): the
+ * backend's sockets closed and its memory freed, the queues too, the options
+ * back at their defaults; nc_net_option and nc_net_start then work as in a
+ * new process. */
+void nc_net_run_stop(void);
+void nc_net_run_end(void);
 
 /* The NIC: a frame to send (copied; dropped when the queue is full). */
 void nc_net_send(const uint8_t *frame, size_t len);
@@ -115,6 +123,9 @@ typedef struct NcNetBackend {
     void (*poll)(struct pollfd *fds, int n);
     /* the process ending, on its thread (nc_net_stop; NULL: nothing to say) */
     void (*stop)(void);
+    /* the run ended, the network thread gone: its sockets closed, its state
+     * as before init (nc_net_run_end) */
+    void (*end)(void);
 } NcNetBackend;
 
 extern const NcNetBackend nc_net_nat, nc_net_lan, nc_net_kai;

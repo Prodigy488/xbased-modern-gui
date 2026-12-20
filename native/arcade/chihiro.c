@@ -6,6 +6,9 @@
  */
 #include "native/arcade/chihiro.h"
 #include "native/arcade/arcstate.h"
+#include "native/arcade/baseboard.h"
+#include "native/arcade/card.h"
+#include "native/arcade/jvs.h"
 #include "native/core/irq.h"
 #include "native/core/nc.h"
 
@@ -255,9 +258,27 @@ bool nc_chihiro_test_run(void)
     return g_mb.test_run;
 }
 
+static void sys_end(void);
+static void com_end(void);
+
+/* The run ended (native/dev nc_dev_end: no device thread, the USB devices
+ * let go of): the machine as before the first run. Only a Chihiro game's
+ * boot starts it again (nc_chihiro_start), so a console game after one
+ * finds no media board, no boards and no card reader. */
+void nc_arc_end(void)
+{
+    nc_baseboard_end();
+    nc_jvs_end();
+    nc_card_end();
+    memset(&g_mb, 0, sizeof(g_mb));
+    g_net_firmware = NB_NET_FIRMWARE;
+    sys_end();
+    com_end();
+}
+
 const char *nc_chihiro_save_name(void)
 {
-    static char name[64];
+    static char name[64];       /* (made again at each call) */
     if (!g_mb.on || !g_mb.id.game_id[0]) {
         return NULL;
     }
@@ -337,6 +358,19 @@ static void sys_load(void)
     }
     fclose(f);
     nc_log("xbased-arcade", "media board: storage from %s (%d parts)", g_sys_path, g_nsys);
+}
+
+/* the storage's parts freed (each written to its file as it came) */
+static void sys_end(void)
+{
+    for (int i = 0; i < g_nsys; i++) {
+        free(g_sys[i].data);
+    }
+    free(g_sys);
+    g_sys = NULL;
+    g_nsys = 0;
+    g_sys_loaded = false;
+    g_sys_path[0] = 0;
 }
 
 static void sys_save(void)
@@ -429,21 +463,31 @@ void nc_chihiro_sys_write(uint64_t off, const uint8_t *buf, uint32_t len)
     sys_save();
 }
 
+/* the ports the board was used through, the first accesses of each logged;
+ * the unknown accesses, commands, reads and writes logged (the first few) */
+static struct {
+    uint16_t port;
+    bool out;
+    unsigned n;
+} g_port_seen[48];
+static unsigned g_unknown_logged, g_read_logged, g_cmd_logged, g_write_logged;
+
+static void com_end(void)
+{
+    memset(g_port_seen, 0, sizeof(g_port_seen));
+    g_unknown_logged = g_read_logged = g_cmd_logged = g_write_logged = 0;
+}
+
 static void note_port(uint16_t port, bool out, uint32_t v)
 {
-    static struct {
-        uint16_t port;
-        bool out;
-        unsigned n;
-    } seen[48];
-    for (unsigned i = 0; i < sizeof(seen) / sizeof(seen[0]); i++) {
-        if (seen[i].n && (seen[i].port != port || seen[i].out != out)) {
+    for (unsigned i = 0; i < sizeof(g_port_seen) / sizeof(g_port_seen[0]); i++) {
+        if (g_port_seen[i].n && (g_port_seen[i].port != port || g_port_seen[i].out != out)) {
             continue;
         }
-        if (!seen[i].n) {
-            seen[i].port = port, seen[i].out = out;
+        if (!g_port_seen[i].n) {
+            g_port_seen[i].port = port, g_port_seen[i].out = out;
         }
-        if (seen[i].n++ < 3) {
+        if (g_port_seen[i].n++ < 3) {
             nc_log("xbased-arcade", "media board port %04x %s %08x", port, out ? "<-" : "->", v);
         }
         return;
@@ -455,8 +499,7 @@ static bool command(const uint8_t *in, uint32_t len, uint8_t *o, bool part, uint
 
 static void unknown_at(const char *what, uint32_t addr, bool out, uint32_t v)
 {
-    static unsigned logged;
-    if (logged++ < 24) {
+    if (g_unknown_logged++ < 24) {
         nc_log("xbased-arcade", "media board: %s %08x %s %08x, unknown", what, addr, out ? "<-" : "->", v);
     }
 }
@@ -646,8 +689,7 @@ void nc_chihiro_com_read(uint32_t off, uint8_t *buf, uint32_t len)
     } else if (off == 0x900000 || off == 0x900200) {
         memcpy(buf, g_mb.sys, len < sizeof(g_mb.sys) ? len : sizeof(g_mb.sys));
     } else if (off != 0xD00000) {
-        static unsigned logged;
-        if (logged++ < 10) {
+        if (g_read_logged++ < 10) {
             nc_log("xbased-arcade", "mbcom: read of %u at %06x, unknown", len, off);
         }
     }
@@ -702,8 +744,7 @@ static bool command(const uint8_t *in, uint32_t len, uint8_t *o, bool part, uint
     case 0x0606:
     case 0x0607: break;
     default: {
-        static unsigned logged;
-        if (logged++ < 20) {
+        if (g_cmd_logged++ < 20) {
             nc_log("xbased-arcade", "mbcom: command %04x, unknown", cmd);
         }
         break;
@@ -718,8 +759,7 @@ static bool command(const uint8_t *in, uint32_t len, uint8_t *o, bool part, uint
 void nc_chihiro_com_write(uint32_t off, const uint8_t *buf, uint32_t len, uint8_t *(*host)(void *ctx, uint32_t va),
                           void *ctx)
 {
-    static unsigned logged;
-    if (logged++ < 40) {
+    if (g_write_logged++ < 40) {
         nc_log("xbased-arcade", "mbcom: write of %u at %06x (%02x %02x %02x %02x)", len, off, len > 0 ? buf[0] : 0,
                len > 1 ? buf[1] : 0, len > 2 ? buf[2] : 0, len > 3 ? buf[3] : 0);
     }

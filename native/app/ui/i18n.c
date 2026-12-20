@@ -127,6 +127,25 @@ bool i18n_day_first(void)
         }
         s_first = day >= 0 && mon >= 0 && day < mon;
     }
+#elif defined(__APPLE__)
+    /* macOS: an app opened from the Finder has no LANG, the system's
+     * country is the preferred languages' (es-ES): the month first in the
+     * United States' and the Philippines' */
+    int n = 0;
+    SDL_Locale **loc = SDL_GetPreferredLocales(&n);
+    for (int i = 0; loc && i < n; i++) {
+        if (loc[i]->country && loc[i]->country[0]) {
+            static const char *const k_month_first[] = {"US", "PH", "CA", "PR", "GU", "VI", "AS", "MP", "UM"};
+            s_first = 1;
+            for (size_t j = 0; j < sizeof(k_month_first) / sizeof(k_month_first[0]); j++) {
+                if (!strcmp(loc[i]->country, k_month_first[j])) {
+                    s_first = 0;
+                }
+            }
+            break;
+        }
+    }
+    SDL_free(loc);
 #else
     locale_t l = newlocale(LC_TIME_MASK, "", (locale_t)0);
     if (l) {

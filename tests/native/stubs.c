@@ -13,6 +13,9 @@
 #include "native/arcade/profiles.h"
 #include "native/core/chd_image.h"
 #include "native/core/gdox_image.h"
+#include "native/core/memscan.h"
+#include "native/core/nbd_image.h"
+#include "native/core/ram_image.h"
 
 #include <string.h>
 #include <time.h>
@@ -186,4 +189,22 @@ uint64_t nc_gdox_size(int fd)
 {
     (void)fd;
     return 0;
+}
+
+void nc_gdox_abort_wait(void)
+{
+}
+
+/* the end of a run (core/xdvdfs.c nc_disc_abort and nc_disc_end, core/mods.c):
+ * no network disc, RAM image or memory scan in these tests to let go of */
+void nc_nbd_abort(void)
+{
+}
+
+void nc_ram_image_end(void)
+{
+}
+
+void nc_memscan_end(void)
+{
 }

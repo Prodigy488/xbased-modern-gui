@@ -842,6 +842,19 @@ NcUsbDev *nc_baseboard_serial_new(void)
     return d;
 }
 
+/* The run ended (chihiro.c nc_arc_end, OHCI's devices let go of): both
+ * boards freed (their settings written as the game wrote them), the motor
+ * board's and the wheel's last values as before the first run. */
+void nc_baseboard_end(void)
+{
+    free(g_jvs_board);
+    g_jvs_board = NULL;
+    free(g_serial_board);
+    g_serial_board = NULL;
+    g_drive_spring = g_drive_center = 0;
+    g_wheel_torque = INT_MIN;
+}
+
 NcBoard *nc_baseboard_state(int which)
 {
     return which == 0 ? g_jvs_board : which == 1 ? g_serial_board : NULL;

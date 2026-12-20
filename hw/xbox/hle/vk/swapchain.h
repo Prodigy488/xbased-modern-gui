@@ -98,23 +98,6 @@ struct HleCalib;
 void hle_present_set_calib(const struct HleCalib *c);
 /* Fast forward on (#404): a >> in the picture's top right corner. */
 void hle_present_set_ff(bool on);
-/* Windows: the pictures drawn for the game's frame (vk/share.h, token: its
- * block's) instead of the window's own swapchain, from the next refresh;
- * hle_present_remote, once they are. */
-void hle_present_set_remote(const char *token);
-bool hle_present_remote(void);
-/* 1 drawing for the frame, -1 it can't (the window's own swapchain), 0 not known yet */
-int hle_present_remote_state(void);
-/* the frame's word on why it can't present (empty: none) */
-const char *hle_present_remote_why(void);
-/* the frame's client area (pixels), its pointer shown or not, its mouse's
- * events since *at (HleShareMouse each, n at most) */
-void hle_present_remote_size(uint32_t *w, uint32_t *h);
-void hle_present_remote_cursor(bool shown);
-/* the run holds the mouse (the frame hides it, keeps it in the window and
- * sends its moves raw), or lets it go */
-void hle_present_remote_grab(bool on);
-uint32_t hle_present_remote_mouse(void *out, uint32_t n, int64_t *at);
 /* The picture's pass cut to its middle cx by cy (clip space half sizes, 1:
  * the whole window): the frame grown past its place shows no more of it. */
 void hle_present_set_clip(float cx, float cy);
@@ -145,6 +128,12 @@ typedef struct HleOvCmd {
     uint32_t blend;             /* HLE_OV_BLEND, _ADD, _PREMUL */
     int32_t clip[4];            /* x, y, w, h in window pixels; w 0: none */
     uint32_t first, count;      /* vertices (three a triangle) */
+    /* drawn into: 0 the window, else a texture of hle_ov_tex_new's (a layer
+     * of the interface's), in its own pixels. A target's commands are drawn
+     * before the window's, the target cleared to transparent at its first
+     * (one of count 0 only clears it), targets in the order their commands
+     * first come; one no command names keeps what it had. */
+    uint32_t target;
 } HleOvCmd;
 enum { HLE_OV_BLEND, HLE_OV_ADD, HLE_OV_PREMUL };
 /* the picture as the window would show it this refresh (letterboxed, its
@@ -161,6 +150,11 @@ uint32_t hle_ov_tex_new(uint32_t w, uint32_t h);
  * uploaded with the next refresh. */
 void hle_ov_tex_put(uint32_t id, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const void *rgba, uint32_t stride);
 void hle_ov_tex_free(uint32_t id);
+/* A copy of the picture the window shows now (the game's frame as last
+ * presented, without the overlay) in a new texture of the overlay's, *w x
+ * *h, freed with hle_ov_tex_free; 0 with none (no presenter, nothing shown
+ * yet). The app's thread, between presents. */
+uint32_t hle_ov_tex_from_screen(uint32_t *w, uint32_t *h);
 /* The overlay of the refreshes from the next one (copied), flags HLE_OV_*;
  * nc 0: none. While one is set every refresh is drawn. */
 void hle_present_set_overlay(const HleOvVert *v, uint32_t nv, const HleOvCmd *c, uint32_t nc, uint32_t flags);
