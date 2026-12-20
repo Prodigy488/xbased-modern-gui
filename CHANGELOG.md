@@ -5,9 +5,9 @@
 ### New
 - xbased runs on ARM64 now, in three new versions that are still
   experimental (#735).
-  - Linux on ARM64, as an AppImage, for the Raspberry Pi 5, Asahi Linux
-    and other ARM computers with Ubuntu 22.04 or newer, or any
-    distribution of the same age.
+  - Linux on ARM64, as an AppImage, for Asahi Linux and other ARM
+    computers with Ubuntu 22.04 or newer, or any distribution of the same
+    age.
   - Mac with Apple Silicon (M1 or newer) and macOS 13 or newer, as an app.
     The [Mac guide](docs/MAC.md) shows how to open it the first time.
   - Android 10 or newer on 64-bit ARM phones and tablets, as an APK. It
@@ -35,7 +35,7 @@
   registers that hold MMX values are converted after a saved state is
   loaded, and the FPU's exception flags and the x87's rounding modes work
   as on the console. Systems with 16 KB memory pages work too (Apple
-  Silicon, the Raspberry Pi 5, Asahi and newer phones).
+  Silicon, Asahi and newer phones).
 - Debug options that only go in the ini files, xbased.ini or a game's own,
   for narrowing a bug down (#794). While any of them is on, the dashboard
   says so each time it opens and the game as it starts, and the log lists
