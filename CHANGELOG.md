@@ -1,3 +1,22 @@
+## 1.3.6.42 (Modern GUI fork)
+
+- One upscaler model for every game: 4xNomos8kSC (CC BY 4.0, licenses/upscaler-models.license.txt), chosen for natural,
+  crisp detail without the etched look of the older models. The "texmodel" setting is gone. Upscaled pictures made by
+  an earlier build's model are made again by the new one as the game runs, each replacing the old picture when ready.
+- Gene Troopers: the 3D scene was washed out white. Its glow pass blurs through four 256 x 256 tiles of one 640 x 480
+  buffer; a tile read as a texture was judged older than the buffer the draw was about to write and copied from it,
+  wiping the previous pass's result. The target is now marked written after the draw's textures are resolved, as the
+  console reads them before it writes.
+- Savestates now load from another copy of the same game: a state made with the game's ISO loads on its CCI copy (and the
+  reverse) when it is the same title and the same default.xbe. Before, "the state was made with another copy of this
+  game's disc" stopped the game from starting (Project Gotham Racing: Resume with a state from a second dump).
+- Windows 11: the process opts out of efficiency-mode throttling and of the ignored timer resolution when its window is
+  covered, so a game thread's wake-up isn't late (a frame flipped late).
+- Trilinear mip filtering: with anisotropic filtering on, textures a game filters with a point mip filter blend their
+  mip levels too, so the hard bands on floors and walls go. Nearest-filtered textures are untouched.
+- Vanilla graphics (Settings > Video, global or per game): the console's own picture: 1x, no forced filtering,
+  anti-aliasing, upscaled textures, sharpening, movie cleanup or interpolation. Takes effect as the game starts.
+
 ## 1.3.6.41 (Modern GUI fork)
 
 - Thief: Deadly Shadows: shadows no longer flicker as the camera moves. Its shadow volumes (stencil counted where the depth test fails) have caps lying on the surfaces that cast them; our depth came out a step either side of the scene's from frame to frame, the front and back faces then counted differently, and what was left in the stencil blacked out a light's pass over large parts of the floor and walls (windows, lamps, the fireplace). Those volumes are now moved a small step away from the eye, so the ties fail the same way every time. `debug.xbased.svbias=<steps>[/<slope>]` in props.ini changes the step live (default 2/1, 0 turns it off).

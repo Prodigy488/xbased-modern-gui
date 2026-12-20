@@ -1,0 +1,16 @@
+Upscaler models beside realesrgan-x4plus (in realesrgan/models), chosen in Settings > Video > "Upscaling look":
+
+- 4xLSDIRplusC ("Detailed"): Real-ESRGAN x4plus fine-tuned on the LSDIR dataset. Listed on OpenModelDB
+  (openmodeldb.info/models/4x-LSDIRplusC) under the licence CC BY 4.0 (creativecommons.org/licenses/by/4.0/),
+  credited there to Helaman; the NCNN conversion is the one in the Upscayl custom-models repository
+  (github.com/upscayl/custom-models), which credits Phhofm. Used unmodified.
+- RealESRGAN_General_x4_v3 ("Fast"): Real-ESRGAN's compact general model (github.com/xinntao/Real-ESRGAN),
+  BSD 3-Clause, as for realesrgan-x4plus (see ../realesrgan/LICENSE.txt). NCNN conversion from the Upscayl
+  custom-models repository. Used unmodified.
+- 4xNomos8kSC ("Photographic"): Phhofm's model trained on the Nomos8k dataset, CC BY 4.0
+  (creativecommons.org/licenses/by/4.0/; huggingface.co/Phips/4xNomos8kSC). NCNN conversion from the Upscayl
+  custom-models repository. Used unmodified.
+- 4xLSDIR ("Clean detail"): Phhofm's model trained on the LSDIR dataset, listed on OpenModelDB as CC BY 4.0
+  (creativecommons.org/licenses/by/4.0/). NCNN conversion from the Upscayl custom-models repository. Used unmodified.
+- 4xLSDIRCompactC3 ("Fast, sharper"): Phhofm's compact model trained on the LSDIR dataset with compression, listed
+  as CC BY 4.0. NCNN conversion from the Upscayl custom-models repository. Used unmodified.

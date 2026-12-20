@@ -89,13 +89,13 @@ void nc_texauto_set_live(int speed)
     g_budget = SPEED[g_speed].px;
 }
 
-/* The model the upscaler uses (the setting "texmodel": 0 smooth, the one it always had; 1 detailed; 2 fast). The
- * pictures it makes are kept in auto/ with the model's name in auto/model.txt: another model's, and they are made
- * again. */
-static const char *g_model = "realesrgan-x4plus";
+/* The one model the upscaler uses: 4xNomos8kSC (natural, crisp detail). The pictures it makes are kept in auto/ with the
+ * model's name in auto/model.txt: pictures made by any other model (an earlier build's) are made again as the game runs,
+ * each replacing the old one only when the new one is ready. */
+static const char *g_model = "4xNomos8kSC";
 void nc_texauto_set_model(int m)
 {
-    g_model = m == 1 ? "4xLSDIRplusC" : m == 2 ? "RealESRGAN_General_x4_v3" : "realesrgan-x4plus";
+    (void)m;
 }
 
 /* The picture's size from its PNG header (8 bytes of signature, then IHDR: width and height, big-endian). */
@@ -171,13 +171,14 @@ static int run_one(const char *dir, const char *exe_dir, const char *data_dir, c
     SDL_snprintf(dump, sizeof(dump), "%sdump", dir);
     SDL_snprintf(aut, sizeof(aut), "%sauto", dir);
     SDL_CreateDirectory(aut);
-    /* the model: its files must be there (else the first one), and the pictures in auto/ must be its own */
+    /* the model: its files must be there and the pictures in auto/ must be its own */
     const char *model = g_model;
     SDL_snprintf(models, sizeof(models), "%.*smodels", (int)tdir, tool);
     SDL_snprintf(a, sizeof(a), "%s/%s.param", models, model);
     SDL_snprintf(b, sizeof(b), "%s/%s.bin", models, model);
     if (!there(a) || !there(b)) {
-        model = "realesrgan-x4plus";
+        SDL_snprintf(note, note_n, "no model %s in %s", model, models);
+        return -1;
     }
     /* auto/model.txt: the model, and when it was chosen (seconds). The pictures in auto/ are those of the model when
      * they are newer than that; an older one stays in use, as it is, until the new model has made its own in its

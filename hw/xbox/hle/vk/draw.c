@@ -1687,6 +1687,14 @@ static uint32_t sampler_index(const uint32_t *tss, uint32_t lod_down)
         .format = VK_FORMAT_UNDEFINED };
     bool lin_mag = (tss[TSS_MAGFILTER] & 7) >= 2, lin_min = (tss[TSS_MINFILTER] & 7) >= 2;
     uint32_t mip = tss[TSS_MIPFILTER] & 7;
+    /* With filtering forced up (anisotropic on), a point mip filter blends its levels too: the hard bands where
+     * one level gives way to the next on floors and walls go (trilinear); nearest-filtered textures keep their look.
+     * Anisotropic off (the vanilla picture) leaves it as the game set it. */
+    static unsigned tri_made;
+    if (mip == 1 && lin_min && hle_host_anisotropy() >= 2) {
+        mip = 2;
+        tri_made++;
+    }
     /* MAXMIPLEVEL is the most detailed level used (the base level: mip
      * chains are built by sampling level n-1 into level n with mipmapping
      * off); the LOD bias is a float. */
@@ -1719,8 +1727,8 @@ static uint32_t sampler_index(const uint32_t *tss, uint32_t lod_down)
         made++;
         with += aniso >= 2.0f;
         if (made == 4 || made == 16 || made == 64) {
-            hle_log("xbased-hle-back", "samplers: %u of %u anisotropic (forced %dx, device max %.0f)", with, made,
-                    hle_host_anisotropy(), g_hvk.caps.max_aniso);
+            hle_log("xbased-hle-back", "samplers: %u of %u anisotropic (forced %dx, device max %.0f), %u mip filters made trilinear", with, made,
+                    hle_host_anisotropy(), g_hvk.caps.max_aniso, tri_made);
         }
     }
     VkSamplerCreateInfo sci = {
@@ -3243,6 +3251,9 @@ static void psframe_log(const HleCmdDraw *c, const HleCmdState *s, const HlePshK
             s->rs[RS_DESTBLEND], s->rs[RS_BLENDCOLOR], s->rs[RS_BLENDOP], s->rs[RS_ALPHATESTENABLE],
             s->rs[RS_ALPHAFUNC], s->rs[RS_ALPHAREF], s->rs[RS_ZENABLE], s->rs[RS_ZWRITEENABLE], s->rs[RS_ZFUNC],
             s->rs[RS_COLORWRITEENABLE], (unsigned long long)c->vsh);
+    hle_log("xbased-hle-pipe", "  psc c0 %08x %08x %08x %08x %08x %08x %08x %08x | c1 %08x %08x %08x %08x %08x %08x %08x %08x | fin %08x %08x",
+            psc[0], psc[1], psc[2], psc[3], psc[4], psc[5], psc[6], psc[7], psc[8], psc[9], psc[10], psc[11], psc[12],
+            psc[13], psc[14], psc[15], psc[16], psc[17]);
     for (unsigned z = 0; z < 4; z++) {          /* each texture: format, size, signed channels */
         HleVkTex *tx = c->tex[z] ? tex_find(c->tex[z]) : NULL;
         if (tx) {
@@ -3829,6 +3840,16 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
         }
 #endif
         k.pk.debug = psdbg;
+        {   /* debug: XBASED_HLE_PSDBG_MODES=<hex tex modes>: the view only on draws of those texture modes */
+            static long only = -2;
+            if (only == -2) {
+                const char *e = getenv("XBASED_HLE_PSDBG_MODES");
+                only = e ? strtol(e, NULL, 16) : -1;
+            }
+            if (only >= 0 && (long)k.pk.tex_modes != only) {
+                k.pk.debug = 0;
+            }
+        }
         static int pbtint = -1;         /* debug: push-buffer runs' draws in magenta */
         if (pbtint < 0) {
             pbtint = getenv("XBASED_HLE_PBTINT") != NULL;

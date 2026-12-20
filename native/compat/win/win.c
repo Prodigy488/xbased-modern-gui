@@ -126,6 +126,19 @@ __attribute__((constructor)) static void nc_win_init(void)
 {
     _set_fmode(_O_BINARY);
     timeBeginPeriod(1);
+    {
+        /* Windows 11 can throttle a process (efficiency mode, and the timer resolution above ignored when its window
+         * is covered or in the background): a guest thread's wake-up then comes several ms late, a frame flipped late.
+         * Opt out of both: execution speed and the timer resolution are ours (the pause the user asks for is the
+         * app's own). Absent before Windows 8, and ignored where it isn't supported. */
+        typedef BOOL (WINAPI *SetProcInfoFn)(HANDLE, int, void *, DWORD);
+        struct { ULONG Version, ControlMask, StateMask; } pt = { 1, 0x1u | 0x4u, 0 };
+        HMODULE k32 = GetModuleHandleA("kernel32.dll");
+        SetProcInfoFn fn = k32 ? (SetProcInfoFn)(void *)GetProcAddress(k32, "SetProcessInformation") : NULL;
+        if (fn) {
+            fn(GetCurrentProcess(), 4 /* ProcessPowerThrottling */, &pt, sizeof(pt));
+        }
+    }
     clock_init();
     WSADATA wsa;
     WSAStartup(MAKEWORD(2, 2), &wsa);

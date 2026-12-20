@@ -99,6 +99,7 @@ static uint64_t mono_ns(void)
  * and its size) and its disc (the size, the XDVDFS header's sector). The XBE
  * as the disc has it: a mod that patches or replaces it (native/core/mods.c)
  * leaves the game the same one, its states loadable either way. */
+static uint32_t g_disc_logical;   /* the running disc's volume descriptor checksum, through the disc reader */
 static void identity(NcStateInfo *in)
 {
     NcCore *c = g_core;
@@ -125,6 +126,15 @@ static void identity(NcStateInfo *in)
     in->disc_hash = pread(c->disc.fd, sec, sizeof(sec), (off_t)(c->disc.part_off + 32 * 2048)) == (ssize_t)sizeof(sec)
                         ? (uint32_t)crc32(0, sec, sizeof(sec))
                         : 0;
+    /* the volume descriptor as the disc reads it (a CCI's file bytes are compressed, an ISO's are not): the same
+     * dump has this checksum whatever its file format. A state keeps the file bytes' (an earlier build's) or this. */
+    {
+        const NcDiscFile vd = {32, 2048, 0};
+        g_disc_logical = nc_disc_read(&c->disc, &vd, 0, sec, sizeof(sec)) ? (uint32_t)crc32(0, sec, sizeof(sec)) : 0;
+        if (g_disc_logical) {
+            in->disc_hash = g_disc_logical;   /* new states carry the portable one */
+        }
+    }
     in->ram_size = c->vm.ram_size;
 }
 
@@ -264,6 +274,22 @@ const char *nc_state_save(const char *path)
 
 /* ------------------------------------------------------------------ load */
 
+/* The same disc: its volume descriptor's checksum (the volume's own date, root and size) and file size, or the same
+ * title and program from another dump of it. */
+static bool same_disc(const NcStateInfo *a, const NcStateInfo *b)
+{
+    if (a->disc_hash && g_disc_logical && a->disc_hash == g_disc_logical) {
+        return true;
+    }
+    if (a->disc_size == b->disc_size && a->disc_hash == b->disc_hash) {
+        return true;
+    }
+    /* another dump of the same game (another rip, the ISO beside the CCI: their volume descriptors differ in date
+     * and layout): the same title with the same program (its default.xbe's checksum and size) is the same game; the
+     * guest reaches its files by name. */
+    return a->title_id && a->title_id == b->title_id && memcmp(a->xbe_sha1, b->xbe_sha1, sizeof(a->xbe_sha1)) == 0;
+}
+
 /* The header against the running game, then every section's version. */
 static const char *identity_check(const NcStateInfo *info, const NcStateInfo *want)
 {
@@ -272,7 +298,9 @@ static const char *identity_check(const NcStateInfo *info, const NcStateInfo *wa
         snprintf(why, sizeof(why), "the state is of another game (%08x, this is %08x)", info->title_id, want->title_id);
         return why;
     }
-    if (info->disc_size != want->disc_size || info->disc_hash != want->disc_hash) {
+    if (!same_disc(info, want)) {
+        nc_log("xbased-native-state", "disc: state %08x size %llu, this disc file %08x logical %08x size %llu", info->disc_hash,
+               (unsigned long long)info->disc_size, want->disc_hash, g_disc_logical, (unsigned long long)want->disc_size);
         return "the state was made with another copy of this game's disc";
     }
     if (info->ram_size != want->ram_size) {
@@ -292,7 +320,7 @@ const char *nc_state_compat(const char *path)
          * load boots the state's) */
         memset(&want, 0, sizeof(want));
         identity(&want);
-        if (info.disc_size != want.disc_size || info.disc_hash != want.disc_hash) {
+        if (!same_disc(&info, &want)) {
             return "the state was made with another game's disc (or another copy of it)";
         }
         if (info.ram_size != want.ram_size) {

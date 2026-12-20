@@ -1403,7 +1403,7 @@ static void clear(uint32_t flags)
         c->nrects = 1;
         c->rect[0] = r;
     }
-    if (g_dlog_left > 0) {
+    if (g_dlog_left > 0 || getenv("XBASED_HLE_CLRLOG")) {
         hle_log("xbased-hle-pb", "clear %02x rt %u ds %u colour %08x z %g s %u rect %d,%d-%d,%d of %ux%u",
                 c->flags, g_pd.rt, g_pd.ds, c->color, c->z, c->stencil, r.x1, r.y1, r.x2, r.y2,
                 g_pd.rt_w, g_pd.rt_h);
@@ -3540,7 +3540,6 @@ static void emit(HleCmdDraw *d)
     rt_first_write(false);
     if (g_pd.rt_obj) {
         rt_extent();
-        g_pd.rt_obj->written = ++g_pd.wseq;
         coh_drawn(g_pd.rt_obj);
     }
     if (g_pd.ds && ((R(0x030C) && R(0x035C)) || (R(0x032C) && (R(0x0360) & 0xFF)))) {
@@ -3554,6 +3553,14 @@ static void emit(HleCmdDraw *d)
         /* per draw: the state cache isn't rebuilt when only a texture changes */
         d->tex_rect[s] = lin ? R(NV097_SET_TEXTURE_IMAGE_RECT + 64 * s) : 0;
         d->tex_ord |= tex_order(s, d->tex[s]) << 2 * s;
+    }
+    if (g_pd.rt_obj) {
+        /* after the textures: the NV2A reads their memory before this draw writes the target's, so a texture over a
+         * part of the target (target_part) is judged by what was written before it. Marked first, the target looked
+         * newer than the image the previous pass had drawn into that part, and was copied over it: Gene Troopers'
+         * glow (a blur chain over four 256 x 256 tiles of one 640 x 480 buffer) added the normal buffer's lilac
+         * to the whole frame, white. */
+        g_pd.rt_obj->written = ++g_pd.wseq;
     }
     state();
     uint32_t zf = (R(NV097_SET_SURFACE_FORMAT) >> 4) & 0xF;

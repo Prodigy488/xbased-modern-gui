@@ -266,6 +266,25 @@ static void game_options(const char *disc)
         }
         add_arg(a);
     }
+    {
+        /* "Vanilla graphics" (Settings, global or the game's own): the picture as the console drew it, whatever the
+         * enhancements above say: the game's own resolution, no forced filtering or anti-aliasing, no upscaled
+         * textures, no sharpening, no movie cleanup, no frame interpolation. Options on the command line still win. */
+        const char *vn = opt_value("vanilla");
+        for (int i = 0; i < ncmd; i++) {
+            if (!strcmp(cmdline[i], "vanilla=1") || !strcmp(cmdline[i], "vanilla")) {
+                vn = "1";
+            }
+        }
+        if (vn && strcmp(vn, "0") && strcmp(vn, "")) {
+            static const char *const k_vanilla[] = {"scale=1", "aniso=0", "smaa=0", "fxaa=0", "texauto=0", "upscale=bilinear",
+                                                    "sharpen=0", "vidfx=0", "interp=0", "crt=0"};
+            for (size_t k = 0; k < sizeof(k_vanilla) / sizeof(k_vanilla[0]); k++) {
+                add_arg(k_vanilla[k]);
+            }
+            nc_log("xbased-app", "vanilla graphics: the console's own picture");
+        }
+    }
     if (disc && (SDL_strcasestr(disc, "128MB") || SDL_strcasestr(disc, "Half-LifeX")) && !opt_value("ram")) {
         /* a build made for 128 MB of memory (Half-LifeX, with or without 128MB in its name: it quits at New Game on 64 MB): a debug kit's memory, as the name says */
         add_arg("ram=128");
@@ -380,7 +399,7 @@ static int SDLCALL texlive_thread(void *arg)
 {
     (void)arg;
     char note[2600];
-    { const char *tm = opt_value("texmodel"); nc_texauto_set_model(tm ? atoi(tm) : 0); }
+    { const char *tm = opt_value("texmodel"); nc_texauto_set_model(tm ? atoi(tm) : 3); }
     nc_texauto_set_live(hle_host_texlive_speed()); /* a run of a second or so of the GPU, then it lets go; the speed sets how much */
     const int n = nc_texauto_run(hle_texpack_dir(), g_exe_dir, g_data_dir, note, sizeof(note));
     if (n > 0) {
@@ -400,7 +419,7 @@ static _Noreturn void exit_now(int code)
     /* automatic texture upscaling: what this run wrote out goes to the upscaler, which runs on after it */
     if ((hle_host_texpack() & 4) && hle_texpack_dir()) {
         char note[2600];
-        { const char *tm = opt_value("texmodel"); nc_texauto_set_model(tm ? atoi(tm) : 0); }
+        { const char *tm = opt_value("texmodel"); nc_texauto_set_model(tm ? atoi(tm) : 3); }
         nc_texauto_set_budget(0);       /* the game is over: everything that is waiting */
         const int n = nc_texauto_run(hle_texpack_dir(), g_exe_dir, g_data_dir, note, sizeof(note));
         if (n || note[0]) {

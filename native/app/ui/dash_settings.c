@@ -65,6 +65,7 @@ static void rows_video(List *l)
     static const char *const sv[] = {"1", "2", "3", "4", "5", "6", "7", "8"};
     static const char *const sn[] = {"1x  (640x480)",   "2x  (1280x960)",  "3x  (1920x1440)", "4x  (2560x1920)",
                                      "5x  (3200x2400)", "6x  (3840x2880)", "7x  (4480x3360)", "8x  (5120x3840)"};
+    opt_bool(l, S_VANILLA, "vanilla", false, false);
     opt_choice(l, S_RENDER_SCALE, "scale", sv, sn, 8, "1");
     static const char *av[] = {"auto", "4:3", "16:9", "stretch"};
     const char *an[] = {T(S_AUTO), "4:3", "16:9", T(S_STRETCH)};
@@ -87,9 +88,6 @@ static void rows_video(List *l)
     static const char *tsv[] = {"0", "1", "2"};
     const char *tsn[] = {T(S_SHARP_LOW), T(S_SHARP_MED), T(S_SHARP_HIGH)};
     opt_choice(l, S_TEXSPEED, "texspeed", tsv, tsn, 3, "1");
-    static const char *tmv[] = {"0", "1", "2"};
-    const char *tmn[] = {T(S_TM_SMOOTH), T(S_TM_DETAIL), T(S_TM_FAST)};
-    opt_choice(l, S_TEXMODEL, "texmodel", tmv, tmn, 3, "0");
     static const char *uv[] = {"bilinear", "fsr", "nis", "nearest"};
     const char *un[] = {T(S_BILINEAR), "AMD FSR 1", "NVIDIA NIS", T(S_NEAREST)};
     opt_choice(l, S_UPSCALE, "upscale", uv, un, 4, "bilinear");
