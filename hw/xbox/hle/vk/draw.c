@@ -1292,6 +1292,7 @@ int g_hle_fbdbg;
  * (the default); 1: and one slope step; 2: four steps and two slope steps; 3: sixteen and eight. The slope
  * part grows with a polygon's tilt, which is where large near walls differ most between two passes. */
 static int g_zbias;
+static float g_sv_ofs = 2.0f, g_sv_slope = 1.0f;     /* debug.xbased.svbias=<steps>[/<slope>] (0: off): shadow volumes away from the eye */
 /* debug.xbased.dbgf (the front end's F12 cycles it): XBASED_HLE_DBGFLAGS, live */
 static int g_dbgf_live;
 
@@ -3125,6 +3126,20 @@ void hle_draw_psframe_poll(uint64_t swap)
                 "slope step; 2: 4 steps, 2 slope; 3: 16 steps, 8 slope)", g_zbias);
     }
     v[0] = 0;
+    if (hle_prop_get("debug.xbased.svbias", v) > 0 && v[0]) {
+        float o = 0.0f, sl = 0.0f;
+        const int got = sscanf(v, "%f/%f", &o, &sl);
+        if (got == 1) {
+            sl = o * 0.5f;
+        }
+        if (got >= 1 && (o != g_sv_ofs || sl != g_sv_slope)) {
+            g_sv_ofs = o;
+            g_sv_slope = sl;
+            hle_draw_state_lost();
+            hle_log("xbased-hle-pipe", "svbias=%g steps, slope %g", o, sl);
+        }
+    }
+    v[0] = 0;
     hle_prop_get("debug.xbased.probe", v);
     {
         uint64_t pv[PROBE_PROGS] = { 0 };
@@ -4061,6 +4076,20 @@ void hle_draw_cmd_draw(const HleCmdDraw *c, VkCommandBuffer cb, uint32_t rt_id, 
         zslope = (bias ? zslope : 0.0f) + sg * zb_slope[g_zbias];
         zofs = (bias ? zofs : 0.0f) + sg * zb_ofs[g_zbias];
         bias = true;
+    }
+    /* Z-fail shadow volumes (stencil counted where the depth test fails: Thief: Deadly Shadows) have caps lying
+     * on the surfaces that cast them. There our depth comes out a step either side of the scene's from frame to
+     * frame, so the front face's stencil count and the back face's differ, and what is left in the stencil blacks
+     * out the light's pass over that area (shadows flickering as the camera moves). A small push away from the
+     * eye makes those ties fail the same way every time, as the NV2A's exact ties do. */
+    if ((g_sv_ofs != 0.0f || g_sv_slope != 0.0f) && zt && tri && !(dbgf & 4) && !s->rs[RS_ZWRITEENABLE] &&
+        s->rs[RS_STENCILENABLE] && s->rs[RS_ZFUNC] == 0x201) {
+        const uint32_t zfo = s->rs[RS_STENCILZFAIL];
+        if (zfo == 0x1E02 || zfo == 0x1E03 || zfo == 0x8507 || zfo == 0x8508) {
+            zslope = (bias ? zslope : 0.0f) + g_sv_slope;
+            zofs = (bias ? zofs : 0.0f) + g_sv_ofs;
+            bias = true;
+        }
     }
     /* EQUAL passes that do not write need that depth bit for bit (Halo's
      * lighting passes over its base pass). Turnip gives two programs with

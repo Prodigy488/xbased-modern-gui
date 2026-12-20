@@ -1,3 +1,7 @@
+## 1.3.6.41 (Modern GUI fork)
+
+- Thief: Deadly Shadows: shadows no longer flicker as the camera moves. Its shadow volumes (stencil counted where the depth test fails) have caps lying on the surfaces that cast them; our depth came out a step either side of the scene's from frame to frame, the front and back faces then counted differently, and what was left in the stencil blacked out a light's pass over large parts of the floor and walls (windows, lamps, the fireplace). Those volumes are now moved a small step away from the eye, so the ties fail the same way every time. `debug.xbased.svbias=<steps>[/<slope>]` in props.ini changes the step live (default 2/1, 0 turns it off).
+
 ## 1.3.6.40 (Modern GUI fork)
 
 - The hint about skipping cutscenes (F4, or Back on a controller) shows once a game, when it first opens a movie, instead of at every start and every movie; Settings > Controls > "Skip cutscene hint" sets it to Once a game, At every cutscene or Off (`skiphint=once|every|off`).
